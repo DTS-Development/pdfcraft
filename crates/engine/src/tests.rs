@@ -8529,7 +8529,7 @@ fn a_line_edit_after_a_rewrap_of_its_paragraph_is_not_lost_and_before_it_the_rew
 #[test]
 fn a_paragraph_that_runs_into_the_next_does_not_need_a_reset_and_keeps_edits_beside_it() {
     let long = (0..14).map(|i| format!("w{}x{i}", i % 9)).collect::<Vec<_>>().join(" ");
-    let before = crate::sync_lines::SPLICES.load(std::sync::atomic::Ordering::Relaxed);
+    let before = crate::sync_lines::SPLICES.with(|c| c.get());
     for first_is_grower in [true, false] {
         let mut rig = Rig::new(2, &text_fixture());
         let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
@@ -8548,7 +8548,7 @@ fn a_paragraph_that_runs_into_the_next_does_not_need_a_reset_and_keeps_edits_bes
         assert_eq!(a, b, "grower first: {first_is_grower}");
         assert!(a.join(" ").contains("w4x13") && a.contains(&"LINE".to_string()), "{a:?}");
     }
-    assert!(crate::sync_lines::SPLICES.load(std::sync::atomic::Ordering::Relaxed) > before, "the grown paragraph never went as a run of lines");
+    assert!(crate::sync_lines::SPLICES.with(|c| c.get()) > before, "the grown paragraph never went as a run of lines");
 }
 
 /// Text edits of lines and paragraphs, undos and redos from three editors: all end with the same text.
@@ -8592,6 +8592,6 @@ fn sync_text_converges_under_random_concurrent_edits() {
             assert_eq!(first, page_text(&rig.peers[k]), "round {round}: editor {k} differs");
         }
     }
-    eprintln!("text fuzz: {broken} of 600 rounds needed a reset, {} runs of lines", crate::sync_lines::SPLICES.load(std::sync::atomic::Ordering::Relaxed));
+    eprintln!("text fuzz: {broken} of 600 rounds needed a reset, {} runs of lines", crate::sync_lines::SPLICES.with(|c| c.get()));
     assert_eq!(broken, 0, "rounds that needed a reset");
 }

@@ -204,7 +204,9 @@ fn splice(old: &PageLines, now: &Read, seed: u64) -> (usize, usize, Vec<u64>, Ve
 
 /// How many changes went as a run of lines (what the tests look at).
 #[cfg(test)]
-pub(crate) static SPLICES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    pub(crate) static SPLICES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// What the user changed in the text of the followed pages since the last look.
 pub(crate) fn diff_text(st: &mut KeySync, cos: &pdfcraft_cos::Document) -> Vec<TextOp> {
@@ -271,7 +273,7 @@ pub(crate) fn diff_text(st: &mut KeySync, cos: &pdfcraft_cos::Document) -> Vec<T
             if !old.ids.is_empty() {
                 let (a, b, ids2, run) = splice(&old, &now, st.next_id);
                 #[cfg(test)]
-                SPLICES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                SPLICES.with(|c| c.set(c.get() + 1));
                 st.next_id += 1;
                 out.push(TextOp::Para { page: pid, old: old.ids[a..b].to_vec(), seed: st.next_id - 1, lines: run });
                 PageLines { ids: ids2, texts: now.texts.clone(), blocks: now.blocks.clone() }
