@@ -7914,93 +7914,256 @@ fn sync_registers_follow_edits_undo_and_remote_changes_without_echo() {
     assert_eq!(sync_field(&mut s, id, "ok"), FieldValue::Check(true));
     assert_eq!(s.take_sync_ops(id), vec![SyncOp::Reg(SyncReg::set("field:name", serde_json::json!("t")))]);
 
-    // A key I changed and have not handed out keeps my value against a remote one (mine is later).
+    // A change not taken yet would be in the wrong coordinates: applying refuses, and the change stays for the next take.
     s.apply(id, Edit::SetFieldValue { name: "name".into(), value: FieldValue::Text("Mine".into()) }).unwrap();
-    let n = s.sync_apply(id, &[SyncOp::Reg(SyncReg::set("field:name", serde_json::json!("tTheirs")))]).unwrap();
-    assert_eq!(n, 0);
-    assert_eq!(sync_field(&mut s, id, "name"), FieldValue::Text("Mine".into()));
+    assert!(s.sync_apply(id, &[SyncOp::Reg(SyncReg::set("field:name", serde_json::json!("tTheirs")))]).is_err());
     assert_eq!(s.take_sync_ops(id), vec![SyncOp::Reg(SyncReg::set("field:name", serde_json::json!("tMine")))]);
 }
 
-/// Two sessions edit the same form at random (edits, undos) and exchange registers through a
-/// server that orders ops by arrival. Whatever the interleaving, both end with the same values.
-#[test]
-fn sync_registers_converge_under_random_concurrent_edits() {
-    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
-    let mut rnd = move |n: u64| {
+/// What the host does for one editor: the client state machine, the session, a place in the server's log.
+struct Peer {
+    s: Session,
+    id: DocId,
+    client: craft_collab_ot::client::SyncClient<SyncOp>,
+    cursor: usize,
+    /// The page ids as the ops describe them; must always equal the document's.
+    model: Vec<u64>,
+}
+
+/// A server that orders batches by arrival, and keeps the blobs.
+struct Rig {
+    peers: Vec<Peer>,
+    log: Vec<(usize, u64, Vec<SyncOp>)>,
+    blobs: std::collections::HashMap<String, Arc<Vec<u8>>>,
+    /// An editor was told to open the saved copy again; its state is not compared.
+    resynced: bool,
+}
+
+impl Rig {
+    fn new(n: usize, bytes: &[u8]) -> Rig {
+        let peers = (0..n)
+            .map(|k| {
+                let mut s = Session::new().with_clock(|| 1_700_000_000);
+                let id = s.open("p.pdf", None, Arc::new(bytes.to_vec()), None).unwrap();
+                // Each editor leases its own ids.
+                s.sync_keys_start_at(id, FIRST_LEASED_ID + (k as u64) * 1000).unwrap();
+                let s_ids: Vec<u64> = s.sync_page_ids(id).into_iter().flatten().collect();
+                Peer { s, id, client: craft_collab_ot::client::SyncClient::new(0, 0), cursor: 0, model: s_ids }
+            })
+            .collect();
+        Rig { peers, log: Vec::new(), blobs: Default::default(), resynced: false }
+    }
+    /// What the user did since the last look goes to the client's buffer (always before anything is received).
+    fn local(&mut self, who: usize) {
+        if self.resynced {
+            return;
+        }
+        let dead = self.resynced;
+        let p = &mut self.peers[who];
+        let ops = p.s.take_sync_ops(p.id);
+        Rig::model_apply(&mut p.model, &ops, &format!("local of {who}"), dead);
+        let now: Vec<u64> = p.s.sync_page_ids(p.id).into_iter().flatten().collect();
+        assert!(self.resynced || p.model == now, "local of {who}: ops {ops:?} model {:?} doc {now:?}", p.model);
+        for (h, b) in p.s.take_sync_blobs(p.id) {
+            self.blobs.insert(h, b);
+        }
+        p.client.local_edit(ops);
+    }
+    fn model_apply(model: &mut Vec<u64>, ops: &[SyncOp], what: &str, dead: bool) {
+        if dead {
+            return;
+        }
+        for o in ops {
+            if let SyncOp::Pages(p) = o {
+                use craft_collab_ot::seq::SeqOp;
+                match p {
+                    SeqOp::Del { i, id } => {
+                        assert_eq!(model.get(*i), Some(id), "{what}: {p:?} on {model:?}");
+                        model.remove(*i);
+                    }
+                    SeqOp::Ins { i, id, .. } => {
+                        assert!(*i <= model.len(), "{what}: {p:?} on {model:?}");
+                        if !model.contains(id) {
+                            model.insert(*i, *id);
+                        }
+                    }
+                    SeqOp::Mov { id, from, to } => {
+                        assert_eq!(model.get(*from), Some(id), "{what}: {p:?} on {model:?}");
+                        let e = model.remove(*from);
+                        model.insert(*to, e);
+                    }
+                }
+            }
+        }
+    }
+    fn send(&mut self, who: usize) {
+        if self.resynced {
+            return;
+        }
+        self.local(who);
+        if let Some(b) = self.peers[who].client.next_send() {
+            self.log.push((who, b.base, b.ops));
+        }
+    }
+    fn deliver(&mut self, who: usize) {
+        self.local(who);
+        while !self.resynced && self.peers[who].cursor < self.log.len() {
+            let rev = self.peers[who].cursor as u64 + 1;
+            let (from, base, ops) = self.log[self.peers[who].cursor].clone();
+            self.peers[who].cursor += 1;
+            let p = &mut self.peers[who];
+            let entry = craft_collab_ot::client::Entry { rev, base, own: from == who, ops };
+            let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.client.receive(&entry)));
+            let r = match got {
+                Ok(r) => r.unwrap(),
+                Err(e) => {
+                    for (i, (f, b, o)) in self.log.iter().enumerate() {
+                        eprintln!("LOG {} from {f} base {b}: {o:?}", i + 1);
+                    }
+                    eprintln!("WHO {who} rev {rev} pending {:?} ids {:?}", p.client.pending(), p.s.sync_page_ids(p.id));
+                    std::panic::resume_unwind(e);
+                }
+            };
+            if r.old || r.own || self.resynced {
+                continue;
+            }
+            for h in p.s.sync_missing_blobs(p.id, &r.local) {
+                p.s.sync_blob_put(p.id, &h, self.blobs[&h].to_vec()).unwrap();
+            }
+            Rig::model_apply(&mut p.model, &r.local, &format!("remote at {who} rev {rev}"), self.resynced);
+            let res = p.s.sync_apply(p.id, &r.local);
+            if res.is_ok() && !self.resynced {
+                let now: Vec<u64> = p.s.sync_page_ids(p.id).into_iter().flatten().collect();
+                assert_eq!(p.model, now, "after remote at {who} rev {rev}: {:?}", r.local);
+            }
+            if let Err(e) = res {
+                if !e.to_string().contains("resync") {
+                    for (i, (f, b, o)) in self.log.iter().enumerate() {
+                        eprintln!("LOG {} from {f} base {b}: {o:?}", i + 1);
+                    }
+                    eprintln!("WHO {who} rev {rev} local {:?} ids {:?}", r.local, p.s.sync_page_ids(p.id));
+                }
+                assert!(e.to_string().contains("resync"), "{e}");
+                self.resynced = true;
+            }
+        }
+    }
+    /// Everything sent and delivered until nothing is left.
+    fn settle(&mut self) {
+        for _ in 0..4 {
+            for who in 0..self.peers.len() {
+                self.send(who);
+            }
+            for who in 0..self.peers.len() {
+                self.deliver(who);
+            }
+        }
+    }
+}
+
+fn rnd_with(seed: u64) -> impl FnMut(u64) -> u64 {
+    let mut seed = seed;
+    move |n| {
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;
         seed % n
-    };
-    for _round in 0..60 {
-        let mut peers: Vec<(Session, DocId, usize)> = (0..2)
-            .map(|_| {
-                let mut s = Session::new().with_clock(|| 1_700_000_000);
-                let id = s.open("form.pdf", None, Arc::new(form_fixture()), None).unwrap();
-                s.sync_keys_start(id).unwrap();
-                (s, id, 0)
-            })
-            .collect();
-        // The server's log: who sent it and what.
-        let mut log: Vec<(usize, SyncOp)> = Vec::new();
-        let submit = |peers: &mut Vec<(Session, DocId, usize)>, log: &mut Vec<(usize, SyncOp)>, who: usize| {
-            let (s, id, _) = &mut peers[who];
-            log.extend(s.take_sync_ops(*id).into_iter().map(|op| (who, op)));
-        };
-        let deliver = |peers: &mut Vec<(Session, DocId, usize)>, log: &Vec<(usize, SyncOp)>, who: usize| {
-            let (s, id, cursor) = &mut peers[who];
-            for (from, op) in &log[*cursor..] {
-                if *from == who {
-                    if let SyncOp::Reg(r) = op {
-                        s.sync_ack(*id, std::slice::from_ref(&r.key));
-                    }
-                } else {
-                    s.sync_apply(*id, std::slice::from_ref(op)).unwrap();
-                }
-            }
-            *cursor = log.len();
-        };
+    }
+}
+
+/// Two editors change the same form at random (edits, undos) while a server orders their batches. Whatever
+/// the interleaving, both end with the same values.
+#[test]
+fn sync_registers_converge_under_random_concurrent_edits() {
+    let mut rnd = rnd_with(0x2545_f491_4f6c_dd1d);
+    for round in 0..60 {
+        let mut rig = Rig::new(2, &form_fixture());
         for _step in 0..40 {
             let who = rnd(2) as usize;
-            match rnd(5) {
+            let id = rig.peers[who].id;
+            let s = &mut rig.peers[who].s;
+            match rnd(6) {
                 0 => {
-                    let (s, id, _) = &mut peers[who];
-                    let _ = s.apply(*id, Edit::SetFieldValue { name: "name".into(), value: FieldValue::Text(format!("v{}", rnd(4))) });
+                    let _ = s.apply(id, Edit::SetFieldValue { name: "name".into(), value: FieldValue::Text(format!("v{}", rnd(4))) });
                 }
                 1 => {
-                    let (s, id, _) = &mut peers[who];
-                    let _ = s.apply(*id, Edit::SetFieldValue { name: "ok".into(), value: FieldValue::Check(rnd(2) == 1) });
+                    let _ = s.apply(id, Edit::SetFieldValue { name: "ok".into(), value: FieldValue::Check(rnd(2) == 1) });
                 }
                 2 => {
-                    let (s, id, _) = &mut peers[who];
-                    let _ = s.undo(*id);
+                    let _ = s.undo(id);
                 }
-                3 => submit(&mut peers, &mut log, who),
-                _ => deliver(&mut peers, &log, who),
+                3 => rig.send(who),
+                _ => rig.deliver(who),
             }
         }
-        // Everything handed out, then delivered in the server's order.
-        for who in 0..2 {
-            submit(&mut peers, &mut log, who);
-        }
-        for who in 0..2 {
-            deliver(&mut peers, &log, who);
-        }
-        for who in 0..2 {
-            submit(&mut peers, &mut log, who);
-        }
-        for who in 0..2 {
-            deliver(&mut peers, &log, who);
-        }
-        let read = |peers: &mut Vec<(Session, DocId, usize)>, who: usize, name: &str| {
-            let (s, id, _) = &mut peers[who];
-            format!("{:?}", sync_field(s, *id, name))
-        };
+        rig.settle();
         for name in ["name", "ok"] {
-            assert_eq!(read(&mut peers, 0, name), read(&mut peers, 1, name), "round {_round}: {name} differs");
+            let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+            let a = format!("{:?}", sync_field(&mut rig.peers[0].s, i0, name));
+            let b = format!("{:?}", sync_field(&mut rig.peers[1].s, i1, name));
+            assert_eq!(a, b, "round {round}: {name} differs");
         }
     }
+}
+
+/// The same with pages: moves, deletes, copies, turns and undos from three editors.
+#[test]
+fn sync_pages_converge_under_random_concurrent_edits() {
+    let mut rnd = rnd_with(0x9e37_79b9_7f4a_7c15);
+    let mut skipped = 0;
+    for round in 0..150 {
+        let mut rig = Rig::new(3, &fixture(4));
+        for _step in 0..40 {
+            let who = rnd(3) as usize;
+            let id = rig.peers[who].id;
+            let s = &mut rig.peers[who].s;
+            let n = s.get(id).unwrap().info.pages.len() as u64;
+            match rnd(9) {
+                0 => {
+                    let _ = s.apply(id, Edit::MovePages { pages: vec![rnd(n) as usize], to: rnd(n) as usize });
+                }
+                1 if n > 1 => {
+                    let _ = s.apply(id, Edit::DeletePages { pages: vec![rnd(n) as usize] });
+                }
+                2 => {
+                    let _ = s.apply(id, Edit::RotatePages { pages: vec![rnd(n) as usize], degrees: 90 });
+                }
+                3 if n < 8 => {
+                    let _ = s.apply(id, Edit::DuplicatePages { pages: vec![rnd(n) as usize], at: None });
+                }
+                4 => {
+                    let _ = s.undo(id);
+                }
+                5 => {
+                    let _ = s.redo(id);
+                }
+                6 => rig.send(who),
+                _ => rig.deliver(who),
+            }
+        }
+        rig.settle();
+        if rig.resynced {
+            skipped += 1;
+            continue;
+        }
+        let view = |p: &Peer| {
+            let d = p.s.docs.iter().find(|d| d.id == p.id).unwrap();
+            let cos = &d.editor.as_ref().unwrap().cos;
+            let ids = p.s.sync_page_ids(p.id);
+            let turns: Vec<i64> = pdfcraft_model::pages(cos).iter().map(|pg| pg.dict.get(b"Rotate").and_then(|r| cos.resolve(r).as_int()).unwrap_or(0)).collect();
+            (ids, turns)
+        };
+        let first = view(&rig.peers[0]);
+        for k in 1..3 {
+            if first != view(&rig.peers[k]) {
+                for (i, (f, b, o)) in rig.log.iter().enumerate() {
+                    eprintln!("LOG {} from {f} base {b}: {o:?}", i + 1);
+                }
+            }
+            assert_eq!(first, view(&rig.peers[k]), "round {round}: editor {k} differs");
+        }
+    }
+    assert!(skipped * 4 < 150, "too many rounds ended in a resync: {skipped}");
 }
 
 #[test]
@@ -8065,7 +8228,7 @@ fn page_order_goes_out_and_in_and_undo_leaves_the_others_changes() {
     b.undo(ib).unwrap();
     let back = b.take_sync_ops(ib);
     assert_eq!(page_nums(&b, ib).len(), 4);
-    assert!(back.iter().any(|o| matches!(o, SyncOp::Pages(craft_collab_ot::seq::SeqOp::Ins { id: 1, .. }))), "{back:?}");
+    assert!(back.iter().any(|o| matches!(o, SyncOp::Pages(craft_collab_ot::seq::SeqOp::Ins { id: FIRST_LEASED_ID, .. }))), "{back:?}");
     // A takes the page back with its content, in the same place, and nothing echoes.
     // The step names the page by hash; A has to fetch the bytes first (B's host uploads them).
     assert!(a.sync_apply(ia, &back).is_err(), "no page without its blob");
@@ -8083,7 +8246,8 @@ fn page_order_goes_out_and_in_and_undo_leaves_the_others_changes() {
         let cos = &s.docs.iter().find(|d| d.id == id).unwrap().editor.as_ref().unwrap().cos;
         pdfcraft_model::pages(cos).iter().map(|p| p.dict.get(b"PpmPid").and_then(|r| cos.resolve(r).as_int())).collect::<Vec<_>>()
     };
-    assert_eq!(ids(&a, ia)[1], Some(1));
+    // The page is back as a new element: a new id, so that no id comes into the list twice.
+    assert_eq!(ids(&a, ia)[1], Some(FIRST_LEASED_ID as i64));
     assert!(a.take_sync_ops(ia).is_empty());
     // The page A just got can be undone away on A and the undo list stays usable.
     a.apply(ia, Edit::RotatePages { pages: vec![1], degrees: 90 }).unwrap();
@@ -8163,7 +8327,6 @@ fn annotations_merge_by_property_and_the_later_write_wins_on_one_property() {
     let made = a.take_sync_ops(ia);
     assert!(made.iter().any(|o| matches!(o, SyncOp::Reg(r) if r.key.matches(':').count() == 1 && r.key.starts_with("annot:"))), "{made:?}");
     b.sync_apply(ib, &made).unwrap();
-    a.sync_ack(ia, &made.iter().filter_map(|o| if let SyncOp::Reg(r) = o { Some(r.key.clone()) } else { None }).collect::<Vec<_>>());
     let notes = |s: &Session, id: DocId| s.get(id).unwrap().info.annotations.len();
     assert_eq!(notes(&b, ib), 1);
     assert!(b.take_sync_ops(ib).is_empty(), "applying is not echoed");
@@ -8202,4 +8365,27 @@ fn annotations_stay_out_of_the_room_when_annot_sync_is_on() {
     let shape = Shape::Rectangle { rect: [20.0, 20.0, 60.0, 60.0] };
     a.apply(ia, Edit::AddAnnotation(NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: String::new(), author: "Ada".into() })).unwrap();
     assert!(a.take_sync_ops(ia).iter().all(|o| !matches!(o, SyncOp::Reg(r) if r.key.starts_with("annot:"))));
+}
+
+#[test]
+fn after_a_reset_the_dropped_edits_go_back_on_the_new_document() {
+    use craft_collab_ot::client::SyncClient;
+    let mut a = Session::new().with_clock(|| 1_700_000_000);
+    let ia = a.open("p.pdf", None, Arc::new(fixture(3)), None).unwrap();
+    a.sync_keys_start(ia).unwrap();
+    let mut client = SyncClient::<SyncOp>::new(0, 0);
+    a.apply(ia, Edit::MovePages { pages: vec![2], to: 0 }).unwrap();
+    a.apply(ia, Edit::RotatePages { pages: vec![1], degrees: 90 }).unwrap();
+    client.local_edit(a.take_sync_ops(ia));
+    // The room's saved copy is opened again (here: the same bytes); the unconfirmed edits come back from the client.
+    let dropped = client.reset(5);
+    assert!(!dropped.is_empty());
+    let mut b = Session::new().with_clock(|| 1_700_000_000);
+    let ib = b.open("p.pdf", None, Arc::new(fixture(3)), None).unwrap();
+    b.sync_keys_start(ib).unwrap();
+    assert!(b.sync_reapply(ib, &dropped).unwrap() >= 2);
+    assert_eq!(b.sync_page_ids(ib), vec![Some(3), Some(1), Some(2)]);
+    // They are the user's own changes again: handed out by the next take.
+    let again = b.take_sync_ops(ib);
+    assert_eq!(again, dropped);
 }
