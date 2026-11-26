@@ -1148,6 +1148,7 @@
 	The document's security settings don't allow this change	Dokumento saugos nuostatos neleidžia atlikti šio pakeitimo
 	This document was opened read-only, so it can't be changed	Dokumentas atidarytas tik skaitymui, todėl jo pakeisti negalima
 	This document's structure couldn't be read, so it can only be viewed	Dokumento struktūros nepavyko nuskaityti, todėl jį galima tik peržiūrėti
+	Not opened: unsaved changes. Save or close first.	Neatidaryta: yra neišsaugotų pakeitimų. Pirmiausia išsaugokite arba uždarykite.
 	The existing action will be preserved.	Esamas veiksmas bus išsaugotas.
 	The fonts PdfCraft writes with can't draw “{c}” ({code}), so it shows as ? in every PDF viewer. The text is saved.	„PdfCraft“ naudojami šriftai negali atvaizduoti simbolio „{c}“ ({code}), todėl visose PDF žiūryklėse jis rodomas kaip ?. Tekstas įrašytas.
 	The key is in the Windows certificate store, which may ask to allow PdfCraft to use it.	Raktas saugomas „Windows“ sertifikatų saugykloje; gali būti paprašyta leisti „PdfCraft“ juo naudotis.

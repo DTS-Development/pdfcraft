@@ -1139,6 +1139,7 @@ theme	Appearance	Giao diện
 	The document's security settings don't allow this change	Cài đặt bảo mật của tài liệu không cho phép thay đổi này
 	This document was opened read-only, so it can't be changed	Tài liệu này được mở ở chế độ chỉ đọc nên không thể thay đổi
 	This document's structure couldn't be read, so it can only be viewed	Không đọc được cấu trúc tài liệu nên chỉ có thể xem
+	Not opened: unsaved changes. Save or close first.	Chưa mở: có thay đổi chưa lưu. Hãy lưu hoặc đóng trước.
 	The existing action will be preserved.	Hành động hiện có sẽ được giữ nguyên.
 	The fonts PdfCraft writes with can't draw “{c}” ({code}), so it shows as ? in every PDF viewer. The text is saved.	Phông chữ mà PdfCraft dùng để ghi không thể vẽ “{c}” ({code}), nên nó hiển thị là ? trong mọi trình xem PDF. Văn bản vẫn được lưu.
 	The key is in the Windows certificate store, which may ask to allow PdfCraft to use it.	Khóa nằm trong kho chứng chỉ Windows, nơi có thể yêu cầu cho phép PdfCraft sử dụng nó.

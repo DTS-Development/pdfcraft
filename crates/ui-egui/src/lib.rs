@@ -3416,7 +3416,7 @@ impl eframe::App for PdfCraftApp {
                 if keep_view && self.first_dirty().is_some() {
                     self.session.set_open_ownership(if self.host_lock { host_lock::viewer_ownership() } else { Default::default() });
                     // The status line says it once; the page hears it as a failed open.
-                    self.notify("Not opened: unsaved changes. Save or close first.");
+                    self.notify_tr("Not opened: unsaved changes. Save or close first.");
                     if let Some(failed) = self.host_failed.as_mut() {
                         failed(&keep_view_refusal());
                     }
