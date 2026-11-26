@@ -4096,6 +4096,7 @@ impl Session {
         let entropy = self.entropy;
         let custom_data = self.annotation_custom_data.clone();
         let doc = self.doc_mut(id)?;
+        sync_lines::before_edit(doc, &edit);
         doc.edit_notices.clear();
         let name = doc.name.clone();
         let is_xfa = doc.info.xfa.is_some();

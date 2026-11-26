@@ -25,17 +25,21 @@ pub enum SyncOp {
     Reg(SyncReg),
     /// The order of the pages, as a list of page ids (see [`page_ids`]).
     Pages(craft_collab_ot::seq::SeqOp),
+    /// New text for a line or a paragraph (see [`crate::sync_lines`]).
+    Text(crate::sync_lines::TextOp),
 }
 
 /// What the document handed out so far, per key, and the generation it was compared at.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct KeySync {
     last: BTreeMap<String, String>,
-    seen: u64,
+    pub(crate) seen: u64,
     /// Ids of the pages the file came with, by page object; they never change and are never reused.
-    base_ids: BTreeMap<pdfcraft_cos::ObjRef, u64>,
+    pub(crate) base_ids: BTreeMap<pdfcraft_cos::ObjRef, u64>,
     /// The next id for a page made in this session (the server leases the range).
-    next_id: u64,
+    pub(crate) next_id: u64,
+    /// The text of the pages whose lines are tracked, by page id (built when a page's text is first edited).
+    pub(crate) lines: BTreeMap<u64, crate::sync_lines::PageLines>,
     /// The page order as last handed out.
     last_order: Vec<u64>,
     /// Changes found by a take that [`Session::sync_apply`] had to make first, for the next take.
@@ -45,7 +49,9 @@ pub(crate) struct KeySync {
     known_pages: std::collections::BTreeSet<pdfcraft_cos::ObjRef>,
     /// Why this side could not follow a remote change (a step that did not fit): set while the rest of the
     /// batch is applied, then reported once as a `resync` error.
-    desync: Option<String>,
+    pub(crate) desync: Option<String>,
+    /// A change made here that the others cannot be told (see [`Session::sync_take_gap`]).
+    pub(crate) gap: Option<String>,
     /// Every page id that has stood in the list: an id comes in once (undoing a delete brings the page back
     /// under a new id), which is what the list steps rely on.
     ever: std::collections::BTreeSet<u64>,
@@ -68,7 +74,7 @@ fn page_id(cos: &pdfcraft_cos::Document, page: &pdfcraft_model::Page, base: &BTr
 }
 
 /// The page ids in order, with `None` where a page has no id yet.
-fn page_ids(cos: &pdfcraft_cos::Document, base: &BTreeMap<pdfcraft_cos::ObjRef, u64>) -> Vec<Option<u64>> {
+pub(crate) fn page_ids(cos: &pdfcraft_cos::Document, base: &BTreeMap<pdfcraft_cos::ObjRef, u64>) -> Vec<Option<u64>> {
     pdfcraft_model::pages(cos).iter().map(|p| page_id(cos, p, base)).collect()
 }
 
@@ -183,6 +189,7 @@ impl craft_collab_ot::core::Transform for SyncOp {
         match (self, other) {
             (SyncOp::Reg(a), SyncOp::Reg(b)) => a.transform(b, a_first).into_iter().map(SyncOp::Reg).collect(),
             (SyncOp::Pages(a), SyncOp::Pages(b)) => a.transform(b, a_first).into_iter().map(SyncOp::Pages).collect(),
+            (SyncOp::Text(a), SyncOp::Text(b)) => a.transform(b, a_first).into_iter().map(SyncOp::Text).collect(),
             _ => vec![self.clone()],
         }
     }
@@ -249,8 +256,14 @@ impl Session {
         let last_order: Vec<u64> = pages.iter().map(|p| base_ids[&p.obj]).collect();
         let last = read_keys(&editor.cos, &base_ids, doc.sync.is_none());
         let blobs = doc.keysync.take().map(|k| k.blobs).unwrap_or_default();
-        doc.keysync = Some(KeySync { last, seen: doc.generation, base_ids, next_id: first_id, ever: last_order.iter().copied().collect(), last_order, stash: Vec::new(), desync: None, known_pages: pages.iter().map(|p| p.obj).collect(), blobs, outgoing: Vec::new() });
+        doc.keysync = Some(KeySync { last, seen: doc.generation, base_ids, next_id: first_id, ever: last_order.iter().copied().collect(), last_order, stash: Vec::new(), desync: None, gap: None, lines: BTreeMap::new(), known_pages: pages.iter().map(|p| p.obj).collect(), blobs, outgoing: Vec::new() });
         Ok(())
+    }
+
+    /// Why this side's text cannot be sent as steps, once (a change that is not a line or paragraph edit): the
+    /// host opens the room's saved copy again (`client.reset`), which drops this side's unconfirmed changes.
+    pub fn sync_take_gap(&mut self, id: DocId) -> Option<String> {
+        self.doc_mut(id).ok()?.keysync.as_mut()?.gap.take()
     }
 
     /// The registers the user's edits changed since this was last called (also what undo and redo
@@ -340,7 +353,8 @@ impl Session {
         let mut out: Vec<SyncReg> = now.iter().filter(|(k, v)| st.last.get(*k) != Some(v)).map(|(k, v)| SyncReg::set(k.clone(), serde_json::Value::String(v.clone()))).collect();
         // A page's turn is kept for the id even when the page is gone: it comes back with undo, with its turn.
         out.extend(st.last.keys().filter(|k| !now.contains_key(*k) && !k.starts_with("page:")).map(|k| SyncReg::del(k.clone())));
-        let out: Vec<SyncOp> = page_ops.into_iter().map(SyncOp::Pages).chain(out.into_iter().map(SyncOp::Reg)).collect();
+        let text_ops = crate::sync_lines::diff_text(st, &editor.cos);
+        let out: Vec<SyncOp> = page_ops.into_iter().map(SyncOp::Pages).chain(text_ops.into_iter().map(SyncOp::Text)).chain(out.into_iter().map(SyncOp::Reg)).collect();
         let kept: Vec<(String, String)> = st.last.iter().filter(|(k, _)| k.starts_with("page:") && !now.contains_key(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();
         st.last = now;
         st.last.extend(kept);
@@ -397,6 +411,7 @@ impl Session {
             return Err(EditError::Invalid("take_sync_ops must come before sync_apply".into()));
         }
         let mut applied = Self::apply_page_ops(doc, all, own)?;
+        applied += crate::sync_lines::apply_text(doc, all, own)?;
         let ops: Vec<&SyncReg> = all.iter().filter_map(|o| if let SyncOp::Reg(r) = o { Some(r) } else { None }).collect();
         if ops.is_empty() {
             return Ok(applied);

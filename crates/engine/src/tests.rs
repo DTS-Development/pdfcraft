@@ -7937,6 +7937,9 @@ struct Rig {
     blobs: std::collections::HashMap<String, Arc<Vec<u8>>>,
     /// How many remote batches left a stand-in page in a document (two people deleted the last pages).
     stand_ins: usize,
+    /// An editor was told to open the room's saved copy again (a step did not fit, or its text change could not
+    /// be told): the round is not compared.
+    broken: bool,
 }
 
 impl Rig {
@@ -7951,22 +7954,39 @@ impl Rig {
                 Peer { s, id, client: craft_collab_ot::client::SyncClient::new(0, 0), cursor: 0, model }
             })
             .collect();
-        Rig { peers, log: Vec::new(), blobs: Default::default(), stand_ins: 0 }
+        Rig { peers, log: Vec::new(), blobs: Default::default(), stand_ins: 0, broken: false }
     }
     /// The page ids the document holds, without the stand-in page that keeps a document from being empty.
+    fn tables_match(&self, who: usize, what: &str) {
+        let p = &self.peers[who];
+        let d = p.s.docs.iter().find(|d| d.id == p.id).unwrap();
+        if let Some(t) = d.keysync.as_ref().unwrap().lines.values().next() {
+            let now = page_text(p);
+            assert!(t.texts == now && t.ids.len() == now.len(), "{what} at {who}: table {t:?} text {now:?}");
+        }
+    }
     fn real_ids(p: &Peer) -> Vec<u64> {
         p.s.sync_page_ids(p.id).into_iter().flatten().filter(|i| *i != 1 << 62).collect()
     }
     /// What the user did since the last look goes to the client's buffer (always before anything is received).
     fn local(&mut self, who: usize) {
+        if self.broken {
+            return;
+        }
         let p = &mut self.peers[who];
         let ops = p.s.take_sync_ops(p.id);
+        if let Some(why) = p.s.sync_take_gap(p.id) {
+            let _ = why;
+            self.broken = true;
+            return;
+        }
         Rig::model_apply(&mut p.model, &ops, &format!("local of {who}"));
         assert_eq!(p.model, Rig::real_ids(p), "local of {who}: ops {ops:?}");
         for (h, b) in p.s.take_sync_blobs(p.id) {
             self.blobs.insert(h, b);
         }
         p.client.local_edit(ops);
+        self.tables_match(who, "after local");
     }
     /// The list the page steps describe: every step must fit it.
     fn model_apply(model: &mut Vec<u64>, ops: &[SyncOp], what: &str) {
@@ -7995,13 +8015,16 @@ impl Rig {
     }
     fn send(&mut self, who: usize) {
         self.local(who);
+        if self.broken {
+            return;
+        }
         if let Some(b) = self.peers[who].client.next_send() {
             self.log.push((who, b.base, b.ops));
         }
     }
     fn deliver(&mut self, who: usize) {
         self.local(who);
-        while self.peers[who].cursor < self.log.len() {
+        while !self.broken && self.peers[who].cursor < self.log.len() {
             let rev = self.peers[who].cursor as u64 + 1;
             let (from, base, ops) = self.log[self.peers[who].cursor].clone();
             self.peers[who].cursor += 1;
@@ -8015,11 +8038,18 @@ impl Rig {
                 p.s.sync_blob_put(p.id, &h, self.blobs[&h].to_vec()).unwrap();
             }
             Rig::model_apply(&mut p.model, &r.local, &format!("remote at {who} rev {rev}"));
-            p.s.sync_apply(p.id, &r.local).unwrap_or_else(|e| panic!("remote at {who} rev {rev}: {e}"));
+            if let Err(e) = p.s.sync_apply(p.id, &r.local) {
+                assert!(e.to_string().contains("resync"), "remote at {who} rev {rev}: {e}");
+                self.broken = true;
+                return;
+            }
             assert_eq!(p.model, Rig::real_ids(p), "after remote at {who} rev {rev}: {:?}", r.local);
-            if p.s.sync_page_ids(p.id).contains(&Some(1 << 62)) {
+            let stand = p.s.sync_page_ids(p.id).contains(&Some(1 << 62));
+            let local = r.local.clone();
+            if stand {
                 self.stand_ins += 1;
             }
+            self.tables_match(who, &format!("after remote rev {rev} {local:?}"));
         }
     }
     /// Everything sent and delivered until nothing is left.
@@ -8411,4 +8441,130 @@ fn a_step_that_does_not_fit_is_skipped_and_the_rest_of_the_batch_goes_in() {
     assert!(a.take_sync_ops(ia).is_empty());
     // The error is reported once.
     assert!(a.sync_apply(ia, &[]).is_ok());
+}
+
+/// One page with two paragraphs of two lines each.
+fn text_fixture() -> Vec<u8> {
+    let mut objs: Vec<Vec<u8>> = vec![b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()];
+    objs.push(b"<< /Type /Pages /Kids [4 0 R] /Count 1 /MediaBox [0 0 400 300] >>".to_vec());
+    objs.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec());
+    objs.push(b"<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Resources << /Font << /F1 3 0 R >> >> >>".to_vec());
+    let body = "BT /F1 12 Tf 20 250 Td (alpha one two) Tj 0 -14 Td (three four five) Tj ET BT /F1 12 Tf 20 150 Td (beta six) Tj 0 -14 Td (seven eight) Tj ET";
+    objs.push(format!("<< /Length {} >>\nstream\n{body}\nendstream", body.len()).into_bytes());
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(o);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    out
+}
+
+fn page_text(p: &Peer) -> Vec<String> {
+    let d = p.s.docs.iter().find(|d| d.id == p.id).unwrap();
+    pdfcraft_edit::text_lines(&d.editor.as_ref().unwrap().cos, 0).unwrap().into_iter().map(|l| l.text).collect()
+}
+
+#[test]
+fn text_edits_of_different_lines_both_stay_and_the_same_line_goes_to_the_later_write() {
+    let mut rig = Rig::new(2, &text_fixture());
+    assert_eq!(page_text(&rig.peers[0]), vec!["alpha one two", "three four five", "beta six", "seven eight"]);
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line: 0, text: "ALPHA".into() }).unwrap();
+    rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 2, text: "BETA".into() }).unwrap();
+    rig.settle();
+    let want = vec!["ALPHA", "three four five", "BETA", "seven eight"];
+    assert_eq!(page_text(&rig.peers[0]), want);
+    assert_eq!(page_text(&rig.peers[1]), want);
+    // The same line: peer 0's write reaches the server first, peer 1's is later and wins.
+    rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line: 3, text: "first".into() }).unwrap();
+    rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 3, text: "second".into() }).unwrap();
+    rig.send(0);
+    rig.send(1);
+    rig.settle();
+    assert_eq!(page_text(&rig.peers[0])[3], "second");
+    assert_eq!(page_text(&rig.peers[1])[3], "second");
+}
+
+#[test]
+fn a_line_edit_after_a_rewrap_of_its_paragraph_is_not_lost_and_before_it_the_rewrap_wins() {
+    let long = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty";
+    for line_edit_last in [true, false] {
+        let mut rig = Rig::new(2, &text_fixture());
+        let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+        rig.peers[0].s.apply(i0, Edit::EditTextBlock { page: 0, block: 0, text: long.into(), style: Default::default() }).unwrap();
+        rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 1, text: "LINE".into() }).unwrap();
+        if line_edit_last {
+            rig.send(0);
+            rig.send(1);
+        } else {
+            rig.send(1);
+            rig.send(0);
+        }
+        rig.settle();
+        let (a, b) = (page_text(&rig.peers[0]), page_text(&rig.peers[1]));
+        assert_eq!(a, b, "line edit last: {line_edit_last}");
+        let joined = a.join(" ");
+        if line_edit_last {
+            assert!(joined.starts_with("alpha one two LINE"), "{a:?}");
+            assert!(!joined.contains("thirteen"), "{a:?}");
+        } else {
+            assert!(joined.contains("thirteen") && !joined.contains("LINE"), "{a:?}");
+        }
+        // The other paragraph is untouched.
+        assert!(joined.ends_with("beta six seven eight"), "{a:?}");
+    }
+}
+
+/// Text edits of lines and paragraphs, undos and redos from three editors: all end with the same text.
+#[test]
+fn sync_text_converges_under_random_concurrent_edits() {
+    let mut rnd = rnd_with(0x3c6e_f372_fe94_f82b);
+    let mut broken = 0;
+    for round in 0..200 {
+        let mut rig = Rig::new(3, &text_fixture());
+        for _step in 0..30 {
+            let who = rnd(3) as usize;
+            let id = rig.peers[who].id;
+            let n = page_text(&rig.peers[who]).len() as u64;
+            let s = &mut rig.peers[who].s;
+            match rnd(9) {
+                0 | 1 => {
+                    let _ = s.apply(id, Edit::EditTextLine { page: 0, line: rnd(n) as usize, text: format!("l{}", rnd(50)) });
+                }
+                2 => {
+                    let words = 1 + rnd(7);
+                    let text = (0..words).map(|k| format!("w{}x{}", rnd(9), k)).collect::<Vec<_>>().join(" ");
+                    let _ = s.apply(id, Edit::EditTextBlock { page: 0, block: rnd(2) as usize, text, style: Default::default() });
+                }
+                3 => {
+                    let _ = s.undo(id);
+                }
+                4 => {
+                    let _ = s.redo(id);
+                }
+                5 | 6 => rig.send(who),
+                _ => rig.deliver(who),
+            }
+        }
+        rig.settle();
+        if rig.broken {
+            broken += 1;
+            continue;
+        }
+        let first = page_text(&rig.peers[0]);
+        for k in 1..3 {
+            assert_eq!(first, page_text(&rig.peers[k]), "round {round}: editor {k} differs");
+        }
+    }
+    eprintln!("text fuzz: {broken} of 200 rounds needed a reset");
+    assert!(broken < 100, "too many rounds needed a reset: {broken}");
 }
