@@ -4596,7 +4596,16 @@ impl Session {
     /// user was told about reaches the disk (#1937). Not a signed one: a full rewrite would
     /// break its signatures, so with no edits it keeps its bytes, damage and all.
     pub fn save_bytes(&self, id: DocId) -> Result<Arc<Vec<u8>>, EditError> {
-        self.save_bytes_inner(id, false)
+        self.save_bytes_inner(id, false, false)
+    }
+
+    /// [`Self::save_bytes`] for the saved copy a concurrent-editing room keeps: it also carries the ids of
+    /// the text lines (`/PpmLines` in the page dictionaries), so a copy opened from it names its lines as
+    /// the room does. Only this copy has them: a file the user saves or exports never does, and the
+    /// working document is not changed. A signed file gets none (a change after the signature would break it);
+    /// its copy is the plain save.
+    pub fn sync_room_copy(&self, id: DocId, name_annots: bool) -> Result<Arc<Vec<u8>>, EditError> {
+        self.save_bytes_inner(id, name_annots, true)
     }
 
     /// [`Self::save_bytes`] for a host that keeps comments by `/NM`: every comment without one
@@ -4605,10 +4614,10 @@ impl Session {
     /// delivered leaves no trace. Once stored ([`Self::mark_saved`]) the names are the file's own
     /// and the next save keeps them. Replies point at their comment by object, so they need nothing.
     pub fn save_bytes_named(&self, id: DocId) -> Result<Arc<Vec<u8>>, EditError> {
-        self.save_bytes_inner(id, true)
+        self.save_bytes_inner(id, true, false)
     }
 
-    fn save_bytes_inner(&self, id: DocId, name_annots: bool) -> Result<Arc<Vec<u8>>, EditError> {
+    fn save_bytes_inner(&self, id: DocId, name_annots: bool, line_ids: bool) -> Result<Arc<Vec<u8>>, EditError> {
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
         let Some(editor) = doc.editor.as_ref() else { return Ok(doc.bytes.clone()) };
         let named = if name_annots {
@@ -4617,7 +4626,15 @@ impl Session {
         } else {
             None
         };
-        let cos = named.as_ref().unwrap_or(&editor.cos);
+        let with_ids = match doc.keysync.as_ref().filter(|_| line_ids && !doc.is_signed()) {
+            Some(st) => {
+                let mut c = named.clone().unwrap_or_else(|| editor.cos.clone());
+                sync_lines::write_ids(&mut c, st);
+                Some(c)
+            }
+            None => None,
+        };
+        let cos = with_ids.as_ref().or(named.as_ref()).unwrap_or(&editor.cos);
         let on_saved = Arc::ptr_eq(cos.bytes(), &editor.saved);
         if !cos.is_modified() && on_saved && (!cos.reconstructed() || doc.is_signed()) {
             return Ok(editor.saved.clone());

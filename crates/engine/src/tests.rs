@@ -8546,6 +8546,89 @@ fn a_line_edit_after_a_rewrap_of_its_paragraph_is_not_lost_and_before_it_the_rew
     }
 }
 
+fn contains(bytes: &[u8], needle: &[u8]) -> bool {
+    bytes.windows(needle.len()).any(|w| w == needle)
+}
+
+fn look_at(s: &Session, id: DocId) -> Vec<String> {
+    let d = s.docs.iter().find(|d| d.id == id).unwrap();
+    pdfcraft_edit::text_lines(&d.editor.as_ref().unwrap().cos, 0).unwrap().into_iter().map(|l| l.text).collect()
+}
+
+const LONG_PARA: &str = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen";
+
+/// The room's saved copy carries the line ids, so a copy opened from it names its lines as the room does;
+/// a file the user saves or exports does not carry them.
+#[test]
+fn the_rooms_saved_copy_carries_line_ids_and_a_users_export_does_not() {
+    let mut rig = Rig::new(2, &text_fixture());
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    rig.peers[0].s.apply(i0, Edit::EditTextBlock { page: 0, block: 0, text: LONG_PARA.into(), style: Default::default() }).unwrap();
+    rig.send(0);
+    rig.settle();
+    assert!(!contains(&rig.peers[1].s.save_bytes(i1).unwrap(), b"PpmLines"), "an export has no line ids");
+    let copy = rig.peers[1].s.sync_room_copy(i1, false).unwrap();
+    assert!(contains(&copy, b"PpmLines"), "the room's copy has them");
+    assert!(!contains(&rig.peers[1].s.save_bytes(i1).unwrap(), b"PpmLines"), "making the copy does not put them into the document");
+    // A late joiner opens the copy and follows the lines by the same ids.
+    let mut late = Session::new().with_clock(|| 1_700_000_000);
+    let lid = late.open("p.pdf", None, copy.clone(), None).unwrap();
+    late.sync_keys_start_at(lid, FIRST_LEASED_ID + 9000).unwrap();
+    assert_eq!(look_at(&late, lid), page_text(&rig.peers[0]));
+    rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line: 2, text: "EDITED".into() }).unwrap();
+    let ops = rig.peers[0].s.take_sync_ops(i0);
+    assert!(!ops.is_empty());
+    late.sync_apply(lid, &ops).unwrap();
+    assert_eq!(look_at(&late, lid), page_text(&rig.peers[0]));
+    // What the joiner saves has none of it, in no revision of the file.
+    assert!(!contains(&late.save_bytes(lid).unwrap(), b"PpmLines"));
+}
+
+/// A signed file's room copy is the plain save (line ids would be a change after the signature): still valid.
+#[test]
+fn a_signed_rooms_copy_stays_valid_and_has_no_line_ids() {
+    let p12 = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../sign/tests/data/ec-p256.p12")).unwrap();
+    let digital_id = sign::pkcs12::open(&p12, "test").unwrap();
+    let mut s = Session::new().with_clock(|| 1_800_000_000);
+    let id = s.open("fixture.pdf", None, Arc::new(text_fixture()), None).unwrap();
+    s.sync_keys_start(id).unwrap();
+    s.apply(id, Edit::EditTextBlock { page: 0, block: 0, text: LONG_PARA.into(), style: Default::default() }).unwrap();
+    let ops = s.take_sync_ops(id);
+    assert!(ops.iter().any(|o| matches!(o, SyncOp::Text(_))));
+    let signed = s.sign(id, &digital_id, SignOptions { page: 0, rect: Some([20.0, 20.0, 180.0, 60.0]), ..SignOptions::default() }).unwrap();
+    s.mark_signed(id, signed, None).unwrap();
+    s.set_trusted_certificates(vec![digital_id.certificate.clone()]);
+    let copy = s.sync_room_copy(id, false).unwrap();
+    assert!(!contains(&copy, b"PpmLines"));
+    let mut u = Session::new().with_clock(|| 1_800_000_000);
+    u.set_trusted_certificates(vec![digital_id.certificate.clone()]);
+    let uid = u.open("room.pdf", None, copy.clone(), None).unwrap();
+    assert_eq!(u.get(uid).unwrap().signatures[0].status, SignatureStatus::Valid);
+    // Opening it for editing keeps the file valid when saved again.
+    u.sync_keys_start(uid).unwrap();
+    assert_eq!(u.get(uid).unwrap().signatures[0].status, SignatureStatus::Valid);
+}
+
+/// The line ids add no PDF/A finding.
+#[test]
+fn the_rooms_copy_of_a_pdfa_file_has_the_same_pdfa_findings() {
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("a.pdf", None, Arc::new(text_fixture()), None).unwrap();
+    s.apply(id, Edit::ConvertPdfA { level: pdfcraft_preflight::Level::A2b }).unwrap();
+    s.sync_keys_start(id).unwrap();
+    s.apply(id, Edit::EditTextBlock { page: 0, block: 0, text: LONG_PARA.into(), style: Default::default() }).unwrap();
+    let _ = s.take_sync_ops(id);
+    let plain = s.save_bytes(id).unwrap();
+    let copy = s.sync_room_copy(id, false).unwrap();
+    assert!(contains(&copy, b"PpmLines"));
+    let findings = |bytes: Arc<Vec<u8>>| {
+        let mut t = Session::new().with_clock(|| 1_700_000_000);
+        let tid = t.open("x.pdf", None, bytes, None).unwrap();
+        t.get(tid).unwrap().pdfa_verify(pdfcraft_preflight::Level::A2b).len()
+    };
+    assert_eq!(findings(copy), findings(plain));
+}
+
 /// A paragraph that grows into the next one (the page then reads them as one) is still told as a write of
 /// lines, and an edit in the other paragraph at the same time is kept; nobody has to open the room again.
 #[test]

@@ -249,14 +249,20 @@ impl Session {
     /// [`Self::sync_keys_start`] with the first id the server leased for pages made here.
     pub fn sync_keys_start_at(&mut self, id: DocId, first_id: u64) -> Result<(), EditError> {
         let doc = self.doc_mut(id)?;
-        let editor = doc.editor.as_ref().ok_or_else(|| EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default()))?;
+        let signed = doc.is_signed();
+        let editor = doc.editor.as_mut().ok_or_else(|| EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default()))?;
+        // A room's saved copy carries the ids of the text lines: they come out of the document and into the
+        // tracking (only where the page's text is still the one they were saved with).
+        let pages0 = pdfcraft_model::pages(&editor.cos);
+        let base0: BTreeMap<_, _> = pages0.iter().enumerate().map(|(i, p)| (p.obj, page_id(&editor.cos, p, &BTreeMap::new()).unwrap_or(i as u64 + 1))).collect();
+        let lines = crate::sync_lines::read_ids(&mut editor.cos, &base0, signed);
         let pages = pdfcraft_model::pages(&editor.cos);
         // A file that already carries ids (a saved copy of a session) keeps them; the rest count from 1.
         let base_ids: BTreeMap<_, _> = pages.iter().enumerate().map(|(i, p)| (p.obj, page_id(&editor.cos, p, &BTreeMap::new()).unwrap_or(i as u64 + 1))).collect();
         let last_order: Vec<u64> = pages.iter().map(|p| base_ids[&p.obj]).collect();
         let last = read_keys(&editor.cos, &base_ids, doc.sync.is_none());
         let blobs = doc.keysync.take().map(|k| k.blobs).unwrap_or_default();
-        doc.keysync = Some(KeySync { last, seen: doc.generation, base_ids, next_id: first_id, ever: last_order.iter().copied().collect(), last_order, stash: Vec::new(), desync: None, gap: None, lines: BTreeMap::new(), known_pages: pages.iter().map(|p| p.obj).collect(), blobs, outgoing: Vec::new() });
+        doc.keysync = Some(KeySync { last, seen: doc.generation, base_ids, next_id: first_id, ever: last_order.iter().copied().collect(), last_order, stash: Vec::new(), desync: None, gap: None, lines, known_pages: pages.iter().map(|p| p.obj).collect(), blobs, outgoing: Vec::new() });
         Ok(())
     }
 

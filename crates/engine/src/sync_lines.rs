@@ -400,6 +400,69 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
     Ok(done)
 }
 
+const LINES_KEY: &[u8] = b"PpmLines";
+const LINES_SUM: &[u8] = b"PpmLinesH";
+
+/// A short fingerprint of a page's line texts: the saved ids only apply to the text they were saved with.
+fn texts_sum(texts: &[String]) -> String {
+    crate::sync_keys::blob_hash(texts.join("\n").as_bytes())[..32].to_string()
+}
+
+/// Write the line ids of every followed page whose ids are not the default (position + 1) into the page
+/// dictionaries of `cos`, a copy made for the room's saved file. They are never written into the working
+/// document, so a file the user saves or exports does not have them.
+pub(crate) fn write_ids(cos: &mut pdfcraft_cos::Document, st: &KeySync) {
+    for (pi, page) in pdfcraft_model::pages(cos).iter().enumerate() {
+        let Some(Some(pid)) = page_ids(cos, &st.base_ids).get(pi).copied() else { continue };
+        let Some(t) = st.lines.get(&pid) else { continue };
+        if t.ids.iter().enumerate().all(|(k, id)| *id == k as u64 + 1) {
+            continue;
+        }
+        // Ids with the top bit set go as the same bits read as a signed number.
+        let ids: Vec<pdfcraft_cos::Object> = t.ids.iter().map(|id| pdfcraft_cos::Object::Int(*id as i64)).collect();
+        let sum = texts_sum(&t.texts);
+        let _ = cos.update_dict(page.obj, |d| {
+            d.set(LINES_KEY.to_vec(), pdfcraft_cos::Object::Array(ids));
+            d.set(LINES_SUM.to_vec(), pdfcraft_cos::PdfString::text(&sum));
+        });
+    }
+}
+
+/// Take the line ids out of the page dictionaries of a room's saved file (they stay out of the working
+/// document) and return those that still fit the page's text.
+pub(crate) fn read_ids(cos: &mut pdfcraft_cos::Document, base: &BTreeMap<pdfcraft_cos::ObjRef, u64>, signed: bool) -> BTreeMap<u64, PageLines> {
+    let mut out = BTreeMap::new();
+    let mut found = false;
+    for (pi, page) in pdfcraft_model::pages(cos).iter().enumerate() {
+        if page.dict.get(LINES_KEY).is_none() {
+            continue;
+        }
+        found = true;
+        let ids: Vec<u64> = page
+            .dict
+            .get(LINES_KEY)
+            .and_then(|o| cos.resolve(o).as_array().map(|a| a.iter().filter_map(|x| cos.resolve(x).as_int()).map(|n| n as u64).collect()))
+            .unwrap_or_default();
+        let sum = page.dict.get(LINES_SUM).and_then(|o| cos.resolve(o).as_string().map(|s| s.to_text()));
+        if let (Some(pid), Some(r)) = (page_ids(cos, base).get(pi).copied().flatten(), read_page(cos, pi))
+            && ids.len() == r.texts.len()
+            && sum.as_deref() == Some(texts_sum(&r.texts).as_str())
+        {
+            out.insert(pid, PageLines { ids, texts: r.texts, blocks: r.blocks });
+        }
+        let _ = cos.update_dict(page.obj, |d| {
+            d.remove(LINES_KEY);
+            d.remove(LINES_SUM);
+        });
+    }
+    // The copy the user saves must not carry the key anywhere in its bytes: a full rewrite drops the old
+    // revision that holds it (a signed file cannot be rewritten; its earlier revision stays as it is).
+    if found && !signed {
+        cos.require_full_save();
+    }
+    out
+}
+
 /// Hook for the edit path: the baseline of the page whose text is about to be edited.
 pub(crate) fn before_edit(doc: &mut crate::Document, edit: &crate::Edit) {
     if doc.keysync.is_none() {
