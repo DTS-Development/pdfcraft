@@ -7897,12 +7897,12 @@ fn sync_registers_follow_edits_undo_and_remote_changes_without_echo() {
 
     // A local edit goes out as one register; asking again gives nothing.
     s.apply(id, Edit::SetFieldValue { name: "name".into(), value: FieldValue::Text("Ada".into()) }).unwrap();
-    assert_eq!(s.take_sync_ops(id), vec![SyncReg::set("field:name", serde_json::json!("tAda"))]);
+    assert_eq!(s.take_sync_ops(id), vec![SyncOp::Reg(SyncReg::set("field:name", serde_json::json!("tAda")))]);
     assert!(s.take_sync_ops(id).is_empty());
 
     // Someone else checks the box: applied, no undo step, no dirty change, no echo.
     let undo_before = s.get(id).unwrap().can_undo().map(str::to_owned);
-    let n = s.sync_apply(id, &[SyncReg::set("field:ok", serde_json::json!("c1"))]).unwrap();
+    let n = s.sync_apply(id, &[SyncOp::Reg(SyncReg::set("field:ok", serde_json::json!("c1")))]).unwrap();
     assert_eq!(n, 1);
     assert_eq!(sync_field(&mut s, id, "ok"), FieldValue::Check(true));
     assert_eq!(s.get(id).unwrap().can_undo().map(str::to_owned), undo_before);
@@ -7912,14 +7912,14 @@ fn sync_registers_follow_edits_undo_and_remote_changes_without_echo() {
     s.undo(id).unwrap();
     assert_eq!(sync_field(&mut s, id, "name"), FieldValue::Text(String::new()));
     assert_eq!(sync_field(&mut s, id, "ok"), FieldValue::Check(true));
-    assert_eq!(s.take_sync_ops(id), vec![SyncReg::set("field:name", serde_json::json!("t"))]);
+    assert_eq!(s.take_sync_ops(id), vec![SyncOp::Reg(SyncReg::set("field:name", serde_json::json!("t")))]);
 
     // A key I changed and have not handed out keeps my value against a remote one (mine is later).
     s.apply(id, Edit::SetFieldValue { name: "name".into(), value: FieldValue::Text("Mine".into()) }).unwrap();
-    let n = s.sync_apply(id, &[SyncReg::set("field:name", serde_json::json!("tTheirs"))]).unwrap();
+    let n = s.sync_apply(id, &[SyncOp::Reg(SyncReg::set("field:name", serde_json::json!("tTheirs")))]).unwrap();
     assert_eq!(n, 0);
     assert_eq!(sync_field(&mut s, id, "name"), FieldValue::Text("Mine".into()));
-    assert_eq!(s.take_sync_ops(id), vec![SyncReg::set("field:name", serde_json::json!("tMine"))]);
+    assert_eq!(s.take_sync_ops(id), vec![SyncOp::Reg(SyncReg::set("field:name", serde_json::json!("tMine")))]);
 }
 
 /// Two sessions edit the same form at random (edits, undos) and exchange registers through a
@@ -7943,16 +7943,18 @@ fn sync_registers_converge_under_random_concurrent_edits() {
             })
             .collect();
         // The server's log: who sent it and what.
-        let mut log: Vec<(usize, SyncReg)> = Vec::new();
-        let submit = |peers: &mut Vec<(Session, DocId, usize)>, log: &mut Vec<(usize, SyncReg)>, who: usize| {
+        let mut log: Vec<(usize, SyncOp)> = Vec::new();
+        let submit = |peers: &mut Vec<(Session, DocId, usize)>, log: &mut Vec<(usize, SyncOp)>, who: usize| {
             let (s, id, _) = &mut peers[who];
             log.extend(s.take_sync_ops(*id).into_iter().map(|op| (who, op)));
         };
-        let deliver = |peers: &mut Vec<(Session, DocId, usize)>, log: &Vec<(usize, SyncReg)>, who: usize| {
+        let deliver = |peers: &mut Vec<(Session, DocId, usize)>, log: &Vec<(usize, SyncOp)>, who: usize| {
             let (s, id, cursor) = &mut peers[who];
             for (from, op) in &log[*cursor..] {
                 if *from == who {
-                    s.sync_ack(*id, std::slice::from_ref(&op.key));
+                    if let SyncOp::Reg(r) = op {
+                        s.sync_ack(*id, std::slice::from_ref(&r.key));
+                    }
                 } else {
                     s.sync_apply(*id, std::slice::from_ref(op)).unwrap();
                 }
@@ -7999,4 +8001,94 @@ fn sync_registers_converge_under_random_concurrent_edits() {
             assert_eq!(read(&mut peers, 0, name), read(&mut peers, 1, name), "round {_round}: {name} differs");
         }
     }
+}
+
+#[test]
+fn order_ops_turn_one_page_order_into_another() {
+    use craft_collab_ot::core::Doc;
+    use craft_collab_ot::seq::SeqDoc;
+    let mut seed = 7_u64;
+    let mut rnd = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for _ in 0..500 {
+        let old: Vec<u64> = (1..=rnd(7) as u64 + 1).collect();
+        let mut new: Vec<u64> = old.iter().copied().filter(|_| rnd(4) != 0).collect();
+        for k in 0..rnd(3) {
+            let at = rnd(new.len() + 1);
+            new.insert(at, 100 + k as u64);
+        }
+        for i in (1..new.len()).rev() {
+            if rnd(3) == 0 {
+                new.swap(i, rnd(i + 1));
+            }
+        }
+        let mut doc = SeqDoc(old.iter().map(|&i| (i, serde_json::Value::Null)).collect());
+        for op in crate::sync_keys::order_ops(&old, &new) {
+            doc.apply(&op).unwrap();
+        }
+        assert_eq!(doc.0.iter().map(|e| e.0).collect::<Vec<_>>(), new, "from {old:?}");
+    }
+}
+
+fn page_nums(s: &Session, id: DocId) -> Vec<u64> {
+    let cos = &s.docs.iter().find(|d| d.id == id).unwrap().editor.as_ref().unwrap().cos;
+    pdfcraft_model::pages(cos).iter().map(|p| p.obj.num as u64).collect()
+}
+
+#[test]
+fn page_order_goes_out_and_in_and_undo_leaves_the_others_changes() {
+    let mut a = Session::new().with_clock(|| 1_700_000_000);
+    let ia = a.open("p.pdf", None, Arc::new(fixture(4)), None).unwrap();
+    let mut b = Session::new().with_clock(|| 1_700_000_000);
+    let ib = b.open("p.pdf", None, Arc::new(fixture(4)), None).unwrap();
+    a.sync_keys_start(ia).unwrap();
+    b.sync_keys_start(ib).unwrap();
+
+    // A moves page 4 to the front; B gets the same steps.
+    a.apply(ia, Edit::MovePages { pages: vec![3], to: 0 }).unwrap();
+    let ops = a.take_sync_ops(ia);
+    assert_eq!(ops, vec![SyncOp::Pages(craft_collab_ot::seq::SeqOp::Mov { id: 4, from: 3, to: 0 })]);
+    assert_eq!(b.sync_apply(ib, &ops).unwrap(), 1);
+    assert_eq!(page_nums(&a, ia), page_nums(&b, ib));
+    assert!(b.take_sync_ops(ib).is_empty(), "applying is not echoed");
+
+    // B deletes a page; A applies it. Then B undoes its own delete only.
+    b.apply(ib, Edit::DeletePages { pages: vec![1] }).unwrap();
+    let ops = b.take_sync_ops(ib);
+    a.sync_apply(ia, &ops).unwrap();
+    assert_eq!(page_nums(&a, ia), page_nums(&b, ib));
+    assert_eq!(page_nums(&a, ia).len(), 3);
+    b.undo(ib).unwrap();
+    let back = b.take_sync_ops(ib);
+    assert_eq!(page_nums(&b, ib).len(), 4);
+    assert!(back.iter().any(|o| matches!(o, SyncOp::Pages(craft_collab_ot::seq::SeqOp::Ins { id: 1, .. }))), "{back:?}");
+
+}
+
+#[test]
+fn a_page_turn_is_a_register_keyed_by_the_page_id() {
+    let mut a = Session::new().with_clock(|| 1_700_000_000);
+    let ia = a.open("p.pdf", None, Arc::new(fixture(3)), None).unwrap();
+    let mut b = Session::new().with_clock(|| 1_700_000_000);
+    let ib = b.open("p.pdf", None, Arc::new(fixture(3)), None).unwrap();
+    a.sync_keys_start(ia).unwrap();
+    b.sync_keys_start(ib).unwrap();
+    // B moves the last page up front while A turns it: the turn follows the page, not the position.
+    b.apply(ib, Edit::MovePages { pages: vec![2], to: 0 }).unwrap();
+    a.apply(ia, Edit::RotatePages { pages: vec![2], degrees: 90 }).unwrap();
+    let from_a = a.take_sync_ops(ia);
+    assert_eq!(from_a, vec![SyncOp::Reg(SyncReg::set("page:3:rot", serde_json::json!("90")))]);
+    let from_b = b.take_sync_ops(ib);
+    b.sync_apply(ib, &from_a).unwrap();
+    a.sync_apply(ia, &from_b).unwrap();
+    let turns = |s: &Session, id: DocId| {
+        let cos = &s.docs.iter().find(|d| d.id == id).unwrap().editor.as_ref().unwrap().cos;
+        pdfcraft_model::pages(cos).iter().map(|p| (p.obj.num, p.dict.get(b"Rotate").and_then(|r| cos.resolve(r).as_int()).unwrap_or(0))).collect::<Vec<_>>()
+    };
+    assert_eq!(turns(&a, ia), turns(&b, ib));
+    assert_eq!(turns(&b, ib)[0].1, 90);
 }

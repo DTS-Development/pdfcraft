@@ -13,11 +13,19 @@ use std::collections::BTreeMap;
 
 use pdfcraft_forms::{FieldKind, FieldValue};
 
-use crate::{DocId, EditError, Scope, Session};
+use crate::{DocId, Document, EditError, Scope, Session};
 
 /// One change of a register, the shared crate's op: `value` of `None` deletes the key. A field's
 /// value is a JSON string every client reads the same way (see [`encode_field`]).
 pub type SyncReg = craft_collab_ot::reg::RegOp;
+
+/// One change handed out or taken in: a register or a page-order step.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SyncOp {
+    Reg(SyncReg),
+    /// The order of the pages, as a list of page ids (see [`page_ids`]).
+    Pages(craft_collab_ot::seq::SeqOp),
+}
 
 /// What the document handed out so far, per key, and the generation it was compared at.
 #[derive(Clone, Debug, Default)]
@@ -27,7 +35,64 @@ pub(crate) struct KeySync {
     /// Keys handed out and not yet acknowledged by the server, with how many times: a remote change
     /// to such a key comes earlier in the server's order than ours, so ours wins and it is skipped.
     inflight: BTreeMap<String, usize>,
+    /// Ids of the pages the file came with, by page object; they never change and are never reused.
+    base_ids: BTreeMap<pdfcraft_cos::ObjRef, u64>,
+    /// The next id for a page made in this session (the server leases the range).
+    next_id: u64,
+    /// The page order as last handed out.
+    last_order: Vec<u64>,
+    /// Changes found by a take that [`Session::sync_apply`] had to make first, for the next take.
+    stash: Vec<SyncOp>,
 }
+
+/// Ids below this belong to the pages the file came with (position + 1); the rest are leased.
+pub const FIRST_LEASED_ID: u64 = 1 << 32;
+const PAGE_ID: &[u8] = b"PpmPid";
+
+/// The id of the page `obj`: its `/PpmPid` when it has one (a page made in this session), else the one
+/// the file's page got at the start. `None` for a page seen for the first time.
+fn page_id(cos: &pdfcraft_cos::Document, page: &pdfcraft_model::Page, base: &BTreeMap<pdfcraft_cos::ObjRef, u64>) -> Option<u64> {
+    page.dict.get(PAGE_ID).and_then(|o| cos.resolve(o).as_int()).and_then(|n| u64::try_from(n).ok()).or_else(|| base.get(&page.obj).copied())
+}
+
+/// The page ids in order, with `None` where a page has no id yet.
+fn page_ids(cos: &pdfcraft_cos::Document, base: &BTreeMap<pdfcraft_cos::ObjRef, u64>) -> Vec<Option<u64>> {
+    pdfcraft_model::pages(cos).iter().map(|p| page_id(cos, p, base)).collect()
+}
+
+/// The steps that turn the page order `old` into `new` (both without repeats): deletes of what is gone
+/// (highest first), then, front to back, a move for a page that is elsewhere or an insert for a new one.
+/// Every step is in the coordinates of the list after the steps before it.
+pub fn order_ops(old: &[u64], new: &[u64]) -> Vec<craft_collab_ot::seq::SeqOp> {
+    use craft_collab_ot::seq::SeqOp;
+    let keep: std::collections::HashSet<u64> = new.iter().copied().collect();
+    let mut work: Vec<u64> = old.to_vec();
+    let mut out = Vec::new();
+    for i in (0..work.len()).rev() {
+        if !keep.contains(&work[i]) {
+            out.push(SeqOp::Del { i, id: work[i] });
+            work.remove(i);
+        }
+    }
+    for (t, &id) in new.iter().enumerate() {
+        if work.get(t) == Some(&id) {
+            continue;
+        }
+        match work.iter().position(|&x| x == id) {
+            Some(f) => {
+                out.push(SeqOp::Mov { id, from: f, to: t });
+                let e = work.remove(f);
+                work.insert(t, e);
+            }
+            None => {
+                out.push(SeqOp::Ins { i: t, id, v: serde_json::Value::Null });
+                work.insert(t, id);
+            }
+        }
+    }
+    out
+}
+
 
 const FIELD: &str = "field:";
 const SEP: char = '\u{1f}';
@@ -62,36 +127,87 @@ fn decode_field(s: &str) -> Option<FieldValue> {
 }
 
 /// Every shared key of `cos` with its value.
-fn read_keys(cos: &pdfcraft_cos::Document) -> BTreeMap<String, String> {
-    pdfcraft_forms::fields(cos).iter().filter_map(|f| encode_field(f).map(|v| (format!("{FIELD}{}", f.name), v))).collect()
+fn read_keys(cos: &pdfcraft_cos::Document, base: &BTreeMap<pdfcraft_cos::ObjRef, u64>) -> BTreeMap<String, String> {
+    let mut keys: BTreeMap<String, String> =
+        pdfcraft_forms::fields(cos).iter().filter_map(|f| encode_field(f).map(|v| (format!("{FIELD}{}", f.name), v))).collect();
+    // The turn of each page that has an id (a page just made has none until the next take names it).
+    for p in pdfcraft_model::pages(cos) {
+        if let Some(id) = page_id(cos, &p, base) {
+            let turn = p.dict.get(b"Rotate").and_then(|r| cos.resolve(r).as_f64()).map_or(0, |r| (r as i64).rem_euclid(360));
+            keys.insert(format!("page:{id}:rot"), turn.to_string());
+        }
+    }
+    keys
+}
+
+/// Put the turn `deg` on the page with `id`, when the document has it.
+fn set_turn(cos: &mut pdfcraft_cos::Document, base: &BTreeMap<pdfcraft_cos::ObjRef, u64>, id: u64, deg: i64) {
+    let target = pdfcraft_model::pages(cos).into_iter().find(|p| page_id(cos, p, base) == Some(id)).map(|p| p.obj);
+    if let Some(obj) = target {
+        let _ = cos.update_dict(obj, |d| d.set(b"Rotate".to_vec(), pdfcraft_cos::Object::Int(deg)));
+    }
 }
 
 impl Session {
     /// Start tracking `id` for concurrent editing from the document as it is: nothing in it is
     /// handed out. Calling it again starts over from the current state.
     pub fn sync_keys_start(&mut self, id: DocId) -> Result<(), EditError> {
+        self.sync_keys_start_at(id, FIRST_LEASED_ID)
+    }
+
+    /// [`Self::sync_keys_start`] with the first id the server leased for pages made here.
+    pub fn sync_keys_start_at(&mut self, id: DocId, first_id: u64) -> Result<(), EditError> {
         let doc = self.doc_mut(id)?;
         let editor = doc.editor.as_ref().ok_or_else(|| EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default()))?;
-        let last = read_keys(&editor.cos);
-        doc.keysync = Some(KeySync { last, seen: doc.generation, inflight: BTreeMap::new() });
+        let pages = pdfcraft_model::pages(&editor.cos);
+        // A file that already carries ids (a saved copy of a session) keeps them; the rest count from 1.
+        let base_ids: BTreeMap<_, _> = pages.iter().enumerate().map(|(i, p)| (p.obj, page_id(&editor.cos, p, &BTreeMap::new()).unwrap_or(i as u64 + 1))).collect();
+        let last_order = pages.iter().map(|p| base_ids[&p.obj]).collect();
+        let last = read_keys(&editor.cos, &base_ids);
+        doc.keysync = Some(KeySync { last, seen: doc.generation, inflight: BTreeMap::new(), base_ids, next_id: first_id, last_order, stash: Vec::new() });
         Ok(())
     }
 
     /// The registers the user's edits changed since this was last called (also what undo and redo
     /// did). Empty when nothing changed or the document is not tracked.
-    pub fn take_sync_ops(&mut self, id: DocId) -> Vec<SyncReg> {
+    pub fn take_sync_ops(&mut self, id: DocId) -> Vec<SyncOp> {
         let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { return Vec::new() };
-        let (Some(st), Some(editor)) = (doc.keysync.as_mut(), doc.editor.as_ref()) else { return Vec::new() };
+        let mut out = std::mem::take(&mut doc.keysync.as_mut().map(|s| std::mem::take(&mut s.stash)).unwrap_or_default());
+        out.extend(Self::diff_sync(doc));
+        out
+    }
+
+    /// What changed in `doc` since the last diff (see [`Self::take_sync_ops`]).
+    fn diff_sync(doc: &mut Document) -> Vec<SyncOp> {
+        let (Some(st), Some(editor)) = (doc.keysync.as_mut(), doc.editor.as_mut()) else { return Vec::new() };
         if st.seen == doc.generation {
             return Vec::new();
         }
         st.seen = doc.generation;
-        let now = read_keys(&editor.cos);
+        // A page without an id is new here: it gets the next leased one, written into the page.
+        let found = page_ids(&editor.cos, &st.base_ids);
+        if found.iter().any(Option::is_none) {
+            let pages = pdfcraft_model::pages(&editor.cos);
+            for (p, f) in pages.iter().zip(&found) {
+                if f.is_none() {
+                    let n = st.next_id;
+                    st.next_id += 1;
+                    let _ = editor.cos.update_dict(p.obj, |d| d.set(PAGE_ID.to_vec(), pdfcraft_cos::Object::Int(n as i64)));
+                }
+            }
+        }
+        let order: Vec<u64> = page_ids(&editor.cos, &st.base_ids).into_iter().flatten().collect();
+        let page_ops = order_ops(&st.last_order, &order);
+        st.last_order = order;
+        let now = read_keys(&editor.cos, &st.base_ids);
         let mut out: Vec<SyncReg> = now.iter().filter(|(k, v)| st.last.get(*k) != Some(v)).map(|(k, v)| SyncReg::set(k.clone(), serde_json::Value::String(v.clone()))).collect();
         out.extend(st.last.keys().filter(|k| !now.contains_key(*k)).map(|k| SyncReg::del(k.clone())));
+        let out: Vec<SyncOp> = page_ops.into_iter().map(SyncOp::Pages).chain(out.into_iter().map(SyncOp::Reg)).collect();
         st.last = now;
         for op in &out {
-            *st.inflight.entry(op.key.clone()).or_default() += 1;
+            if let SyncOp::Reg(r) = op {
+                *st.inflight.entry(r.key.clone()).or_default() += 1;
+            }
         }
         out
     }
@@ -113,19 +229,26 @@ impl Session {
     /// redo state; no undo step, no dirty flag, and not handed out again by [`Self::take_sync_ops`].
     /// A key the user changed and the server has not confirmed yet keeps the user's value: the user's change
     /// comes later in the server's order and wins. Returns how many keys changed the working document.
-    pub fn sync_apply(&mut self, id: DocId, ops: &[SyncReg]) -> Result<usize, EditError> {
+    pub fn sync_apply(&mut self, id: DocId, all: &[SyncOp]) -> Result<usize, EditError> {
         let doc = self.doc_mut(id)?;
         if doc.keysync.is_none() {
             return Err(EditError::Invalid("the document is not tracked for concurrent editing".into()));
         }
+        // Page steps are in the coordinates of the document as it is now, so what the user changed since
+        // the last take comes first (it goes out with the next take).
+        let found = Self::diff_sync(doc);
+        if let Some(st) = doc.keysync.as_mut() {
+            st.stash.extend(found);
+        }
+        let mut applied = Self::apply_page_ops(doc, all)?;
+        let ops: Vec<&SyncReg> = all.iter().filter_map(|o| if let SyncOp::Reg(r) = o { Some(r) } else { None }).collect();
         // Keys the user changed and not handed out yet are pending; keys handed out and not
         // confirmed are in flight. Either way the user's value is later in the server's order.
         let editor = doc.editor.as_ref().ok_or_else(|| EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default()))?;
-        let now = read_keys(&editor.cos);
-        let mut applied = 0;
+        let now = read_keys(&editor.cos, &doc.keysync.as_ref().map(|s| s.base_ids.clone()).unwrap_or_default());
         let mut todo: Vec<&SyncReg> = Vec::new();
         if let Some(st) = doc.keysync.as_mut() {
-            for op in ops {
+            for op in ops.iter().copied() {
                 if st.inflight.contains_key(&op.key) {
                     continue;
                 }
@@ -142,10 +265,20 @@ impl Session {
             }
         }
         if todo.is_empty() {
-            return Ok(0);
+            return Ok(applied);
         }
-        let Some(editor) = doc.editor.as_mut() else { return Ok(0) };
+        let base = doc.keysync.as_ref().map(|s| s.base_ids.clone()).unwrap_or_default();
+        let Some(editor) = doc.editor.as_mut() else { return Ok(applied) };
         for op in &todo {
+            if let Some((id, "rot")) = op.key.strip_prefix("page:").and_then(|r| r.split_once(':')).and_then(|(i, k)| Some((i.parse::<u64>().ok()?, k))) {
+                if let Some(deg) = op.value.as_ref().and_then(|v| v.as_str()).and_then(|v| v.parse::<i64>().ok()) {
+                    for cos in std::iter::once(&mut editor.cos).chain(editor.undo.iter_mut().map(|s| &mut s.1)).chain(editor.redo.iter_mut().map(|s| &mut s.1)) {
+                        set_turn(cos, &base, id, deg);
+                    }
+                    applied += 1;
+                }
+                continue;
+            }
             let Some(name) = op.key.strip_prefix(FIELD) else { continue };
             // A delete of a field is not applied in this slice: fields go with a document rewrite.
             let Some(value) = op.value.as_ref().and_then(|v| v.as_str()).and_then(decode_field) else { continue };
@@ -176,5 +309,67 @@ impl Session {
             return Err(e);
         }
         Ok(applied)
+    }
+
+    /// Apply the page steps of `ops` (in order) to the working document and to every undo and redo
+    /// state, refreshing once. A step in another state goes by page id: a state without the page skips
+    /// it, and a move puts the page after the page that now stands before it.
+    fn apply_page_ops(doc: &mut Document, ops: &[SyncOp]) -> Result<usize, EditError> {
+        let steps: Vec<&craft_collab_ot::seq::SeqOp> = ops.iter().filter_map(|o| if let SyncOp::Pages(p) = o { Some(p) } else { None }).collect();
+        if steps.is_empty() {
+            return Ok(0);
+        }
+        let (Some(st), Some(editor)) = (doc.keysync.as_mut(), doc.editor.as_mut()) else { return Ok(0) };
+        let bad = |m: String| EditError::Invalid(format!("page step {m}"));
+        for step in &steps {
+            use craft_collab_ot::seq::SeqOp;
+            let ids: Vec<Option<u64>> = page_ids(&editor.cos, &st.base_ids);
+            match step {
+                SeqOp::Del { i, id } => {
+                    if ids.get(*i) != Some(&Some(*id)) {
+                        return Err(bad(format!("{step:?} does not fit the document")));
+                    }
+                    pdfcraft_organize::delete_pages(&mut editor.cos, &[*i]).map_err(|e| bad(e.to_string()))?;
+                    for s in editor.undo.iter_mut().map(|s| &mut s.1).chain(editor.redo.iter_mut().map(|s| &mut s.1)) {
+                        if let Some(k) = page_ids(s, &st.base_ids).iter().position(|x| *x == Some(*id)) {
+                            let _ = pdfcraft_organize::delete_pages(s, &[k]);
+                        }
+                    }
+                }
+                SeqOp::Mov { id, from, to } => {
+                    if ids.get(*from) != Some(&Some(*id)) {
+                        return Err(bad(format!("{step:?} does not fit the document")));
+                    }
+                    pdfcraft_organize::move_pages(&mut editor.cos, &[*from], *to).map_err(|e| bad(e.to_string()))?;
+                    // The page that stands before it now, and where the others should put it.
+                    let after: Vec<Option<u64>> = page_ids(&editor.cos, &st.base_ids);
+                    let pred = to.checked_sub(1).and_then(|p| after.get(p).copied().flatten());
+                    for s in editor.undo.iter_mut().map(|s| &mut s.1).chain(editor.redo.iter_mut().map(|s| &mut s.1)) {
+                        let here = page_ids(s, &st.base_ids);
+                        let Some(f) = here.iter().position(|x| *x == Some(*id)) else { continue };
+                        let rest: Vec<Option<u64>> = here.iter().enumerate().filter(|(i, _)| *i != f).map(|(_, x)| *x).collect();
+                        let at = match pred {
+                            None => Some(0),
+                            Some(p) => rest.iter().position(|x| *x == Some(p)).map(|k| k + 1),
+                        };
+                        if let Some(at) = at {
+                            let _ = pdfcraft_organize::move_pages(s, &[f], at);
+                        }
+                    }
+                }
+                SeqOp::Ins { .. } => return Err(bad("insert is not supported yet".into())),
+            }
+        }
+        st.last_order = page_ids(&editor.cos, &st.base_ids).into_iter().flatten().collect();
+        let was_seen = st.seen == doc.generation;
+        doc.generation += 1;
+        if was_seen {
+            st.seen = doc.generation;
+        }
+        if let Err(e) = Session::refresh_scoped(doc, Scope::Full) {
+            Session::show_released(doc);
+            return Err(e);
+        }
+        Ok(steps.len())
     }
 }

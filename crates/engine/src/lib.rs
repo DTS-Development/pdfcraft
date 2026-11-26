@@ -42,7 +42,7 @@ mod text_preview;
 pub mod word_count;
 pub mod xfa;
 
-pub use sync_keys::SyncReg;
+pub use sync_keys::{FIRST_LEASED_ID, SyncOp, SyncReg, order_ops};
 pub use annot_sync::{AnnotChanges, AnnotOp, AnnotUpsert, RejectedAnnot, RemoteAnnot, RemoteReport};
 pub use signature_image::{ImageSignaturePreview, SignatureImage};
 pub use signature_scan::{PhotoRect, ScanError, SignaturePhoto, Turn};
