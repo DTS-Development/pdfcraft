@@ -131,7 +131,7 @@ fn decode_field(s: &str) -> Option<FieldValue> {
 }
 
 /// Every shared key of `cos` with its value.
-fn read_keys(cos: &pdfcraft_cos::Document, base: &BTreeMap<pdfcraft_cos::ObjRef, u64>) -> BTreeMap<String, String> {
+fn read_keys(cos: &pdfcraft_cos::Document, base: &BTreeMap<pdfcraft_cos::ObjRef, u64>, annots: bool) -> BTreeMap<String, String> {
     let mut keys: BTreeMap<String, String> =
         pdfcraft_forms::fields(cos).iter().filter_map(|f| encode_field(f).map(|v| (format!("{FIELD}{}", f.name), v))).collect();
     // The turn of each page that has an id (a page just made has none until the next take names it).
@@ -140,6 +140,10 @@ fn read_keys(cos: &pdfcraft_cos::Document, base: &BTreeMap<pdfcraft_cos::ObjRef,
             let turn = p.dict.get(b"Rotate").and_then(|r| cos.resolve(r).as_f64()).map_or(0, |r| (r as i64).rem_euclid(360));
             keys.insert(format!("page:{id}:rot"), turn.to_string());
         }
+    }
+    // With annotSync on the host's database owns the annotations.
+    if annots {
+        keys.extend(crate::sync_annots::read(cos, None));
     }
     keys
 }
@@ -211,7 +215,7 @@ impl Session {
         // A file that already carries ids (a saved copy of a session) keeps them; the rest count from 1.
         let base_ids: BTreeMap<_, _> = pages.iter().enumerate().map(|(i, p)| (p.obj, page_id(&editor.cos, p, &BTreeMap::new()).unwrap_or(i as u64 + 1))).collect();
         let last_order = pages.iter().map(|p| base_ids[&p.obj]).collect();
-        let last = read_keys(&editor.cos, &base_ids);
+        let last = read_keys(&editor.cos, &base_ids, doc.sync.is_none());
         doc.keysync = Some(KeySync { last, seen: doc.generation, inflight: BTreeMap::new(), base_ids, next_id: first_id, last_order, stash: Vec::new(), blobs: BTreeMap::new(), outgoing: Vec::new() });
         Ok(())
     }
@@ -227,6 +231,7 @@ impl Session {
 
     /// What changed in `doc` since the last diff (see [`Self::take_sync_ops`]).
     fn diff_sync(doc: &mut Document) -> Vec<SyncOp> {
+        let annots = doc.sync.is_none();
         let (Some(st), Some(editor)) = (doc.keysync.as_mut(), doc.editor.as_mut()) else { return Vec::new() };
         if st.seen == doc.generation {
             return Vec::new();
@@ -261,7 +266,7 @@ impl Session {
             }
         }
         st.last_order = order;
-        let now = read_keys(&editor.cos, &st.base_ids);
+        let now = read_keys(&editor.cos, &st.base_ids, annots);
         let mut out: Vec<SyncReg> = now.iter().filter(|(k, v)| st.last.get(*k) != Some(v)).map(|(k, v)| SyncReg::set(k.clone(), serde_json::Value::String(v.clone()))).collect();
         out.extend(st.last.keys().filter(|k| !now.contains_key(*k)).map(|k| SyncReg::del(k.clone())));
         let out: Vec<SyncOp> = page_ops.into_iter().map(SyncOp::Pages).chain(out.into_iter().map(SyncOp::Reg)).collect();
@@ -315,7 +320,7 @@ impl Session {
         // Keys the user changed and not handed out yet are pending; keys handed out and not
         // confirmed are in flight. Either way the user's value is later in the server's order.
         let editor = doc.editor.as_ref().ok_or_else(|| EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default()))?;
-        let now = read_keys(&editor.cos, &doc.keysync.as_ref().map(|s| s.base_ids.clone()).unwrap_or_default());
+        let now = read_keys(&editor.cos, &doc.keysync.as_ref().map(|s| s.base_ids.clone()).unwrap_or_default(), doc.sync.is_none());
         let mut todo: Vec<&SyncReg> = Vec::new();
         if let Some(st) = doc.keysync.as_mut() {
             for op in ops.iter().copied() {
@@ -349,6 +354,9 @@ impl Session {
                 }
                 continue;
             }
+            if op.key.starts_with(crate::sync_annots::PREFIX) {
+                continue; // applied below, together
+            }
             let Some(name) = op.key.strip_prefix(FIELD) else { continue };
             // A delete of a field is not applied in this slice: fields go with a document rewrite.
             let Some(value) = op.value.as_ref().and_then(|v| v.as_str()).and_then(decode_field) else { continue };
@@ -358,8 +366,30 @@ impl Session {
             }
             applied += 1;
         }
+        // Annotation properties go in together, so a reply finds its parent.
+        let notes: Vec<(&str, Option<&str>)> = todo.iter().filter(|o| o.key.starts_with(crate::sync_annots::PREFIX)).map(|o| (o.key.as_str(), o.value.as_ref().and_then(|v| v.as_str()))).collect();
+        let mut note_names: Vec<String> = Vec::new();
+        if !notes.is_empty() {
+            for cos in std::iter::once(&mut editor.cos).chain(editor.undo.iter_mut().map(|s| &mut s.1)).chain(editor.redo.iter_mut().map(|s| &mut s.1)) {
+                crate::sync_annots::apply(cos, &notes);
+            }
+            note_names = notes.iter().filter_map(|(k, _)| crate::sync_annots::name_of(k)).collect();
+            note_names.sort();
+            note_names.dedup();
+            applied += notes.len();
+        }
+        // What the document now holds for those annotations is the baseline (a property that does not round-trip
+        // exactly must not come back as our own change).
+        let reread = if note_names.is_empty() { BTreeMap::new() } else { crate::sync_annots::read(&editor.cos, Some(&note_names)) };
         if let Some(st) = doc.keysync.as_mut() {
             for op in &todo {
+                if op.key.starts_with(crate::sync_annots::PREFIX) {
+                    match reread.get(&op.key) {
+                        Some(v) => st.last.insert(op.key.clone(), v.clone()),
+                        None => st.last.remove(&op.key),
+                    };
+                    continue;
+                }
                 match &op.value {
                     Some(v) => st.last.insert(op.key.clone(), v.as_str().unwrap_or_default().to_string()),
                     None => st.last.remove(&op.key),
@@ -374,7 +404,7 @@ impl Session {
         if was_seen && let Some(st) = doc.keysync.as_mut() {
             st.seen = doc.generation;
         }
-        if let Err(e) = Session::refresh_scoped(doc, Scope::Form) {
+        if let Err(e) = Session::refresh_scoped(doc, if note_names.is_empty() { Scope::Form } else { Scope::Full }) {
             Session::show_released(doc);
             return Err(e);
         }

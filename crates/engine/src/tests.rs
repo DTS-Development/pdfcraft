@@ -8148,3 +8148,58 @@ fn a_big_page_goes_by_hash_not_inside_the_steps() {
     b.sync_apply(ib, &ops).unwrap();
     assert_eq!(page_nums(&b, ib).len(), 3);
 }
+
+#[test]
+fn annotations_merge_by_property_and_the_later_write_wins_on_one_property() {
+    use pdfcraft_annot::{NewAnnotation, Shape, Style};
+    let mut a = Session::new().with_clock(|| 1_700_000_000);
+    let ia = a.open("p.pdf", None, Arc::new(fixture(1)), None).unwrap();
+    let mut b = Session::new().with_clock(|| 1_700_000_000);
+    let ib = b.open("p.pdf", None, Arc::new(fixture(1)), None).unwrap();
+    a.sync_keys_start(ia).unwrap();
+    b.sync_keys_start(ib).unwrap();
+    let shape = Shape::Rectangle { rect: [20.0, 20.0, 60.0, 60.0] };
+    a.apply(ia, Edit::AddAnnotation(NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: "hi".into(), author: "Ada".into() })).unwrap();
+    let made = a.take_sync_ops(ia);
+    assert!(made.iter().any(|o| matches!(o, SyncOp::Reg(r) if r.key.matches(':').count() == 1 && r.key.starts_with("annot:"))), "{made:?}");
+    b.sync_apply(ib, &made).unwrap();
+    a.sync_ack(ia, &made.iter().filter_map(|o| if let SyncOp::Reg(r) = o { Some(r.key.clone()) } else { None }).collect::<Vec<_>>());
+    let notes = |s: &Session, id: DocId| s.get(id).unwrap().info.annotations.len();
+    assert_eq!(notes(&b, ib), 1);
+    assert!(b.take_sync_ops(ib).is_empty(), "applying is not echoed");
+
+    // A changes the colour and B changes the text at the same time: both stay.
+    a.apply(ia, Edit::StyleAnnotation { page: 0, index: 0, color: Some([1.0, 0.0, 0.0]), opacity: None, width: None, endings: None }).unwrap();
+    b.apply(ib, Edit::SetAnnotationContents { page: 0, index: 0, text: "later".into() }).unwrap();
+    let from_a = a.take_sync_ops(ia);
+    let from_b = b.take_sync_ops(ib);
+    assert!(!from_a.is_empty() && !from_b.is_empty(), "{from_a:?} {from_b:?}");
+    b.sync_apply(ib, &from_a).unwrap();
+    a.sync_apply(ia, &from_b).unwrap();
+    let state = |s: &mut Session, id: DocId| {
+        let doc = s.get(id).unwrap();
+        let an = &doc.info.annotations[0];
+        (format!("{:?}", an.color), an.contents.clone())
+    };
+    assert_eq!(state(&mut a, ia), state(&mut b, ib));
+    assert_eq!(state(&mut a, ia).1.as_deref(), Some("later"));
+    assert!(a.take_sync_ops(ia).is_empty() && b.take_sync_ops(ib).is_empty(), "no echo after merging");
+
+    // B deletes it; A gets it gone.
+    b.apply(ib, Edit::DeleteAnnotation { page: 0, index: 0 }).unwrap();
+    let gone = b.take_sync_ops(ib);
+    a.sync_apply(ia, &gone).unwrap();
+    assert_eq!(notes(&a, ia), 0);
+}
+
+#[test]
+fn annotations_stay_out_of_the_room_when_annot_sync_is_on() {
+    use pdfcraft_annot::{NewAnnotation, Shape, Style};
+    let mut a = Session::new().with_clock(|| 1_700_000_000);
+    let ia = a.open("p.pdf", None, Arc::new(fixture(1)), None).unwrap();
+    a.set_ownership(Ownership { actor: Some("u1".into()), annot_sync: true, ..Default::default() });
+    a.sync_keys_start(ia).unwrap();
+    let shape = Shape::Rectangle { rect: [20.0, 20.0, 60.0, 60.0] };
+    a.apply(ia, Edit::AddAnnotation(NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: String::new(), author: "Ada".into() })).unwrap();
+    assert!(a.take_sync_ops(ia).iter().all(|o| !matches!(o, SyncOp::Reg(r) if r.key.starts_with("annot:"))));
+}

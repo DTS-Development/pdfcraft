@@ -57,4 +57,5 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 [dev-dependencies]
 base64 = "0.22"
 sha2 = "0.11"
+roxmltree = "0.20"
 kurbo = { workspace = true }
