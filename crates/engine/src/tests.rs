@@ -8066,7 +8066,18 @@ fn page_order_goes_out_and_in_and_undo_leaves_the_others_changes() {
     let back = b.take_sync_ops(ib);
     assert_eq!(page_nums(&b, ib).len(), 4);
     assert!(back.iter().any(|o| matches!(o, SyncOp::Pages(craft_collab_ot::seq::SeqOp::Ins { id: 1, .. }))), "{back:?}");
-
+    // A takes the page back with its content, in the same place, and nothing echoes.
+    a.sync_apply(ia, &back).unwrap();
+    assert_eq!(page_nums(&a, ia).len(), 4);
+    let ids = |s: &Session, id: DocId| {
+        let cos = &s.docs.iter().find(|d| d.id == id).unwrap().editor.as_ref().unwrap().cos;
+        pdfcraft_model::pages(cos).iter().map(|p| p.dict.get(b"PpmPid").and_then(|r| cos.resolve(r).as_int())).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&a, ia)[1], Some(1));
+    assert!(a.take_sync_ops(ia).is_empty());
+    // The page A just got can be undone away on A and the undo list stays usable.
+    a.apply(ia, Edit::RotatePages { pages: vec![1], degrees: 90 }).unwrap();
+    a.undo(ia).unwrap();
 }
 
 #[test]

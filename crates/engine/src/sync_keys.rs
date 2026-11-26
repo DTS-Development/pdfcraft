@@ -197,7 +197,17 @@ impl Session {
             }
         }
         let order: Vec<u64> = page_ids(&editor.cos, &st.base_ids).into_iter().flatten().collect();
-        let page_ops = order_ops(&st.last_order, &order);
+        let mut page_ops = order_ops(&st.last_order, &order);
+        // A page that came in carries its content: a one-page PDF (the id is in its page dictionary).
+        for op in &mut page_ops {
+            if let craft_collab_ot::seq::SeqOp::Ins { id, v, .. } = op {
+                let at = page_ids(&editor.cos, &st.base_ids).iter().position(|x| *x == Some(*id));
+                if let Some(bytes) = at.and_then(|k| pdfcraft_organize::extract_pages(&editor.cos, &[k]).ok()).and_then(|d| pdfcraft_cos::write_full(&d, &pdfcraft_cos::SaveOptions::default()).ok()) {
+                    use base64::Engine as _;
+                    *v = serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(bytes));
+                }
+            }
+        }
         st.last_order = order;
         let now = read_keys(&editor.cos, &st.base_ids);
         let mut out: Vec<SyncReg> = now.iter().filter(|(k, v)| st.last.get(*k) != Some(v)).map(|(k, v)| SyncReg::set(k.clone(), serde_json::Value::String(v.clone()))).collect();
@@ -357,7 +367,38 @@ impl Session {
                         }
                     }
                 }
-                SeqOp::Ins { .. } => return Err(bad("insert is not supported yet".into())),
+                SeqOp::Ins { i, id, v } => {
+                    use base64::Engine as _;
+                    if ids.contains(&Some(*id)) {
+                        continue;
+                    }
+                    let src = v.as_str().and_then(|t| base64::engine::general_purpose::STANDARD.decode(t).ok()).and_then(|b| pdfcraft_cos::Document::open_with_password(std::sync::Arc::new(b), None).ok());
+                    let Some(src) = src else { return Err(bad(format!("{step:?} carries no readable page"))) };
+                    let at = (*i).min(ids.len());
+                    let put = |cos: &mut pdfcraft_cos::Document, at: usize| -> Result<(), EditError> {
+                        let made = pdfcraft_organize::import_pages(cos, &src, &[0], at).map_err(|e| bad(e.to_string()))?;
+                        for r in made {
+                            cos.update_dict(r, |d| d.set(PAGE_ID.to_vec(), pdfcraft_cos::Object::Int(*id as i64))).map_err(|e| bad(e.to_string()))?;
+                        }
+                        Ok(())
+                    };
+                    put(&mut editor.cos, at)?;
+                    let after: Vec<Option<u64>> = page_ids(&editor.cos, &st.base_ids);
+                    let pred = at.checked_sub(1).and_then(|p| after.get(p).copied().flatten());
+                    for s in editor.undo.iter_mut().map(|s| &mut s.1).chain(editor.redo.iter_mut().map(|s| &mut s.1)) {
+                        let here = page_ids(s, &st.base_ids);
+                        if here.contains(&Some(*id)) {
+                            continue;
+                        }
+                        let k = match pred {
+                            None => Some(0),
+                            Some(p) => here.iter().position(|x| *x == Some(p)).map(|k| k + 1),
+                        };
+                        if let Some(k) = k {
+                            let _ = put(s, k);
+                        }
+                    }
+                }
             }
         }
         st.last_order = page_ids(&editor.cos, &st.base_ids).into_iter().flatten().collect();
