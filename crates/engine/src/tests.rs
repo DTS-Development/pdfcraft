@@ -7878,3 +7878,46 @@ fn the_screen_watermark_is_not_in_image_exports_or_raster_prints() {
     assert!(s.set_watermark(id, None));
     assert_eq!(s.watermark_key(id), None);
 }
+
+fn sync_field(s: &mut Session, id: DocId, name: &str) -> FieldValue {
+    let cos = &s.docs.iter().find(|d| d.id == id).unwrap().editor.as_ref().unwrap().cos;
+    let f = pdfcraft_forms::fields(cos).into_iter().find(|f| f.name == name).unwrap();
+    match f.kind {
+        pdfcraft_forms::FieldKind::CheckBox => FieldValue::Check(!f.value.is_empty()),
+        _ => FieldValue::Text(f.value.first().cloned().unwrap_or_default()),
+    }
+}
+
+#[test]
+fn sync_registers_follow_edits_undo_and_remote_changes_without_echo() {
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(form_fixture()), None).unwrap();
+    s.sync_keys_start(id).unwrap();
+    assert!(s.take_sync_ops(id).is_empty(), "nothing is handed out at the start");
+
+    // A local edit goes out as one register; asking again gives nothing.
+    s.apply(id, Edit::SetFieldValue { name: "name".into(), value: FieldValue::Text("Ada".into()) }).unwrap();
+    assert_eq!(s.take_sync_ops(id), vec![SyncReg { key: "field:name".into(), value: Some("tAda".into()) }]);
+    assert!(s.take_sync_ops(id).is_empty());
+
+    // Someone else checks the box: applied, no undo step, no dirty change, no echo.
+    let undo_before = s.get(id).unwrap().can_undo().map(str::to_owned);
+    let n = s.sync_apply(id, &[SyncReg { key: "field:ok".into(), value: Some("c1".into()) }]).unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(sync_field(&mut s, id, "ok"), FieldValue::Check(true));
+    assert_eq!(s.get(id).unwrap().can_undo().map(str::to_owned), undo_before);
+    assert!(s.take_sync_ops(id).is_empty());
+
+    // Undo takes back my own edit only: "name" is empty again, the other person's box stays.
+    s.undo(id).unwrap();
+    assert_eq!(sync_field(&mut s, id, "name"), FieldValue::Text(String::new()));
+    assert_eq!(sync_field(&mut s, id, "ok"), FieldValue::Check(true));
+    assert_eq!(s.take_sync_ops(id), vec![SyncReg { key: "field:name".into(), value: Some("t".into()) }]);
+
+    // A key I changed and have not handed out keeps my value against a remote one (mine is later).
+    s.apply(id, Edit::SetFieldValue { name: "name".into(), value: FieldValue::Text("Mine".into()) }).unwrap();
+    let n = s.sync_apply(id, &[SyncReg { key: "field:name".into(), value: Some("tTheirs".into()) }]).unwrap();
+    assert_eq!(n, 0);
+    assert_eq!(sync_field(&mut s, id, "name"), FieldValue::Text("Mine".into()));
+    assert_eq!(s.take_sync_ops(id), vec![SyncReg { key: "field:name".into(), value: Some("tMine".into()) }]);
+}

@@ -34,6 +34,7 @@ pub mod print_raster;
 pub mod printcheck;
 mod scan_colours;
 mod scan_fields;
+mod sync_keys;
 pub mod signature_image;
 pub mod signature_scan;
 pub mod text_fonts;
@@ -41,6 +42,7 @@ mod text_preview;
 pub mod word_count;
 pub mod xfa;
 
+pub use sync_keys::SyncReg;
 pub use annot_sync::{AnnotChanges, AnnotOp, AnnotUpsert, RejectedAnnot, RemoteAnnot, RemoteReport};
 pub use signature_image::{ImageSignaturePreview, SignatureImage};
 pub use signature_scan::{PhotoRect, ScanError, SignaturePhoto, Turn};
@@ -579,6 +581,8 @@ pub struct Document {
     ownership: Ownership,
     /// Annotation sharing with the host, when it asked for it (see the `annot_sync` module).
     sync: Option<annot_sync::SyncState>,
+    /// Concurrent editing: the registers handed out so far (see the `sync_keys` module).
+    keysync: Option<sync_keys::KeySync>,
 }
 
 /// Text an edit stored as typed but drew with `?` in place of `ch`, because the font it is drawn
@@ -4074,6 +4078,7 @@ impl Session {
             edit_notices: Vec::new(),
             ownership: Ownership::default(),
             sync: None,
+            keysync: None,
         }
     }
 
