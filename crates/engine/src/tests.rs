@@ -7935,6 +7935,8 @@ struct Rig {
     peers: Vec<Peer>,
     log: Vec<(usize, u64, Vec<SyncOp>)>,
     blobs: std::collections::HashMap<String, Arc<Vec<u8>>>,
+    /// How many remote batches left a stand-in page in a document (two people deleted the last pages).
+    stand_ins: usize,
 }
 
 impl Rig {
@@ -7949,7 +7951,7 @@ impl Rig {
                 Peer { s, id, client: craft_collab_ot::client::SyncClient::new(0, 0), cursor: 0, model }
             })
             .collect();
-        Rig { peers, log: Vec::new(), blobs: Default::default() }
+        Rig { peers, log: Vec::new(), blobs: Default::default(), stand_ins: 0 }
     }
     /// The page ids the document holds, without the stand-in page that keeps a document from being empty.
     fn real_ids(p: &Peer) -> Vec<u64> {
@@ -8015,6 +8017,9 @@ impl Rig {
             Rig::model_apply(&mut p.model, &r.local, &format!("remote at {who} rev {rev}"));
             p.s.sync_apply(p.id, &r.local).unwrap_or_else(|e| panic!("remote at {who} rev {rev}: {e}"));
             assert_eq!(p.model, Rig::real_ids(p), "after remote at {who} rev {rev}: {:?}", r.local);
+            if p.s.sync_page_ids(p.id).contains(&Some(1 << 62)) {
+                self.stand_ins += 1;
+            }
         }
     }
     /// Everything sent and delivered until nothing is left.
@@ -8078,18 +8083,21 @@ fn sync_registers_converge_under_random_concurrent_edits() {
 /// The same with pages: moves, deletes, copies, turns and undos from three editors.
 #[test]
 fn sync_pages_converge_under_random_concurrent_edits() {
-    pages_fuzz(4, 150, 0x9e37_79b9_7f4a_7c15);
+    let _ = pages_fuzz(4, 150, 0x9e37_79b9_7f4a_7c15);
 }
 
 /// Two pages and many deletes: the editors often delete the last pages between them. All must end with the
 /// same document (one blank page stands in until a page comes).
 #[test]
 fn sync_pages_converge_when_everyone_deletes_the_last_pages() {
-    pages_fuzz(2, 150, 0x1234_5678_9abc_def1);
+    let hit = pages_fuzz(2, 150, 0x1234_5678_9abc_def1);
+    eprintln!("stand-in page in {hit} of 150 rounds");
+    assert!(hit > 0, "the fuzz never reached the case");
 }
 
-fn pages_fuzz(pages: usize, rounds: usize, seed: u64) {
+fn pages_fuzz(pages: usize, rounds: usize, seed: u64) -> usize {
     let mut rnd = rnd_with(seed);
+    let mut hit_rounds = 0;
     for round in 0..rounds {
         let mut rig = Rig::new(3, &fixture(pages));
         for _step in 0..40 {
@@ -8121,6 +8129,9 @@ fn pages_fuzz(pages: usize, rounds: usize, seed: u64) {
             }
         }
         rig.settle();
+        if rig.stand_ins > 0 {
+            hit_rounds += 1;
+        }
         let view = |p: &Peer| {
             let d = p.s.docs.iter().find(|d| d.id == p.id).unwrap();
             let cos = &d.editor.as_ref().unwrap().cos;
@@ -8133,6 +8144,29 @@ fn pages_fuzz(pages: usize, rounds: usize, seed: u64) {
             assert_eq!(first, view(&rig.peers[k]), "round {round}: editor {k} differs");
         }
     }
+    hit_rounds
+}
+
+/// Two people delete different pages of a two-page document at the same time: both end with the same blank page.
+#[test]
+fn two_people_deleting_the_last_pages_between_them_end_with_the_same_document() {
+    let mut rig = Rig::new(2, &fixture(2));
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    rig.peers[0].s.apply(i0, Edit::DeletePages { pages: vec![0] }).unwrap();
+    rig.peers[1].s.apply(i1, Edit::DeletePages { pages: vec![1] }).unwrap();
+    rig.settle();
+    let a = rig.peers[0].s.sync_page_ids(i0);
+    let b = rig.peers[1].s.sync_page_ids(i1);
+    assert_eq!(a, vec![Some(1 << 62)]);
+    assert_eq!(a, b);
+    // A page that comes in later replaces the blank one, on both sides.
+    rig.peers[0].s.apply(i0, Edit::DuplicatePages { pages: vec![0], at: None }).unwrap();
+    rig.settle();
+    let a = rig.peers[0].s.sync_page_ids(i0);
+    let b = rig.peers[1].s.sync_page_ids(i1);
+    assert_eq!(a, b);
+    assert_eq!(a.len(), 1, "{a:?}");
+    assert_ne!(a[0], Some(1 << 62));
 }
 
 #[test]
