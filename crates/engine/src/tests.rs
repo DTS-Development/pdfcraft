@@ -7935,8 +7935,6 @@ struct Rig {
     peers: Vec<Peer>,
     log: Vec<(usize, u64, Vec<SyncOp>)>,
     blobs: std::collections::HashMap<String, Arc<Vec<u8>>>,
-    /// An editor was told to open the saved copy again; its state is not compared.
-    resynced: bool,
 }
 
 impl Rig {
@@ -7947,35 +7945,32 @@ impl Rig {
                 let id = s.open("p.pdf", None, Arc::new(bytes.to_vec()), None).unwrap();
                 // Each editor leases its own ids.
                 s.sync_keys_start_at(id, FIRST_LEASED_ID + (k as u64) * 1000).unwrap();
-                let s_ids: Vec<u64> = s.sync_page_ids(id).into_iter().flatten().collect();
-                Peer { s, id, client: craft_collab_ot::client::SyncClient::new(0, 0), cursor: 0, model: s_ids }
+                let model: Vec<u64> = s.sync_page_ids(id).into_iter().flatten().collect();
+                Peer { s, id, client: craft_collab_ot::client::SyncClient::new(0, 0), cursor: 0, model }
             })
             .collect();
-        Rig { peers, log: Vec::new(), blobs: Default::default(), resynced: false }
+        Rig { peers, log: Vec::new(), blobs: Default::default() }
+    }
+    /// The page ids the document holds, without the stand-in page that keeps a document from being empty.
+    fn real_ids(p: &Peer) -> Vec<u64> {
+        p.s.sync_page_ids(p.id).into_iter().flatten().filter(|i| *i != 1 << 62).collect()
     }
     /// What the user did since the last look goes to the client's buffer (always before anything is received).
     fn local(&mut self, who: usize) {
-        if self.resynced {
-            return;
-        }
-        let dead = self.resynced;
         let p = &mut self.peers[who];
         let ops = p.s.take_sync_ops(p.id);
-        Rig::model_apply(&mut p.model, &ops, &format!("local of {who}"), dead);
-        let now: Vec<u64> = p.s.sync_page_ids(p.id).into_iter().flatten().collect();
-        assert!(self.resynced || p.model == now, "local of {who}: ops {ops:?} model {:?} doc {now:?}", p.model);
+        Rig::model_apply(&mut p.model, &ops, &format!("local of {who}"));
+        assert_eq!(p.model, Rig::real_ids(p), "local of {who}: ops {ops:?}");
         for (h, b) in p.s.take_sync_blobs(p.id) {
             self.blobs.insert(h, b);
         }
         p.client.local_edit(ops);
     }
-    fn model_apply(model: &mut Vec<u64>, ops: &[SyncOp], what: &str, dead: bool) {
-        if dead {
-            return;
-        }
+    /// The list the page steps describe: every step must fit it.
+    fn model_apply(model: &mut Vec<u64>, ops: &[SyncOp], what: &str) {
+        use craft_collab_ot::seq::SeqOp;
         for o in ops {
             if let SyncOp::Pages(p) = o {
-                use craft_collab_ot::seq::SeqOp;
                 match p {
                     SeqOp::Del { i, id } => {
                         assert_eq!(model.get(*i), Some(id), "{what}: {p:?} on {model:?}");
@@ -7997,9 +7992,6 @@ impl Rig {
         }
     }
     fn send(&mut self, who: usize) {
-        if self.resynced {
-            return;
-        }
         self.local(who);
         if let Some(b) = self.peers[who].client.next_send() {
             self.log.push((who, b.base, b.ops));
@@ -8007,45 +7999,22 @@ impl Rig {
     }
     fn deliver(&mut self, who: usize) {
         self.local(who);
-        while !self.resynced && self.peers[who].cursor < self.log.len() {
+        while self.peers[who].cursor < self.log.len() {
             let rev = self.peers[who].cursor as u64 + 1;
             let (from, base, ops) = self.log[self.peers[who].cursor].clone();
             self.peers[who].cursor += 1;
             let p = &mut self.peers[who];
             let entry = craft_collab_ot::client::Entry { rev, base, own: from == who, ops };
-            let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.client.receive(&entry)));
-            let r = match got {
-                Ok(r) => r.unwrap(),
-                Err(e) => {
-                    for (i, (f, b, o)) in self.log.iter().enumerate() {
-                        eprintln!("LOG {} from {f} base {b}: {o:?}", i + 1);
-                    }
-                    eprintln!("WHO {who} rev {rev} pending {:?} ids {:?}", p.client.pending(), p.s.sync_page_ids(p.id));
-                    std::panic::resume_unwind(e);
-                }
-            };
-            if r.old || r.own || self.resynced {
+            let r = p.client.receive(&entry).unwrap();
+            if r.old || r.own {
                 continue;
             }
             for h in p.s.sync_missing_blobs(p.id, &r.local) {
                 p.s.sync_blob_put(p.id, &h, self.blobs[&h].to_vec()).unwrap();
             }
-            Rig::model_apply(&mut p.model, &r.local, &format!("remote at {who} rev {rev}"), self.resynced);
-            let res = p.s.sync_apply(p.id, &r.local);
-            if res.is_ok() && !self.resynced {
-                let now: Vec<u64> = p.s.sync_page_ids(p.id).into_iter().flatten().collect();
-                assert_eq!(p.model, now, "after remote at {who} rev {rev}: {:?}", r.local);
-            }
-            if let Err(e) = res {
-                if !e.to_string().contains("resync") {
-                    for (i, (f, b, o)) in self.log.iter().enumerate() {
-                        eprintln!("LOG {} from {f} base {b}: {o:?}", i + 1);
-                    }
-                    eprintln!("WHO {who} rev {rev} local {:?} ids {:?}", r.local, p.s.sync_page_ids(p.id));
-                }
-                assert!(e.to_string().contains("resync"), "{e}");
-                self.resynced = true;
-            }
+            Rig::model_apply(&mut p.model, &r.local, &format!("remote at {who} rev {rev}"));
+            p.s.sync_apply(p.id, &r.local).unwrap_or_else(|e| panic!("remote at {who} rev {rev}: {e}"));
+            assert_eq!(p.model, Rig::real_ids(p), "after remote at {who} rev {rev}: {:?}", r.local);
         }
     }
     /// Everything sent and delivered until nothing is left.
@@ -8109,10 +8078,20 @@ fn sync_registers_converge_under_random_concurrent_edits() {
 /// The same with pages: moves, deletes, copies, turns and undos from three editors.
 #[test]
 fn sync_pages_converge_under_random_concurrent_edits() {
-    let mut rnd = rnd_with(0x9e37_79b9_7f4a_7c15);
-    let mut skipped = 0;
-    for round in 0..150 {
-        let mut rig = Rig::new(3, &fixture(4));
+    pages_fuzz(4, 150, 0x9e37_79b9_7f4a_7c15);
+}
+
+/// Two pages and many deletes: the editors often delete the last pages between them. All must end with the
+/// same document (one blank page stands in until a page comes).
+#[test]
+fn sync_pages_converge_when_everyone_deletes_the_last_pages() {
+    pages_fuzz(2, 150, 0x1234_5678_9abc_def1);
+}
+
+fn pages_fuzz(pages: usize, rounds: usize, seed: u64) {
+    let mut rnd = rnd_with(seed);
+    for round in 0..rounds {
+        let mut rig = Rig::new(3, &fixture(pages));
         for _step in 0..40 {
             let who = rnd(3) as usize;
             let id = rig.peers[who].id;
@@ -8142,10 +8121,6 @@ fn sync_pages_converge_under_random_concurrent_edits() {
             }
         }
         rig.settle();
-        if rig.resynced {
-            skipped += 1;
-            continue;
-        }
         let view = |p: &Peer| {
             let d = p.s.docs.iter().find(|d| d.id == p.id).unwrap();
             let cos = &d.editor.as_ref().unwrap().cos;
@@ -8155,15 +8130,9 @@ fn sync_pages_converge_under_random_concurrent_edits() {
         };
         let first = view(&rig.peers[0]);
         for k in 1..3 {
-            if first != view(&rig.peers[k]) {
-                for (i, (f, b, o)) in rig.log.iter().enumerate() {
-                    eprintln!("LOG {} from {f} base {b}: {o:?}", i + 1);
-                }
-            }
             assert_eq!(first, view(&rig.peers[k]), "round {round}: editor {k} differs");
         }
     }
-    assert!(skipped * 4 < 150, "too many rounds ended in a resync: {skipped}");
 }
 
 #[test]

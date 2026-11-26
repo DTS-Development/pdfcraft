@@ -72,6 +72,18 @@ fn page_ids(cos: &pdfcraft_cos::Document, base: &BTreeMap<pdfcraft_cos::ObjRef, 
     pdfcraft_model::pages(cos).iter().map(|p| page_id(cos, p, base)).collect()
 }
 
+/// Remove the stand-in page once another page is there. Every side does the same, so the sides agree: when
+/// two people delete the last pages between them, all end with the same one blank page, and it goes as soon
+/// as a page comes (the list the steps work on never holds it).
+fn drop_stand_in(editor: &mut crate::Editor, base: &BTreeMap<pdfcraft_cos::ObjRef, u64>) {
+    let ids = page_ids(&editor.cos, base);
+    if ids.len() > 1
+        && let Some(k) = ids.iter().position(|x| *x == Some(STAND_IN))
+    {
+        let _ = pdfcraft_organize::delete_pages(&mut editor.cos, &[k]);
+    }
+}
+
 /// The steps that turn the page order `old` into `new` (both without repeats): deletes of what is gone
 /// (highest first), then, front to back, a move for a page that is elsewhere or an insert for a new one.
 /// Every step is in the coordinates of the list after the steps before it.
@@ -304,7 +316,8 @@ impl Session {
                 }
             }
         }
-        let order: Vec<u64> = page_ids(&editor.cos, &st.base_ids).into_iter().flatten().collect();
+        drop_stand_in(editor, &st.base_ids);
+        let order: Vec<u64> = page_ids(&editor.cos, &st.base_ids).into_iter().flatten().filter(|i| *i != STAND_IN).collect();
         st.known_pages = pdfcraft_model::pages(&editor.cos).iter().map(|p| p.obj).collect();
         st.ever.extend(order.iter().copied());
         let mut page_ops = order_ops(&st.last_order, &order);
@@ -337,8 +350,8 @@ impl Session {
     /// Other people's changes as [`craft_collab_ot::client::SyncClient::receive`] hands them over
     /// (`Received::local`: already moved past this side's unconfirmed edits). Applied to the working
     /// document and to every undo and redo state; no undo step, no dirty flag, and not handed out again
-    /// by [`Self::take_sync_ops`]. An error starting with `resync` means this side cannot follow (two people
-    /// deleted the last pages between them): open the room's saved copy again. Call [`Self::take_sync_ops`] (and give the result to the client's
+    /// by [`Self::take_sync_ops`]. An error starting with `resync` means a step did not fit and was skipped (the rest was applied): open the room's saved copy again.
+    /// Call [`Self::take_sync_ops`] (and give the result to the client's
     /// `local_edit`) first; a change found here instead is an error. Returns how many changes took effect.
     pub fn sync_apply(&mut self, id: DocId, ops: &[SyncOp]) -> Result<usize, EditError> {
         self.sync_put_ops(id, ops, false)
@@ -475,7 +488,7 @@ impl Session {
                     }
                     // A document cannot be empty, even between two steps of one batch (undo can swap every page
                     // for others): a stand-in page, always last, holds the place until the batch is through.
-                    if ids.len() == 1 {
+                    if ids.len() == 1 && ids[0] != Some(STAND_IN) {
                         let r = pdfcraft_organize::insert_blank_page(&mut editor.cos, 1, 595.0, 842.0).map_err(|e| bad(e.to_string()))?;
                         editor.cos.update_dict(r, |d| d.set(PAGE_ID.to_vec(), pdfcraft_cos::Object::Int(STAND_IN as i64))).map_err(|e| bad(e.to_string()))?;
                     }
@@ -519,7 +532,7 @@ impl Session {
                         st.desync.get_or_insert(format!("page step {step:?} carries no readable page"));
                         continue;
                     };
-                    let at = (*i).min(ids.len());
+                    let at = (*i).min(ids.iter().filter(|x| **x != Some(STAND_IN)).count());
                     let turn = st.last.get(&format!("page:{id}:rot")).and_then(|t| t.parse::<i64>().ok());
                     let put = |cos: &mut pdfcraft_cos::Document, at: usize| -> Result<(), EditError> {
                         let made = pdfcraft_organize::import_pages(cos, &src, &[0], at).map_err(|e| bad(e.to_string()))?;
@@ -550,18 +563,9 @@ impl Session {
                 }
             }
         }
-        // The stand-in goes once pages are back; if none came, this side cannot follow (two people deleted the
-        // last pages between them): the host opens the room's saved copy again (`client.reset`).
-        if let Some(k) = page_ids(&editor.cos, &st.base_ids).iter().position(|x| *x == Some(STAND_IN)) {
-            if page_ids(&editor.cos, &st.base_ids).len() == 1 {
-                // The stand-in has to stay (a document keeps one page); the host resets.
-                st.desync.get_or_insert("the change would leave no page".into());
-            } else {
-                pdfcraft_organize::delete_pages(&mut editor.cos, &[k]).map_err(|e| bad(e.to_string()))?;
-            }
-        }
+        drop_stand_in(editor, &st.base_ids);
         if !own {
-            st.last_order = page_ids(&editor.cos, &st.base_ids).into_iter().flatten().collect();
+            st.last_order = page_ids(&editor.cos, &st.base_ids).into_iter().flatten().filter(|i| *i != STAND_IN).collect();
             st.known_pages = pdfcraft_model::pages(&editor.cos).iter().map(|p| p.obj).collect();
         }
         st.ever.extend(page_ids(&editor.cos, &st.base_ids).into_iter().flatten().filter(|i| *i != STAND_IN));
