@@ -8524,14 +8524,41 @@ fn a_line_edit_after_a_rewrap_of_its_paragraph_is_not_lost_and_before_it_the_rew
     }
 }
 
+/// A paragraph that grows into the next one (the page then reads them as one) is still told as a write of
+/// lines, and an edit in the other paragraph at the same time is kept; nobody has to open the room again.
+#[test]
+fn a_paragraph_that_runs_into_the_next_does_not_need_a_reset_and_keeps_edits_beside_it() {
+    let long = (0..14).map(|i| format!("w{}x{i}", i % 9)).collect::<Vec<_>>().join(" ");
+    let before = crate::sync_lines::SPLICES.load(std::sync::atomic::Ordering::Relaxed);
+    for first_is_grower in [true, false] {
+        let mut rig = Rig::new(2, &text_fixture());
+        let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+        rig.peers[0].s.apply(i0, Edit::EditTextBlock { page: 0, block: 0, text: long.clone(), style: Default::default() }).unwrap();
+        rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 3, text: "LINE".into() }).unwrap();
+        if first_is_grower {
+            rig.send(0);
+            rig.send(1);
+        } else {
+            rig.send(1);
+            rig.send(0);
+        }
+        rig.settle();
+        assert!(!rig.broken, "a reset was needed (grower first: {first_is_grower})");
+        let (a, b) = (page_text(&rig.peers[0]), page_text(&rig.peers[1]));
+        assert_eq!(a, b, "grower first: {first_is_grower}");
+        assert!(a.join(" ").contains("w4x13") && a.contains(&"LINE".to_string()), "{a:?}");
+    }
+    assert!(crate::sync_lines::SPLICES.load(std::sync::atomic::Ordering::Relaxed) > before, "the grown paragraph never went as a run of lines");
+}
+
 /// Text edits of lines and paragraphs, undos and redos from three editors: all end with the same text.
 #[test]
 fn sync_text_converges_under_random_concurrent_edits() {
     let mut rnd = rnd_with(0x3c6e_f372_fe94_f82b);
     let mut broken = 0;
-    for round in 0..200 {
+    for round in 0..600 {
         let mut rig = Rig::new(3, &text_fixture());
-        for _step in 0..30 {
+        for _step in 0..40 {
             let who = rnd(3) as usize;
             let id = rig.peers[who].id;
             let n = page_text(&rig.peers[who]).len() as u64;
@@ -8541,7 +8568,7 @@ fn sync_text_converges_under_random_concurrent_edits() {
                     let _ = s.apply(id, Edit::EditTextLine { page: 0, line: rnd(n) as usize, text: format!("l{}", rnd(50)) });
                 }
                 2 => {
-                    let words = 1 + rnd(7);
+                    let words = 1 + rnd(16);
                     let text = (0..words).map(|k| format!("w{}x{}", rnd(9), k)).collect::<Vec<_>>().join(" ");
                     let _ = s.apply(id, Edit::EditTextBlock { page: 0, block: rnd(2) as usize, text, style: Default::default() });
                 }
@@ -8565,6 +8592,6 @@ fn sync_text_converges_under_random_concurrent_edits() {
             assert_eq!(first, page_text(&rig.peers[k]), "round {round}: editor {k} differs");
         }
     }
-    eprintln!("text fuzz: {broken} of 200 rounds needed a reset");
-    assert!(broken < 100, "too many rounds needed a reset: {broken}");
+    eprintln!("text fuzz: {broken} of 600 rounds needed a reset, {} runs of lines", crate::sync_lines::SPLICES.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(broken, 0, "rounds that needed a reset");
 }
