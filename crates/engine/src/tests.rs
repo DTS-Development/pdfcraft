@@ -8389,3 +8389,23 @@ fn after_a_reset_the_dropped_edits_go_back_on_the_new_document() {
     let again = b.take_sync_ops(ib);
     assert_eq!(again, dropped);
 }
+
+#[test]
+fn a_step_that_does_not_fit_is_skipped_and_the_rest_of_the_batch_goes_in() {
+    use craft_collab_ot::seq::SeqOp;
+    let mut a = Session::new().with_clock(|| 1_700_000_000);
+    let ia = a.open("p.pdf", None, Arc::new(fixture(3)), None).unwrap();
+    a.sync_keys_start(ia).unwrap();
+    let batch = vec![
+        SyncOp::Pages(SeqOp::Del { i: 1, id: 99 }), // no such page here
+        SyncOp::Pages(SeqOp::Mov { id: 3, from: 2, to: 0 }),
+        SyncOp::Reg(SyncReg::set("page:1:rot".to_string(), serde_json::Value::String("90".into()))),
+    ];
+    let err = a.sync_apply(ia, &batch).unwrap_err();
+    assert!(format!("{err:?}").contains("resync"), "{err:?}");
+    // The steps that fit were applied, and nothing comes back as the user's own change.
+    assert_eq!(a.sync_page_ids(ia), vec![Some(3), Some(1), Some(2)]);
+    assert!(a.take_sync_ops(ia).is_empty());
+    // The error is reported once.
+    assert!(a.sync_apply(ia, &[]).is_ok());
+}

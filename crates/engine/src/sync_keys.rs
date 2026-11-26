@@ -43,6 +43,9 @@ pub(crate) struct KeySync {
     /// The page objects seen at the last look: a copy of a page (Duplicate) is one that is not among them
     /// and carries the id of the original.
     known_pages: std::collections::BTreeSet<pdfcraft_cos::ObjRef>,
+    /// Why this side could not follow a remote change (a step that did not fit): set while the rest of the
+    /// batch is applied, then reported once as a `resync` error.
+    desync: Option<String>,
     /// Every page id that has stood in the list: an id comes in once (undoing a delete brings the page back
     /// under a new id), which is what the list steps rely on.
     ever: std::collections::BTreeSet<u64>,
@@ -234,7 +237,7 @@ impl Session {
         let last_order: Vec<u64> = pages.iter().map(|p| base_ids[&p.obj]).collect();
         let last = read_keys(&editor.cos, &base_ids, doc.sync.is_none());
         let blobs = doc.keysync.take().map(|k| k.blobs).unwrap_or_default();
-        doc.keysync = Some(KeySync { last, seen: doc.generation, base_ids, next_id: first_id, ever: last_order.iter().copied().collect(), last_order, stash: Vec::new(), known_pages: pages.iter().map(|p| p.obj).collect(), blobs, outgoing: Vec::new() });
+        doc.keysync = Some(KeySync { last, seen: doc.generation, base_ids, next_id: first_id, ever: last_order.iter().copied().collect(), last_order, stash: Vec::new(), desync: None, known_pages: pages.iter().map(|p| p.obj).collect(), blobs, outgoing: Vec::new() });
         Ok(())
     }
 
@@ -349,6 +352,16 @@ impl Session {
     }
 
     fn sync_put_ops(&mut self, id: DocId, all: &[SyncOp], own: bool) -> Result<usize, EditError> {
+        let done = self.sync_put_inner(id, all, own)?;
+        // A step that did not fit was skipped and the rest applied; the host is told to open the room's saved
+        // copy again, so that no one is left with a document that differs from the others.
+        match self.doc_mut(id)?.keysync.as_mut().and_then(|st| st.desync.take()) {
+            Some(why) => Err(EditError::Invalid(format!("resync: {why}"))),
+            None => Ok(done),
+        }
+    }
+
+    fn sync_put_inner(&mut self, id: DocId, all: &[SyncOp], own: bool) -> Result<usize, EditError> {
         let doc = self.doc_mut(id)?;
         if doc.keysync.is_none() {
             return Err(EditError::Invalid("the document is not tracked for concurrent editing".into()));
@@ -455,10 +468,10 @@ impl Session {
             match step {
                 SeqOp::Del { i, id } => {
                     if ids.get(*i) != Some(&Some(*id)) {
-                        if own {
-                            continue;
+                        if !own {
+                            st.desync.get_or_insert(format!("page step {step:?} does not fit the document"));
                         }
-                        return Err(bad(format!("{step:?} does not fit the document")));
+                        continue;
                     }
                     // A document cannot be empty, even between two steps of one batch (undo can swap every page
                     // for others): a stand-in page, always last, holds the place until the batch is through.
@@ -475,10 +488,10 @@ impl Session {
                 }
                 SeqOp::Mov { id, from, to } => {
                     if ids.get(*from) != Some(&Some(*id)) {
-                        if own {
-                            continue;
+                        if !own {
+                            st.desync.get_or_insert(format!("page step {step:?} does not fit the document"));
                         }
-                        return Err(bad(format!("{step:?} does not fit the document")));
+                        continue;
                     }
                     pdfcraft_organize::move_pages(&mut editor.cos, &[*from], *to).map_err(|e| bad(e.to_string()))?;
                     // The page that stands before it now, and where the others should put it.
@@ -502,7 +515,10 @@ impl Session {
                         continue;
                     }
                     let src = v.as_str().and_then(|h| st.blobs.get(h)).and_then(|b| pdfcraft_cos::Document::open_with_password(b.clone(), None).ok());
-                    let Some(src) = src else { return Err(bad(format!("{step:?} carries no readable page"))) };
+                    let Some(src) = src else {
+                        st.desync.get_or_insert(format!("page step {step:?} carries no readable page"));
+                        continue;
+                    };
                     let at = (*i).min(ids.len());
                     let turn = st.last.get(&format!("page:{id}:rot")).and_then(|t| t.parse::<i64>().ok());
                     let put = |cos: &mut pdfcraft_cos::Document, at: usize| -> Result<(), EditError> {
@@ -538,9 +554,11 @@ impl Session {
         // last pages between them): the host opens the room's saved copy again (`client.reset`).
         if let Some(k) = page_ids(&editor.cos, &st.base_ids).iter().position(|x| *x == Some(STAND_IN)) {
             if page_ids(&editor.cos, &st.base_ids).len() == 1 {
-                return Err(EditError::Invalid("resync: the change would leave no page".into()));
+                // The stand-in has to stay (a document keeps one page); the host resets.
+                st.desync.get_or_insert("the change would leave no page".into());
+            } else {
+                pdfcraft_organize::delete_pages(&mut editor.cos, &[k]).map_err(|e| bad(e.to_string()))?;
             }
-            pdfcraft_organize::delete_pages(&mut editor.cos, &[k]).map_err(|e| bad(e.to_string()))?;
         }
         if !own {
             st.last_order = page_ids(&editor.cos, &st.base_ids).into_iter().flatten().collect();
