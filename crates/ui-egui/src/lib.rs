@@ -446,8 +446,17 @@ pub type HostDirtyFn = Box<dyn FnMut(bool)>;
 /// only for a file opened with `live`). Not held back here: the page that hears it batches them. `dirty` only flips, so this is how the page sees editing go on.
 pub type HostEditedFn = Box<dyn FnMut(u64)>;
 
-/// Why `keepView` is refused while a document has unsaved work (`pdfcraft:failed` `error`; the part before the colon is for the page to match).
-pub const KEEP_VIEW_UNSAVED: &str = "unsaved-changes: keepView needs every open document saved first";
+/// Why a `keepView` open is refused while a document has unsaved work. The host hears it as
+/// `pdfcraft:failed` with [`keep_view_refusal`] (`unsaved-changes: <this>`, worded as GridCraft's).
+pub const KEEP_VIEW_UNSAVED: &str = "The document has unsaved changes, so it can't be replaced in place. Save or close it first.";
+
+/// The `pdfcraft:failed` `error` of a refused `keepView` open: the page matches on the part before the colon.
+pub fn keep_view_refusal() -> String {
+    format!("unsaved-changes: {KEEP_VIEW_UNSAVED}")
+}
+
+/// Tells the embedding page an open was turned away (web, `pdfcraft:failed` `{ error }`).
+pub type HostFailedFn = Box<dyn FnMut(&str)>;
 
 /// Told where this editor is when that changes (web, only for a file opened with `cursors`): the
 /// region and pos of `collab-cursor`, or `None` when it shows no document.
@@ -693,6 +702,8 @@ pub struct PdfCraftApp {
     pub cursors_inbox: CursorsInbox,
     /// Reports this editor's place to the embedding page (web, see [`HostCursorFn`]).
     pub host_cursor: Option<HostCursorFn>,
+    /// Tells the embedding page an open of its was refused (web, see [`HostFailedFn`]).
+    pub host_failed: Option<HostFailedFn>,
     /// The file now shown was opened with `cursors`: places go out and the others' are drawn.
     host_cursors: bool,
     /// The place last reported (`None` = nothing yet; `Some(None)` = reported as none).
@@ -1113,6 +1124,7 @@ impl PdfCraftApp {
             host_edited_last: None,
             cursors_inbox: Default::default(),
             host_cursor: None,
+            host_failed: None,
             host_cursors: false,
             host_cursor_last: None,
             remote_cursors: Default::default(),
@@ -3403,7 +3415,11 @@ impl eframe::App for PdfCraftApp {
                 // refuses it first; this is for a change made after).
                 if keep_view && self.first_dirty().is_some() {
                     self.session.set_open_ownership(if self.host_lock { host_lock::viewer_ownership() } else { Default::default() });
-                    self.notify_fmt("Couldn't open {name}: {e}", &[("name", &name), ("e", "unsaved changes")]);
+                    // The status line says it once; the page hears it as a failed open.
+                    self.notify_fmt("Couldn't open {name}: {e}", &[("name", &name), ("e", KEEP_VIEW_UNSAVED)]);
+                    if let Some(failed) = self.host_failed.as_mut() {
+                        failed(&keep_view_refusal());
+                    }
                     continue;
                 }
                 // `replace`: the open documents go without asking and the new one is shown.

@@ -105,6 +105,10 @@ fn main() {
                         app.host_dirty = Some(bridge.dirty_fn());
                         app.host_edited = Some(bridge.edited_fn());
                         app.host_cursor = Some(bridge.cursor_fn());
+                        app.host_failed = Some({
+                            let bridge = bridge.clone();
+                            Box::new(move |error: &str| bridge.post_failed(error))
+                        });
                         app.host_bytes = Some(bridge.bytes_fn());
                         bridge.post_ready();
                     } else if query_param("host").as_deref() == Some("parent") {
@@ -687,7 +691,7 @@ mod host {
                 };
                 // `keepView` replaces every open document without asking: with unsaved work it is refused instead.
                 if who.keep_view && bridge.unsaved.get() {
-                    bridge.post_failed(pdfcraft_ui_egui::KEEP_VIEW_UNSAVED);
+                    bridge.post_failed(&pdfcraft_ui_egui::keep_view_refusal());
                     return;
                 }
                 let Ok(bytes) = js_sys::Reflect::get(&data, &JsValue::from_str("bytes")) else { return };
