@@ -113,7 +113,7 @@ pub(crate) fn note_history_rewrite(doc: &mut Document, label: &crate::Label) {
 pub(crate) fn rewrites_document(edit: &crate::Edit) -> bool {
     use crate::Edit::*;
     match edit {
-        ApplyRedactions { .. } | RemoveHidden { .. } | Sanitize | XfaToStatic | Flatten { .. } | FlattenFillSign | Protect(_) | RemoveProtection | ConvertPdfA { .. } => true,
+        ApplyRedactions { .. } | AddHeaderFooter { .. } | AddWatermark { .. } | AddBackground { .. } | RemoveMarks { .. } | RemoveHidden { .. } | Sanitize | XfaToStatic | Flatten { .. } | FlattenFillSign | Protect(_) | RemoveProtection | ConvertPdfA { .. } => true,
         Batch { edits, .. } => edits.iter().any(rewrites_document),
         _ => false,
     }
