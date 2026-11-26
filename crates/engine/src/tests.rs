@@ -8629,6 +8629,40 @@ fn the_rooms_copy_of_a_pdfa_file_has_the_same_pdfa_findings() {
     assert_eq!(findings(copy), findings(plain));
 }
 
+/// An edit that rewrites the whole document is not told as steps: it is reported once, nothing more is handed
+/// out, and the copy the host saves (and the others open) holds the edits made before it.
+#[test]
+fn a_document_rewriting_edit_is_reported_once_and_the_rooms_copy_holds_the_result() {
+    let mut rig = Rig::new(2, &text_fixture());
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line: 0, text: "BEFORE".into() }).unwrap();
+    let before = rig.peers[0].s.take_sync_ops(i0);
+    assert!(!before.is_empty());
+    rig.peers[0].s.apply(i0, Edit::Sanitize).unwrap();
+    assert!(rig.peers[0].s.take_sync_ops(i0).is_empty(), "a rewrite is not told as steps");
+    assert!(rig.peers[0].s.sync_take_rewrite(i0).is_some());
+    assert!(rig.peers[0].s.sync_take_rewrite(i0).is_none(), "reported once");
+    rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line: 1, text: "AFTER".into() }).unwrap();
+    assert!(rig.peers[0].s.take_sync_ops(i0).is_empty(), "nothing is handed out until the copy is tracked again");
+    // The others open the saved copy and carry on from it.
+    let copy = rig.peers[0].s.save_bytes(i0).unwrap();
+    rig.peers[1].s.reload(i1, copy).unwrap();
+    rig.peers[1].s.sync_keys_start_at(i1, FIRST_LEASED_ID + 1000).unwrap();
+    assert_eq!(page_text(&rig.peers[1])[..2], ["BEFORE".to_string(), "AFTER".to_string()]);
+    assert!(rig.peers[1].s.sync_take_rewrite(i1).is_none());
+    // Undoing the rewrite is a rewrite too.
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("p.pdf", None, Arc::new(text_fixture()), None).unwrap();
+    s.sync_keys_start(id).unwrap();
+    s.apply(id, Edit::Sanitize).unwrap();
+    assert!(s.sync_take_rewrite(id).is_some());
+    s.sync_keys_start(id).unwrap();
+    assert!(s.sync_take_rewrite(id).is_none());
+    s.undo(id).unwrap();
+    let _ = s.take_sync_ops(id);
+    assert!(s.sync_take_rewrite(id).is_some(), "the undo of a rewrite is a rewrite");
+}
+
 /// A paragraph that grows into the next one (the page then reads them as one) is still told as a write of
 /// lines, and an edit in the other paragraph at the same time is kept; nobody has to open the room again.
 #[test]

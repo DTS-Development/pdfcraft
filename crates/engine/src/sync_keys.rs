@@ -52,6 +52,15 @@ pub(crate) struct KeySync {
     pub(crate) desync: Option<String>,
     /// A change made here that the others cannot be told (see [`Session::sync_take_gap`]).
     pub(crate) gap: Option<String>,
+    /// An edit that rewrote the whole document (redaction, sanitizing, flattening, protection, PDF/A,
+    /// a signature) and was not yet reported (see [`Session::sync_take_rewrite`]).
+    pub(crate) rewrite: Option<String>,
+    /// A rewrite was reported: nothing is handed out until the document is tracked again from the new copy.
+    pub(crate) rewriting: bool,
+    /// The labels of the edits that rewrote the document: undoing or redoing one is a rewrite too.
+    pub(crate) rewrite_labels: std::collections::BTreeSet<String>,
+    /// Whether the document needed a full rewrite at the last look (a change of it is a rewrite too: undo).
+    rw_flags: bool,
     /// Every page id that has stood in the list: an id comes in once (undoing a delete brings the page back
     /// under a new id), which is what the list steps rely on.
     ever: std::collections::BTreeSet<u64>,
@@ -87,6 +96,26 @@ fn drop_stand_in(editor: &mut crate::Editor, base: &BTreeMap<pdfcraft_cos::ObjRe
         && let Some(k) = ids.iter().position(|x| *x == Some(STAND_IN))
     {
         let _ = pdfcraft_organize::delete_pages(&mut editor.cos, &[k]);
+    }
+}
+
+/// An undo or redo of `label`: a step that rewrote the document is a rewrite again.
+pub(crate) fn note_history_rewrite(doc: &mut Document, label: &crate::Label) {
+    if let Some(st) = doc.keysync.as_mut() {
+        let text = label.to_string();
+        if st.rewrite_labels.contains(&text) {
+            st.rewrite.get_or_insert_with(|| format!("{text} was undone or redone"));
+        }
+    }
+}
+
+/// Whether `edit` rewrites the whole document (it cannot go as steps: the room starts again from the result).
+pub(crate) fn rewrites_document(edit: &crate::Edit) -> bool {
+    use crate::Edit::*;
+    match edit {
+        ApplyRedactions { .. } | RemoveHidden { .. } | Sanitize | XfaToStatic | Flatten { .. } | FlattenFillSign | Protect(_) | RemoveProtection | ConvertPdfA { .. } => true,
+        Batch { edits, .. } => edits.iter().any(rewrites_document),
+        _ => false,
     }
 }
 
@@ -262,7 +291,7 @@ impl Session {
         let last_order: Vec<u64> = pages.iter().map(|p| base_ids[&p.obj]).collect();
         let last = read_keys(&editor.cos, &base_ids, doc.sync.is_none());
         let blobs = doc.keysync.take().map(|k| k.blobs).unwrap_or_default();
-        doc.keysync = Some(KeySync { last, seen: doc.generation, base_ids, next_id: first_id, ever: last_order.iter().copied().collect(), last_order, stash: Vec::new(), desync: None, gap: None, lines, known_pages: pages.iter().map(|p| p.obj).collect(), blobs, outgoing: Vec::new() });
+        doc.keysync = Some(KeySync { last, seen: doc.generation, base_ids, next_id: first_id, ever: last_order.iter().copied().collect(), last_order, stash: Vec::new(), desync: None, gap: None, rewrite: None, rewriting: false, rewrite_labels: Default::default(), rw_flags: editor.cos.full_save_required() || editor.cos.encryption_changed(), lines, known_pages: pages.iter().map(|p| p.obj).collect(), blobs, outgoing: Vec::new() });
         Ok(())
     }
 
@@ -270,6 +299,14 @@ impl Session {
     /// host opens the room's saved copy again (`client.reset`), which drops this side's unconfirmed changes.
     pub fn sync_take_gap(&mut self, id: DocId) -> Option<String> {
         self.doc_mut(id).ok()?.keysync.as_mut()?.gap.take()
+    }
+
+    /// Why the whole document was rewritten here (once): the others cannot follow it as steps. The host
+    /// saves the room's copy ([`Self::sync_room_copy`]) as the new saved copy and every side opens it again
+    /// (`client.reset`); steps taken before the edit were already handed out. Nothing is handed out
+    /// by [`Self::take_sync_ops`] from now on, until [`Self::sync_keys_start`] tracks the new copy.
+    pub fn sync_take_rewrite(&mut self, id: DocId) -> Option<String> {
+        self.doc_mut(id).ok()?.keysync.as_mut()?.rewrite.take()
     }
 
     /// The registers the user's edits changed since this was last called (also what undo and redo
@@ -289,6 +326,19 @@ impl Session {
             return Vec::new();
         }
         st.seen = doc.generation;
+        // A whole-document rewrite (or its undo) is not told as steps.
+        let flags = editor.cos.full_save_required() || editor.cos.encryption_changed();
+        if flags != st.rw_flags {
+            st.rw_flags = flags;
+            st.rewrite.get_or_insert_with(|| "the document was rewritten".into());
+        }
+        if st.rewrite.is_some() {
+            st.rewriting = true;
+        }
+        if st.rewriting {
+            st.gap = None;
+            return Vec::new();
+        }
         // A page that is back after it was deleted (undo, redo) is a new element: it gets a new id.
         {
             let found = page_ids(&editor.cos, &st.base_ids);

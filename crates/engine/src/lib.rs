@@ -4243,6 +4243,8 @@ impl Session {
             Vec::new()
         };
         let signed_boxes = annot_sync::signed_in_names(&editor.cos, &edit);
+        let rewrote_all = sync_keys::rewrites_document(&edit);
+        let label_text = edit.label().to_string();
         let previous = std::mem::replace(&mut editor.cos, next);
         let keys = keys_after(&edit).unwrap_or_else(|| editor.keys.clone());
         let previous_keys = std::mem::replace(&mut editor.keys, keys);
@@ -4283,6 +4285,10 @@ impl Session {
         // Annotations of a document that shares them go to the host's database: nothing to save.
         if doc.sync.is_none() || !annot_sync::is_annotation_work(&edit) {
             doc.dirty = true;
+        }
+        if rewrote_all && let Some(st) = doc.keysync.as_mut() {
+            st.rewrite.get_or_insert_with(|| format!("{label_text} rewrote the document"));
+            st.rewrite_labels.insert(label_text);
         }
         doc.generation += 1;
         doc.edit_notices = notices;
@@ -4325,6 +4331,7 @@ impl Session {
         if doc.sync.is_none() {
             Self::sync_dirty(doc);
         }
+        sync_keys::note_history_rewrite(doc, &label);
         doc.generation += 1;
         Ok(label)
     }
@@ -4347,6 +4354,7 @@ impl Session {
         if doc.sync.is_none() {
             Self::sync_dirty(doc);
         }
+        sync_keys::note_history_rewrite(doc, &label);
         doc.generation += 1;
         Ok(label)
     }
@@ -5520,6 +5528,11 @@ impl Session {
         if let Some(e) = doc.editor.as_mut() {
             e.undo.clear();
             e.redo.clear();
+        }
+        // The signature is part of the file now: the others open this copy.
+        if let Some(st) = doc.keysync.as_mut() {
+            st.rewrite.get_or_insert_with(|| "the document was signed".into());
+            st.rewriting = true;
         }
         Ok(())
     }
