@@ -1279,6 +1279,7 @@ mod flow_tests {
         assert_eq!(h.state().views.len(), 1);
         assert_eq!(h.state().session.get(h.state().views[0].id).unwrap().info.pages.len(), 3, "the unsaved document is still there");
         assert!(h.state().first_dirty().is_some());
+        assert!(crate::KEEP_VIEW_UNSAVED.starts_with("unsaved-changes: "), "the page matches on this lead");
     }
 
     #[test]

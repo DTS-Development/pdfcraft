@@ -446,6 +446,9 @@ pub type HostDirtyFn = Box<dyn FnMut(bool)>;
 /// only for a file opened with `live`). Not held back here: the page that hears it batches them. `dirty` only flips, so this is how the page sees editing go on.
 pub type HostEditedFn = Box<dyn FnMut(u64)>;
 
+/// Why `keepView` is refused while a document has unsaved work (`pdfcraft:failed` `error`; the part before the colon is for the page to match).
+pub const KEEP_VIEW_UNSAVED: &str = "unsaved-changes: keepView needs every open document saved first";
+
 /// Told where this editor is when that changes (web, only for a file opened with `cursors`): the
 /// region and pos of `collab-cursor`, or `None` when it shows no document.
 pub type HostCursorFn = Box<dyn FnMut(Option<(&str, &serde_json::Value)>)>;

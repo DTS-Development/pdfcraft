@@ -687,7 +687,7 @@ mod host {
                 };
                 // `keepView` replaces every open document without asking: with unsaved work it is refused instead.
                 if who.keep_view && bridge.unsaved.get() {
-                    bridge.post_failed("unsaved-changes: keepView needs every open document saved first");
+                    bridge.post_failed(pdfcraft_ui_egui::KEEP_VIEW_UNSAVED);
                     return;
                 }
                 let Ok(bytes) = js_sys::Reflect::get(&data, &JsValue::from_str("bytes")) else { return };
