@@ -1909,4 +1909,54 @@ mod tests {
     fn open_scope_for_test(mode: &str) -> EditScope {
         parse_mode(Some(mode))
     }
+
+    /// The View menu's Page display and the rail's Page display menu leave out what the host's
+    /// policy turned off (the heading too, when nothing is left); a plain build keeps everything.
+    #[test]
+    fn the_view_menus_leave_out_commands_the_policy_turned_off() {
+        use crate::chrome::{ViewMenuAllow, rail_view_menu};
+        use egui_kittest::kittest::Queryable;
+        let shown = |lock: bool, policy: &[(&str, bool)]| {
+            let app = with_policy_app(lock, false, policy);
+            let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(400.0, 600.0)).build_ui_state(
+                |ui, app: &mut PdfCraftApp| {
+                    let allow = ViewMenuAllow::of(app);
+                    rail_view_menu(ui, &mut app.views[0], &allow);
+                },
+                app,
+            );
+            h.run_steps(2);
+            ["Fit to width scrolling", "Fit visible", "Page display", "Single page", "Continuous scrolling", "Read mode", "Full screen mode", "Actual size"]
+                .map(|l| h.query_by_label(l).is_some())
+        };
+        let all = shown(true, &[]);
+        assert!(all.iter().all(|on| *on), "default policy: as before {all:?}");
+        let off = [
+            ("view.fit_width_scrolling", false),
+            ("view.fit_visible", false),
+            ("view.layout.single", false),
+            ("view.layout.two_up", false),
+            ("view.continuous", false),
+            ("view.layout.cover", false),
+            ("view.read_mode", false),
+            ("view.full_screen", false),
+        ];
+        let gone = shown(true, &off);
+        assert_eq!(gone, [false, false, false, false, false, false, false, true], "everything off but the zoom the policy cannot switch");
+        assert_eq!(shown(false, &off), all, "no lock: the policy is not applied");
+        // Only the continuous checkbox left: the heading stays, the layouts go.
+        let some = shown(true, &[("view.layout.single", false), ("view.layout.two_up", false), ("view.layout.cover", false)]);
+        assert!(some[2] && !some[3] && some[4]);
+    }
+
+    /// A top-level submenu whose commands are all off is not offered.
+    #[test]
+    fn a_submenu_with_every_command_off_is_not_offered() {
+        let help: Vec<(&str, bool)> = pdfcraft_engine::commands::menu("Help").map(|s| (s.id, false)).collect();
+        let app = with_policy_app(true, false, &help);
+        assert!(!crate::commands::menu_shown(&app, "Help"));
+        assert!(crate::commands::menu_shown(&app, "Edit"), "other menus keep their commands");
+        let plain = with_policy_app(false, false, &help);
+        assert!(crate::commands::menu_shown(&plain, "Help"), "no lock: as before");
+    }
 }
