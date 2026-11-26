@@ -443,7 +443,7 @@ pub type HostSaveFn = Box<dyn Fn(&str, &[u8], bool, bool) -> Result<(), String>>
 pub type HostDirtyFn = Box<dyn FnMut(bool)>;
 
 /// Told the edit generation of the document with unsaved work after each pass in which it moved (web,
-/// only for a file opened with `live`). `dirty` only flips, so this is how the page sees editing go on.
+/// only for a file opened with `live`). Not held back here: the page that hears it batches them. `dirty` only flips, so this is how the page sees editing go on.
 pub type HostEditedFn = Box<dyn FnMut(u64)>;
 
 /// Told where this editor is when that changes (web, only for a file opened with `cursors`): the
@@ -3395,6 +3395,13 @@ impl eframe::App for PdfCraftApp {
                 } else {
                     // Not the rules the file before it came with.
                     self.session.set_open_ownership(Default::default());
+                }
+                // `keepView` closes every document without asking, so unsaved work refuses it (the web layer
+                // refuses it first; this is for a change made after).
+                if keep_view && self.first_dirty().is_some() {
+                    self.session.set_open_ownership(if self.host_lock { host_lock::viewer_ownership() } else { Default::default() });
+                    self.notify_fmt("Couldn't open {name}: {e}", &[("name", &name), ("e", "unsaved changes")]);
+                    continue;
                 }
                 // `replace`: the open documents go without asking and the new one is shown.
                 // `keepView` (the web layer sets `replace` with it): what the shown document was showing goes to the new one.

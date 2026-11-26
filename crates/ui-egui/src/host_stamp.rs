@@ -1265,6 +1265,23 @@ mod flow_tests {
     }
 
     #[test]
+    fn keep_view_is_refused_while_a_document_has_unsaved_work() {
+        let (mut h, _) = app(true);
+        h.state().startup_inbox.lock().unwrap().push(("a.pdf".into(), pdf_pages(3)));
+        h.state().ownership_inbox.lock().unwrap().push(pdfcraft_engine::Ownership { replace: true, ..Default::default() });
+        h.run_steps(3);
+        let id = h.state().views[0].id;
+        assert!(h.state_mut().session.apply(id, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }).is_ok());
+        h.run_steps(2);
+        h.state().startup_inbox.lock().unwrap().push(("b.pdf".into(), pdf_pages(2)));
+        h.state().ownership_inbox.lock().unwrap().push(pdfcraft_engine::Ownership { replace: true, keep_view: true, ..Default::default() });
+        h.run_steps(3);
+        assert_eq!(h.state().views.len(), 1);
+        assert_eq!(h.state().session.get(h.state().views[0].id).unwrap().info.pages.len(), 3, "the unsaved document is still there");
+        assert!(h.state().first_dirty().is_some());
+    }
+
+    #[test]
     fn huge_pixel_dimensions_are_refused_from_the_header_alone() {
         let mut out = Vec::new();
         let mut enc = png::Encoder::new(&mut out, MAX_SIDE_PX + 1, 1);

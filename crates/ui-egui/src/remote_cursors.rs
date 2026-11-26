@@ -65,10 +65,18 @@ impl Place {
     /// to whole percents so a slow scroll doesn't make a message for every pixel) with `quads` selected.
     pub fn new(page: usize, y: Option<f32>, quads: &[[f64; 8]]) -> Self {
         let y = y.filter(|y| y.is_finite()).map(|y| (f64::from(y).clamp(0.0, 1.0) * 100.0).round() as f32 / 100.0);
-        let mut place = Place { page, y, quads: quads.iter().take(MAX_QUADS).map(|q| q.map(|v| round(v, 1))).collect() };
-        // What the server would drop is cut here, from the end, instead.
-        while !place.quads.is_empty() && place.pos().to_string().chars().count() > MAX_POS_CHARS {
-            place.quads.pop();
+        let mut place = Place { page, y, quads: vec![] };
+        // What the server would drop is cut here instead: the quads that fit, from the front, counted
+        // once (each one's own length and a comma) on top of the pos without any.
+        let mut room = MAX_POS_CHARS.saturating_sub(place.pos().to_string().chars().count() + "\"sel\":{\"quads\":[]},".len());
+        for q in quads.iter().take(MAX_QUADS) {
+            let q = q.map(|v| round(v, 1));
+            let cost = json!(q).to_string().chars().count() + 1;
+            if cost > room {
+                break;
+            }
+            room -= cost;
+            place.quads.push(q);
         }
         place
     }

@@ -369,9 +369,9 @@ async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
 /// - `pdfcraft:opened` (to the parent): once for each `pdfcraft:open`, when a page of that document was first drawn
 ///   (`ready` only says the app listens).
 /// - `pdfcraft:dirty` (to the parent): `{ dirty }` whenever unsaved work appears or goes away.
-/// - `pdfcraft:edited` (to the parent): `{ rev }` after a pass in which the document has unsaved work and its edit generation moved; only for a file opened with `live: true`. `dirty` only flips, so this is how the page sees that editing goes on.
+/// - `pdfcraft:edited` (to the parent): `{ rev }` after a pass in which the document has unsaved work and its edit generation moved; only for a file opened with `live: true`. Sent on every such pass with no pause of its own (the page that hears it batches them); `dirty` only flips, so this is how the page sees that editing goes on.
 /// - `pdfcraft:collab-cursor` (to the parent): `{ region, pos? }` for a file opened with `cursors: true`: `page:<n>` (n from 1, the page most in view) and `pos` `{ y?, sel? }` (`y` 0..1 the line at the top of the view, `sel.quads` the selected text or comment as user-space quads, as many as fit in 1024 characters); `region: null` when no document is shown. Sent when it changes. `pdfcraft:collab-cursors` (from the parent) `{ cursors: [{ conn, name, color, role, region, pos? }] }` replaces the list of other people drawn: their page marked in the Pages panel and a triangle, tag and shading on the page. Ignored for a file opened without `cursors`. A room holds one document, so nothing names it.
-/// - `pdfcraft:open` also takes `live` (send `edited`, default false), `cursors` (send and draw places, default false) and `keepView` (also replaces the open documents, as `replace` does, and puts the page, scroll, zoom and layout of the one shown back on the new one as far as it has the places, default false). `ready` lists them in `openOptions`.
+/// - `pdfcraft:open` also takes `live` (send `edited`, default false), `cursors` (send and draw places, default false) and `keepView` (also replaces the open documents, as `replace` does, but is refused with `pdfcraft:failed` `{ error: "unsaved-changes: ..." }` while any of them has unsaved work; puts the page, scroll, zoom and layout of the one shown back on the new one as far as it has the places, default false). `ready` lists them in `openOptions`.
 /// - `pdfcraft:failed` (to the parent): `{ error }` when the app couldn't start.
 ///
 /// Only the parent window on the app's own origin is heard or answered. With a parent on
@@ -388,6 +388,8 @@ mod host {
         window: web_sys::Window,
         parent: web_sys::Window,
         origin: String,
+        /// Whether any tab has unsaved work, as last reported by `dirty_fn` (every frame); `keepView` is refused while it holds.
+        unsaved: std::rc::Rc<std::cell::Cell<bool>>,
     }
 
     impl Bridge {
@@ -405,7 +407,7 @@ mod host {
             if parent.location().origin().ok()? != origin {
                 return None;
             }
-            Some(Self { window, parent, origin })
+            Some(Self { window, parent, origin, unsaved: Default::default() })
         }
 
         fn post(&self, message: &js_sys::Object, transfer: Option<&JsValue>) -> Result<(), String> {
@@ -683,6 +685,11 @@ mod host {
                         return;
                     }
                 };
+                // `keepView` replaces every open document without asking: with unsaved work it is refused instead.
+                if who.keep_view && bridge.unsaved.get() {
+                    bridge.post_failed("unsaved-changes: keepView needs every open document saved first");
+                    return;
+                }
                 let Ok(bytes) = js_sys::Reflect::get(&data, &JsValue::from_str("bytes")) else { return };
                 let bytes = if let Some(array) = bytes.dyn_ref::<js_sys::Uint8Array>() {
                     array.to_vec()
@@ -991,6 +998,7 @@ mod host {
             let bridge = self.clone();
             let mut last = false;
             Box::new(move |dirty: bool| {
+                bridge.unsaved.set(dirty);
                 if dirty != last {
                     last = dirty;
                     if let Some(m) = message(&[("type", "pdfcraft:dirty".into()), ("dirty", dirty.into())]) {
