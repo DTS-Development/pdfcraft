@@ -1143,6 +1143,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-collab-ot"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "craft-docpath"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=82a24b006eefa036b43c09a67fb9a3fbd17ffe63#82a24b006eefa036b43c09a67fb9a3fbd17ffe63"
@@ -4109,6 +4117,7 @@ version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "craft-collab-ot",
  "craft-docpath",
  "icu_properties",
  "idna",
@@ -4139,6 +4148,7 @@ dependencies = [
  "pdfcraft-xfa",
  "pdfcraft-xfdf",
  "png 0.18.1",
+ "serde_json",
  "thiserror 2.0.21",
  "tiff",
  "unicode-segmentation",

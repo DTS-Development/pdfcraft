@@ -15,19 +15,18 @@ use pdfcraft_forms::{FieldKind, FieldValue};
 
 use crate::{DocId, EditError, Scope, Session};
 
-/// One change of a register. `value` of `None` deletes the key. Values are text the same on every
-/// client (see [`encode_field`]); the interface layer wraps these in the shared op envelope.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SyncReg {
-    pub key: String,
-    pub value: Option<String>,
-}
+/// One change of a register, the shared crate's op: `value` of `None` deletes the key. A field's
+/// value is a JSON string every client reads the same way (see [`encode_field`]).
+pub type SyncReg = craft_collab_ot::reg::RegOp;
 
 /// What the document handed out so far, per key, and the generation it was compared at.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct KeySync {
     last: BTreeMap<String, String>,
     seen: u64,
+    /// Keys handed out and not yet acknowledged by the server, with how many times: a remote change
+    /// to such a key comes earlier in the server's order than ours, so ours wins and it is skipped.
+    inflight: BTreeMap<String, usize>,
 }
 
 const FIELD: &str = "field:";
@@ -74,7 +73,7 @@ impl Session {
         let doc = self.doc_mut(id)?;
         let editor = doc.editor.as_ref().ok_or_else(|| EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default()))?;
         let last = read_keys(&editor.cos);
-        doc.keysync = Some(KeySync { last, seen: doc.generation });
+        doc.keysync = Some(KeySync { last, seen: doc.generation, inflight: BTreeMap::new() });
         Ok(())
     }
 
@@ -88,29 +87,59 @@ impl Session {
         }
         st.seen = doc.generation;
         let now = read_keys(&editor.cos);
-        let mut out: Vec<SyncReg> = now.iter().filter(|(k, v)| st.last.get(*k) != Some(v)).map(|(k, v)| SyncReg { key: k.clone(), value: Some(v.clone()) }).collect();
-        out.extend(st.last.keys().filter(|k| !now.contains_key(*k)).map(|k| SyncReg { key: k.clone(), value: None }));
+        let mut out: Vec<SyncReg> = now.iter().filter(|(k, v)| st.last.get(*k) != Some(v)).map(|(k, v)| SyncReg::set(k.clone(), serde_json::Value::String(v.clone()))).collect();
+        out.extend(st.last.keys().filter(|k| !now.contains_key(*k)).map(|k| SyncReg::del(k.clone())));
         st.last = now;
+        for op in &out {
+            *st.inflight.entry(op.key.clone()).or_default() += 1;
+        }
         out
+    }
+
+    /// The server confirmed these keys of ours (one entry per op handed out, in any order).
+    pub fn sync_ack(&mut self, id: DocId, keys: &[String]) {
+        let Some(st) = self.docs.iter_mut().find(|d| d.id == id).and_then(|d| d.keysync.as_mut()) else { return };
+        for k in keys {
+            if let Some(n) = st.inflight.get_mut(k) {
+                *n -= 1;
+                if *n == 0 {
+                    st.inflight.remove(k);
+                }
+            }
+        }
     }
 
     /// Other people's changes, in server order. Applied to the working document and to every undo and
     /// redo state; no undo step, no dirty flag, and not handed out again by [`Self::take_sync_ops`].
-    /// A key the user changed and has not handed out yet keeps the user's value: the user's change
+    /// A key the user changed and the server has not confirmed yet keeps the user's value: the user's change
     /// comes later in the server's order and wins. Returns how many keys changed the working document.
     pub fn sync_apply(&mut self, id: DocId, ops: &[SyncReg]) -> Result<usize, EditError> {
         let doc = self.doc_mut(id)?;
         if doc.keysync.is_none() {
             return Err(EditError::Invalid("the document is not tracked for concurrent editing".into()));
         }
-        // The user's pending changes are the keys whose value differs from what was handed out.
+        // Keys the user changed and not handed out yet are pending; keys handed out and not
+        // confirmed are in flight. Either way the user's value is later in the server's order.
         let editor = doc.editor.as_ref().ok_or_else(|| EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default()))?;
         let now = read_keys(&editor.cos);
-        let pending = |st: &KeySync, k: &str| now.get(k) != st.last.get(k);
         let mut applied = 0;
         let mut todo: Vec<&SyncReg> = Vec::new();
-        if let Some(st) = doc.keysync.as_ref() {
-            todo.extend(ops.iter().filter(|op| !pending(st, &op.key)));
+        if let Some(st) = doc.keysync.as_mut() {
+            for op in ops {
+                if st.inflight.contains_key(&op.key) {
+                    continue;
+                }
+                if now.get(&op.key) != st.last.get(&op.key) {
+                    // Pending: the remote value becomes the baseline, so that undoing my change
+                    // goes out as a change back to what it was, not as nothing.
+                    match &op.value {
+                        Some(v) => st.last.insert(op.key.clone(), v.as_str().unwrap_or_default().to_string()),
+                        None => st.last.remove(&op.key),
+                    };
+                    continue;
+                }
+                todo.push(op);
+            }
         }
         if todo.is_empty() {
             return Ok(0);
@@ -119,7 +148,7 @@ impl Session {
         for op in &todo {
             let Some(name) = op.key.strip_prefix(FIELD) else { continue };
             // A delete of a field is not applied in this slice: fields go with a document rewrite.
-            let Some(value) = op.value.as_deref().and_then(decode_field) else { continue };
+            let Some(value) = op.value.as_ref().and_then(|v| v.as_str()).and_then(decode_field) else { continue };
             for cos in std::iter::once(&mut editor.cos).chain(editor.undo.iter_mut().map(|s| &mut s.1)).chain(editor.redo.iter_mut().map(|s| &mut s.1)) {
                 // A state without the field (older than it) or whose field differs in kind skips it.
                 let _ = pdfcraft_forms::set_value(cos, name, &value);
@@ -129,7 +158,7 @@ impl Session {
         if let Some(st) = doc.keysync.as_mut() {
             for op in &todo {
                 match &op.value {
-                    Some(v) => st.last.insert(op.key.clone(), v.clone()),
+                    Some(v) => st.last.insert(op.key.clone(), v.as_str().unwrap_or_default().to_string()),
                     None => st.last.remove(&op.key),
                 };
             }

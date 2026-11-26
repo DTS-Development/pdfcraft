@@ -7897,12 +7897,12 @@ fn sync_registers_follow_edits_undo_and_remote_changes_without_echo() {
 
     // A local edit goes out as one register; asking again gives nothing.
     s.apply(id, Edit::SetFieldValue { name: "name".into(), value: FieldValue::Text("Ada".into()) }).unwrap();
-    assert_eq!(s.take_sync_ops(id), vec![SyncReg { key: "field:name".into(), value: Some("tAda".into()) }]);
+    assert_eq!(s.take_sync_ops(id), vec![SyncReg::set("field:name", serde_json::json!("tAda"))]);
     assert!(s.take_sync_ops(id).is_empty());
 
     // Someone else checks the box: applied, no undo step, no dirty change, no echo.
     let undo_before = s.get(id).unwrap().can_undo().map(str::to_owned);
-    let n = s.sync_apply(id, &[SyncReg { key: "field:ok".into(), value: Some("c1".into()) }]).unwrap();
+    let n = s.sync_apply(id, &[SyncReg::set("field:ok", serde_json::json!("c1"))]).unwrap();
     assert_eq!(n, 1);
     assert_eq!(sync_field(&mut s, id, "ok"), FieldValue::Check(true));
     assert_eq!(s.get(id).unwrap().can_undo().map(str::to_owned), undo_before);
@@ -7912,12 +7912,91 @@ fn sync_registers_follow_edits_undo_and_remote_changes_without_echo() {
     s.undo(id).unwrap();
     assert_eq!(sync_field(&mut s, id, "name"), FieldValue::Text(String::new()));
     assert_eq!(sync_field(&mut s, id, "ok"), FieldValue::Check(true));
-    assert_eq!(s.take_sync_ops(id), vec![SyncReg { key: "field:name".into(), value: Some("t".into()) }]);
+    assert_eq!(s.take_sync_ops(id), vec![SyncReg::set("field:name", serde_json::json!("t"))]);
 
     // A key I changed and have not handed out keeps my value against a remote one (mine is later).
     s.apply(id, Edit::SetFieldValue { name: "name".into(), value: FieldValue::Text("Mine".into()) }).unwrap();
-    let n = s.sync_apply(id, &[SyncReg { key: "field:name".into(), value: Some("tTheirs".into()) }]).unwrap();
+    let n = s.sync_apply(id, &[SyncReg::set("field:name", serde_json::json!("tTheirs"))]).unwrap();
     assert_eq!(n, 0);
     assert_eq!(sync_field(&mut s, id, "name"), FieldValue::Text("Mine".into()));
-    assert_eq!(s.take_sync_ops(id), vec![SyncReg { key: "field:name".into(), value: Some("tMine".into()) }]);
+    assert_eq!(s.take_sync_ops(id), vec![SyncReg::set("field:name", serde_json::json!("tMine"))]);
+}
+
+/// Two sessions edit the same form at random (edits, undos) and exchange registers through a
+/// server that orders ops by arrival. Whatever the interleaving, both end with the same values.
+#[test]
+fn sync_registers_converge_under_random_concurrent_edits() {
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut rnd = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    for _round in 0..60 {
+        let mut peers: Vec<(Session, DocId, usize)> = (0..2)
+            .map(|_| {
+                let mut s = Session::new().with_clock(|| 1_700_000_000);
+                let id = s.open("form.pdf", None, Arc::new(form_fixture()), None).unwrap();
+                s.sync_keys_start(id).unwrap();
+                (s, id, 0)
+            })
+            .collect();
+        // The server's log: who sent it and what.
+        let mut log: Vec<(usize, SyncReg)> = Vec::new();
+        let submit = |peers: &mut Vec<(Session, DocId, usize)>, log: &mut Vec<(usize, SyncReg)>, who: usize| {
+            let (s, id, _) = &mut peers[who];
+            log.extend(s.take_sync_ops(*id).into_iter().map(|op| (who, op)));
+        };
+        let deliver = |peers: &mut Vec<(Session, DocId, usize)>, log: &Vec<(usize, SyncReg)>, who: usize| {
+            let (s, id, cursor) = &mut peers[who];
+            for (from, op) in &log[*cursor..] {
+                if *from == who {
+                    s.sync_ack(*id, std::slice::from_ref(&op.key));
+                } else {
+                    s.sync_apply(*id, std::slice::from_ref(op)).unwrap();
+                }
+            }
+            *cursor = log.len();
+        };
+        for _step in 0..40 {
+            let who = rnd(2) as usize;
+            match rnd(5) {
+                0 => {
+                    let (s, id, _) = &mut peers[who];
+                    let _ = s.apply(*id, Edit::SetFieldValue { name: "name".into(), value: FieldValue::Text(format!("v{}", rnd(4))) });
+                }
+                1 => {
+                    let (s, id, _) = &mut peers[who];
+                    let _ = s.apply(*id, Edit::SetFieldValue { name: "ok".into(), value: FieldValue::Check(rnd(2) == 1) });
+                }
+                2 => {
+                    let (s, id, _) = &mut peers[who];
+                    let _ = s.undo(*id);
+                }
+                3 => submit(&mut peers, &mut log, who),
+                _ => deliver(&mut peers, &log, who),
+            }
+        }
+        // Everything handed out, then delivered in the server's order.
+        for who in 0..2 {
+            submit(&mut peers, &mut log, who);
+        }
+        for who in 0..2 {
+            deliver(&mut peers, &log, who);
+        }
+        for who in 0..2 {
+            submit(&mut peers, &mut log, who);
+        }
+        for who in 0..2 {
+            deliver(&mut peers, &log, who);
+        }
+        let read = |peers: &mut Vec<(Session, DocId, usize)>, who: usize, name: &str| {
+            let (s, id, _) = &mut peers[who];
+            format!("{:?}", sync_field(s, *id, name))
+        };
+        for name in ["name", "ok"] {
+            assert_eq!(read(&mut peers, 0, name), read(&mut peers, 1, name), "round {_round}: {name} differs");
+        }
+    }
 }
