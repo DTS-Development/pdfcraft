@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 craft-collab-ot = { workspace = true }
 craft-docpath = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 pdfcraft-measure = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff"] }
@@ -55,4 +56,5 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [dev-dependencies]
 base64 = "0.22"
+sha2 = "0.11"
 kurbo = { workspace = true }

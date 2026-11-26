@@ -8067,6 +8067,16 @@ fn page_order_goes_out_and_in_and_undo_leaves_the_others_changes() {
     assert_eq!(page_nums(&b, ib).len(), 4);
     assert!(back.iter().any(|o| matches!(o, SyncOp::Pages(craft_collab_ot::seq::SeqOp::Ins { id: 1, .. }))), "{back:?}");
     // A takes the page back with its content, in the same place, and nothing echoes.
+    // The step names the page by hash; A has to fetch the bytes first (B's host uploads them).
+    assert!(a.sync_apply(ia, &back).is_err(), "no page without its blob");
+    assert_eq!(page_nums(&a, ia).len(), 3);
+    let missing = a.sync_missing_blobs(ia, &back);
+    assert_eq!(missing.len(), 1);
+    let blobs = b.take_sync_blobs(ib);
+    assert_eq!(blobs.len(), 1);
+    assert_eq!(blobs[0].0, missing[0]);
+    assert!(a.sync_blob_put(ia, &missing[0], b"wrong".to_vec()).is_err());
+    a.sync_blob_put(ia, &blobs[0].0, blobs[0].1.to_vec()).unwrap();
     a.sync_apply(ia, &back).unwrap();
     assert_eq!(page_nums(&a, ia).len(), 4);
     let ids = |s: &Session, id: DocId| {
@@ -8102,4 +8112,39 @@ fn a_page_turn_is_a_register_keyed_by_the_page_id() {
     };
     assert_eq!(turns(&a, ia), turns(&b, ib));
     assert_eq!(turns(&b, ib)[0].1, 90);
+}
+
+#[test]
+fn a_big_page_goes_by_hash_not_inside_the_steps() {
+    let mut a = Session::new().with_clock(|| 1_700_000_000);
+    let ia = a.open("p.pdf", None, Arc::new(fixture(2)), None).unwrap();
+    let mut b = Session::new().with_clock(|| 1_700_000_000);
+    let ib = b.open("p.pdf", None, Arc::new(fixture(2)), None).unwrap();
+    a.sync_keys_start(ia).unwrap();
+    b.sync_keys_start(ib).unwrap();
+    // Page 1 on A gets 2 MiB of content (past the 1 MiB a batch may hold), then is duplicated.
+    {
+        let cos = &mut a.docs.iter_mut().find(|d| d.id == ia).unwrap().editor.as_mut().unwrap().cos;
+        let noise: Vec<u8> = (0..2_000_000u32).map(|i| b'0' + ((i.wrapping_mul(2654435761) >> 13) % 10) as u8).collect();
+        let mut body = b"% ".to_vec();
+        body.extend(noise);
+        body.push(b'\n');
+        let st = cos.add(pdfcraft_cos::Object::Stream(pdfcraft_cos::Stream::from_raw(pdfcraft_cos::Dict::new(), body)));
+        let page = pdfcraft_model::pages(cos)[0].obj;
+        cos.update_dict(page, |d| d.set(b"Contents".to_vec(), pdfcraft_cos::Object::Ref(st))).unwrap();
+    }
+    a.apply(ia, Edit::DuplicatePages { pages: vec![0], at: Some(1) }).unwrap();
+    assert_eq!(page_nums(&a, ia).len(), 3);
+    let ops = a.take_sync_ops(ia);
+    let wire = serde_json::to_vec(&ops).unwrap();
+    assert!(wire.len() < 4096, "the steps carry only a hash ({} bytes)", wire.len());
+    let blobs = a.take_sync_blobs(ia);
+    assert_eq!(blobs.len(), 1);
+    assert!(blobs[0].1.len() > 1_048_576, "the page is bigger than a batch");
+    assert_eq!(crate::blob_hash(&blobs[0].1), blobs[0].0);
+    assert_eq!(crate::blob_refs(&ops), vec![blobs[0].0.clone()]);
+    assert!(a.take_sync_blobs(ia).is_empty());
+    b.sync_blob_put(ib, &blobs[0].0, blobs[0].1.to_vec()).unwrap();
+    b.sync_apply(ib, &ops).unwrap();
+    assert_eq!(page_nums(&b, ib).len(), 3);
 }

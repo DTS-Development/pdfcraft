@@ -20,7 +20,7 @@ use crate::{DocId, Document, EditError, Scope, Session};
 pub type SyncReg = craft_collab_ot::reg::RegOp;
 
 /// One change handed out or taken in: a register or a page-order step.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SyncOp {
     Reg(SyncReg),
     /// The order of the pages, as a list of page ids (see [`page_ids`]).
@@ -43,6 +43,10 @@ pub(crate) struct KeySync {
     last_order: Vec<u64>,
     /// Changes found by a take that [`Session::sync_apply`] had to make first, for the next take.
     stash: Vec<SyncOp>,
+    /// Pages' content by SHA-256 (lowercase hex): what an insert step points at. Kept for the session.
+    blobs: BTreeMap<String, std::sync::Arc<Vec<u8>>>,
+    /// Hashes made here and not yet taken by the host for upload.
+    outgoing: Vec<String>,
 }
 
 /// Ids below this belong to the pages the file came with (position + 1); the rest are leased.
@@ -148,7 +152,51 @@ fn set_turn(cos: &mut pdfcraft_cos::Document, base: &BTreeMap<pdfcraft_cos::ObjR
     }
 }
 
+/// The name of a blob: SHA-256 of its bytes, lowercase hex (64 characters).
+pub fn blob_hash(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The blob hashes the steps point at (for the batch's top-level `blobs`).
+pub fn blob_refs(ops: &[SyncOp]) -> Vec<String> {
+    let mut out: Vec<String> = ops
+        .iter()
+        .filter_map(|o| match o {
+            SyncOp::Pages(craft_collab_ot::seq::SeqOp::Ins { v, .. }) => v.as_str().map(str::to_string),
+            _ => None,
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 impl Session {
+    /// Blobs made here since the last call, for the host to upload (`blob-put`) before it sends the
+    /// steps that point at them.
+    pub fn take_sync_blobs(&mut self, id: DocId) -> Vec<(String, std::sync::Arc<Vec<u8>>)> {
+        let Some(st) = self.docs.iter_mut().find(|d| d.id == id).and_then(|d| d.keysync.as_mut()) else { return Vec::new() };
+        std::mem::take(&mut st.outgoing).into_iter().filter_map(|h| st.blobs.get(&h).map(|b| (h, b.clone()))).collect()
+    }
+
+    /// A blob the host fetched (`blob-get`). Refused when the bytes do not hash to `hash`.
+    pub fn sync_blob_put(&mut self, id: DocId, hash: &str, bytes: Vec<u8>) -> Result<(), EditError> {
+        let st = self.doc_mut(id)?.keysync.as_mut().ok_or_else(|| EditError::Invalid("the document is not tracked for concurrent editing".into()))?;
+        if blob_hash(&bytes) != hash {
+            return Err(EditError::Invalid("the blob does not match its hash".into()));
+        }
+        st.blobs.entry(hash.to_string()).or_insert_with(|| std::sync::Arc::new(bytes));
+        Ok(())
+    }
+
+    /// The blobs `ops` point at that this side does not have yet: fetch them and call
+    /// [`Self::sync_blob_put`] before [`Self::sync_apply`].
+    pub fn sync_missing_blobs(&self, id: DocId, ops: &[SyncOp]) -> Vec<String> {
+        let have = self.docs.iter().find(|d| d.id == id).and_then(|d| d.keysync.as_ref());
+        blob_refs(ops).into_iter().filter(|h| !have.is_some_and(|st| st.blobs.contains_key(h))).collect()
+    }
+
     /// Start tracking `id` for concurrent editing from the document as it is: nothing in it is
     /// handed out. Calling it again starts over from the current state.
     pub fn sync_keys_start(&mut self, id: DocId) -> Result<(), EditError> {
@@ -164,7 +212,7 @@ impl Session {
         let base_ids: BTreeMap<_, _> = pages.iter().enumerate().map(|(i, p)| (p.obj, page_id(&editor.cos, p, &BTreeMap::new()).unwrap_or(i as u64 + 1))).collect();
         let last_order = pages.iter().map(|p| base_ids[&p.obj]).collect();
         let last = read_keys(&editor.cos, &base_ids);
-        doc.keysync = Some(KeySync { last, seen: doc.generation, inflight: BTreeMap::new(), base_ids, next_id: first_id, last_order, stash: Vec::new() });
+        doc.keysync = Some(KeySync { last, seen: doc.generation, inflight: BTreeMap::new(), base_ids, next_id: first_id, last_order, stash: Vec::new(), blobs: BTreeMap::new(), outgoing: Vec::new() });
         Ok(())
     }
 
@@ -203,8 +251,12 @@ impl Session {
             if let craft_collab_ot::seq::SeqOp::Ins { id, v, .. } = op {
                 let at = page_ids(&editor.cos, &st.base_ids).iter().position(|x| *x == Some(*id));
                 if let Some(bytes) = at.and_then(|k| pdfcraft_organize::extract_pages(&editor.cos, &[k]).ok()).and_then(|d| pdfcraft_cos::write_full(&d, &pdfcraft_cos::SaveOptions::default()).ok()) {
-                    use base64::Engine as _;
-                    *v = serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(bytes));
+                    // The step names the page's content by hash; the host uploads the bytes as a blob.
+                    let hash = blob_hash(&bytes);
+                    if st.blobs.insert(hash.clone(), std::sync::Arc::new(bytes)).is_none() {
+                        st.outgoing.push(hash.clone());
+                    }
+                    *v = serde_json::Value::String(hash);
                 }
             }
         }
@@ -243,6 +295,14 @@ impl Session {
         let doc = self.doc_mut(id)?;
         if doc.keysync.is_none() {
             return Err(EditError::Invalid("the document is not tracked for concurrent editing".into()));
+        }
+        // Nothing is applied when a page's content has not arrived.
+        let missing: Vec<String> = {
+            let have = doc.keysync.as_ref();
+            blob_refs(all).into_iter().filter(|h| !have.is_some_and(|st| st.blobs.contains_key(h))).collect()
+        };
+        if !missing.is_empty() {
+            return Err(EditError::Invalid(format!("missing-blob {}", missing.join(" "))));
         }
         // Page steps are in the coordinates of the document as it is now, so what the user changed since
         // the last take comes first (it goes out with the next take).
@@ -368,11 +428,10 @@ impl Session {
                     }
                 }
                 SeqOp::Ins { i, id, v } => {
-                    use base64::Engine as _;
                     if ids.contains(&Some(*id)) {
                         continue;
                     }
-                    let src = v.as_str().and_then(|t| base64::engine::general_purpose::STANDARD.decode(t).ok()).and_then(|b| pdfcraft_cos::Document::open_with_password(std::sync::Arc::new(b), None).ok());
+                    let src = v.as_str().and_then(|h| st.blobs.get(h)).and_then(|b| pdfcraft_cos::Document::open_with_password(b.clone(), None).ok());
                     let Some(src) = src else { return Err(bad(format!("{step:?} carries no readable page"))) };
                     let at = (*i).min(ids.len());
                     let put = |cos: &mut pdfcraft_cos::Document, at: usize| -> Result<(), EditError> {
