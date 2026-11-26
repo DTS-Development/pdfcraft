@@ -8473,6 +8473,28 @@ fn page_text(p: &Peer) -> Vec<String> {
     pdfcraft_edit::text_lines(&d.editor.as_ref().unwrap().cos, 0).unwrap().into_iter().map(|l| l.text).collect()
 }
 
+/// What a reader of the page sees of each line: text, font, size, colour and box (to 0.01).
+fn page_look(p: &Peer) -> Vec<String> {
+    let d = p.s.docs.iter().find(|d| d.id == p.id).unwrap();
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    pdfcraft_edit::text_lines(&d.editor.as_ref().unwrap().cos, 0)
+        .unwrap()
+        .into_iter()
+        .map(|l| {
+            format!(
+                "{} | {} {} b{} i{} {:?} | {:?}",
+                l.text,
+                l.base_font,
+                r2(l.size),
+                l.bold,
+                l.italic,
+                l.color.map(r2),
+                l.rect.map(r2)
+            )
+        })
+        .collect()
+}
+
 #[test]
 fn text_edits_of_different_lines_both_stay_and_the_same_line_goes_to_the_later_write() {
     let mut rig = Rig::new(2, &text_fixture());
@@ -8554,6 +8576,18 @@ fn a_paragraph_that_runs_into_the_next_does_not_need_a_reset_and_keeps_edits_bes
 /// Text edits of lines and paragraphs, undos and redos from three editors: all end with the same text.
 #[test]
 fn sync_text_converges_under_random_concurrent_edits() {
+    text_fuzz(false);
+}
+
+/// The same, comparing also what each line looks like (font, size, colour, box). Not yet: a paragraph write
+/// is laid out by the engine's paragraph grouping, which differs between copies that saw other edits first.
+#[test]
+#[ignore = "geometry of a run written into a differently grouped paragraph"]
+fn sync_text_looks_converge_under_random_concurrent_edits() {
+    text_fuzz(true);
+}
+
+fn text_fuzz(look: bool) {
     let mut rnd = rnd_with(0x3c6e_f372_fe94_f82b);
     let mut broken = 0;
     for round in 0..600 {
@@ -8587,9 +8621,10 @@ fn sync_text_converges_under_random_concurrent_edits() {
             broken += 1;
             continue;
         }
-        let first = page_text(&rig.peers[0]);
+        let view = |p: &Peer| if look { page_look(p) } else { page_text(p) };
+        let first = view(&rig.peers[0]);
         for k in 1..3 {
-            assert_eq!(first, page_text(&rig.peers[k]), "round {round}: editor {k} differs");
+            assert_eq!(first, view(&rig.peers[k]), "round {round}: editor {k} differs");
         }
     }
     eprintln!("text fuzz: {broken} of 600 rounds needed a reset, {} runs of lines", crate::sync_lines::SPLICES.with(|c| c.get()));

@@ -202,9 +202,9 @@ fn splice(old: &PageLines, now: &Read, seed: u64) -> (usize, usize, Vec<u64>, Ve
     (a, b, ids, run)
 }
 
-/// How many changes went as a run of lines (what the tests look at).
 #[cfg(test)]
 thread_local! {
+    /// How many changes went as a run of lines (what the tests look at).
     pub(crate) static SPLICES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
