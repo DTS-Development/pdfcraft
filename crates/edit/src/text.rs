@@ -511,10 +511,23 @@ thread_local! {
     static EXACT_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// The lines (of the page just edited, in [`text_lines`] order before the edit) that an edit removed
+    /// because they were another drawing of the edited text, not part of it (see `coincident_ops`).
+    static DROPPED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The lines the edits since the last call removed as copies of the text they edited (fake bold, an invisible
+/// text layer). Whoever tells the edit to others names them, so they remove exactly those lines and need no
+/// judgement of their own.
+pub fn take_dropped_copies() -> Vec<usize> {
+    DROPPED.with(|d| std::mem::take(&mut *d.borrow_mut()))
+}
+
 /// While it lives, rewriting a line or paragraph removes only that text, never another drawing on the same
-/// baseline (see `coincident_ops`). The document whose text several people edit at once needs it: whether a
-/// copy of a line sits exactly on another depends on the order the edits arrived in, so an edit that removed
-/// it would give different pages. `on` false does nothing.
+/// baseline (see `coincident_ops`). A side that applies an edit made elsewhere uses it: the copies the
+/// author removed come named in the edit ([`take_dropped_copies`]), so it removes those and nothing it
+/// judges itself. `on` false does nothing.
 pub struct ExactText(bool);
 
 impl ExactText {
@@ -1894,13 +1907,16 @@ fn coincident_ops(lines: &[TextLine], targets: &[&TextLine]) -> std::collections
     }
     let area = |r: [f64; 4]| ((r[2] - r[0]) * (r[3] - r[1])).max(0.0);
     let mut drop = std::collections::HashSet::new();
-    for line in lines {
+    for (i, line) in lines.iter().enumerate() {
         let copy = targets.iter().any(|target| {
             let same_text = line.text.trim() == target.text.trim() || (line.origin.state.render_mode == 3) != (target.origin.state.render_mode == 3);
             same_text && overlaps_half(line.rect, target.rect, area) && on_same_baseline(line, target)
         });
         if copy {
             drop.extend(line.ops.iter().copied());
+            if !targets.iter().any(|t| t.ops == line.ops) {
+                DROPPED.with(|d| d.borrow_mut().push(i));
+            }
         }
     }
     drop
@@ -2089,22 +2105,15 @@ pub fn rewrite_block(doc: &mut Document, page: usize, block: usize, text: Option
 /// same page wherever the paragraphs around it were grouped differently. The rows take the first replaced
 /// line's font (or Helvetica when it can't show the text), size and colour.
 pub fn rewrite_lines(doc: &mut Document, page: usize, from: usize, to: usize, rows: &[(String, [f64; 2])]) -> Result<LineEdit, EditError> {
+    let _exact = ExactText::on(true);
     let lines = text_lines(doc, page)?;
-    if from >= to || to > lines.len() || rows.is_empty() {
+    if from >= to || to > lines.len() {
         return Err(EditError::Invalid(format!("page {} has no lines {}..{}", page + 1, from + 1, to)));
     }
     let members: Vec<&TextLine> = lines[from..to].iter().collect();
     let first = members[0];
-    if !members.iter().all(|l| {
-        l.upright()
-            && l.font == first.font
-            && l.size == first.size
-            && l.color == first.color
-            && l.base_font == first.base_font
-            && l.bold == first.bold
-            && l.italic == first.italic
-    }) {
-        return Err(EditError::Invalid("these lines differ in style or are turned: they can only be rewritten as paragraphs".into()));
+    if !members.iter().all(|l| l.upright()) {
+        return Err(EditError::Invalid("these lines are turned: they can only be rewritten as paragraphs".into()));
     }
     // A paragraph of the run alone, one row per line.
     let mut editor_text = String::new();

@@ -7981,6 +7981,8 @@ struct Rig {
     /// An editor was told to open the room's saved copy again (a step did not fit, or its text change could not
     /// be told): the round is not compared.
     broken: bool,
+    /// Why (the last time).
+    why: String,
 }
 
 impl Rig {
@@ -7995,7 +7997,7 @@ impl Rig {
                 Peer { s, id, client: craft_collab_ot::client::SyncClient::new(0, 0), cursor: 0, model }
             })
             .collect();
-        Rig { peers, log: Vec::new(), blobs: Default::default(), stand_ins: 0, broken: false }
+        Rig { peers, log: Vec::new(), blobs: Default::default(), stand_ins: 0, broken: false, why: String::new() }
     }
     /// The page ids the document holds, without the stand-in page that keeps a document from being empty.
     fn tables_match(&self, who: usize, what: &str) {
@@ -8017,7 +8019,7 @@ impl Rig {
         let p = &mut self.peers[who];
         let ops = p.s.take_sync_ops(p.id);
         if let Some(why) = p.s.sync_take_gap(p.id) {
-            let _ = why;
+            self.why = why;
             self.broken = true;
             return;
         }
@@ -8081,6 +8083,7 @@ impl Rig {
             Rig::model_apply(&mut p.model, &r.local, &format!("remote at {who} rev {rev}"));
             if let Err(e) = p.s.sync_apply(p.id, &r.local) {
                 assert!(e.to_string().contains("resync"), "remote at {who} rev {rev}: {e}");
+                self.why = e.to_string();
                 self.broken = true;
                 return;
             }
@@ -8498,12 +8501,24 @@ fn a_step_that_does_not_fit_is_skipped_and_the_rest_of_the_batch_goes_in() {
 
 /// One page with two paragraphs of two lines each.
 fn text_fixture() -> Vec<u8> {
+    text_fixture_body(
+        "BT /F1 12 Tf 20 250 Td (alpha one two) Tj 0 -14 Td (three four five) Tj ET BT /F1 12 Tf 20 150 Td (beta six) Tj 0 -14 Td (seven eight) Tj ET",
+    )
+}
+
+fn text_fixture_body(body: &str) -> Vec<u8> {
+    text_fixture_with("/F1 3 0 R", body, &[])
+}
+
+/// A one-page file: `fonts` is the page's font dictionary (F1 is object 3, Helvetica), `extra` the objects 6 and on.
+fn text_fixture_with(fonts: &str, body: &str, extra: &[&str]) -> Vec<u8> {
+    let height = if extra.is_empty() { 300 } else { 1000 };
     let mut objs: Vec<Vec<u8>> = vec![b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()];
-    objs.push(b"<< /Type /Pages /Kids [4 0 R] /Count 1 /MediaBox [0 0 400 300] >>".to_vec());
+    objs.push(format!("<< /Type /Pages /Kids [4 0 R] /Count 1 /MediaBox [0 0 400 {height}] >>").into_bytes());
     objs.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec());
-    objs.push(b"<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Resources << /Font << /F1 3 0 R >> >> >>".to_vec());
-    let body = "BT /F1 12 Tf 20 250 Td (alpha one two) Tj 0 -14 Td (three four five) Tj ET BT /F1 12 Tf 20 150 Td (beta six) Tj 0 -14 Td (seven eight) Tj ET";
+    objs.push(format!("<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Resources << /Font << {fonts} >> >> >>").into_bytes());
     objs.push(format!("<< /Length {} >>\nstream\n{body}\nendstream", body.len()).into_bytes());
+    objs.extend(extra.iter().map(|o| o.as_bytes().to_vec()));
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::new();
     for (i, o) in objs.iter().enumerate() {
@@ -8586,6 +8601,56 @@ fn a_line_edit_after_a_rewrap_of_its_paragraph_is_not_lost_and_before_it_the_rew
         // The other paragraph is untouched.
         assert!(joined.ends_with("beta six seven eight"), "{a:?}");
     }
+}
+
+/// A line drawn twice on the same baseline (fake bold) goes with an edit of that line, the same as in a
+/// document nobody else edits: the author's edit names the copy it removed, and every side removes exactly
+/// that one, whatever else was edited at the same time and in which order it arrived.
+#[test]
+fn an_edit_that_removes_a_copy_line_gives_every_side_the_same_page_whatever_the_order() {
+    let body = "BT /F1 12 Tf 20 250 Td (alpha one two) Tj ET BT /F1 12 Tf 20 250 Td (alpha one two) Tj ET \
+                BT /F1 12 Tf 20 236 Td (three four five) Tj ET BT /F1 12 Tf 20 150 Td (beta six) Tj 0 -14 Td (seven eight) Tj ET";
+    // Alone: the edited line is all that shows of it.
+    let mut alone = Session::new().with_clock(|| 1_700_000_000);
+    let aid = alone.open("p.pdf", None, Arc::new(text_fixture_body(body)), None).unwrap();
+    assert_eq!(look_at(&alone, aid).len(), 5);
+    alone.apply(aid, Edit::EditTextLine { page: 0, line: 0, text: "ALPHA".into() }).unwrap();
+    let want_alone = look_at(&alone, aid);
+    assert_eq!(want_alone, ["ALPHA", "three four five", "beta six", "seven eight"]);
+    for order in 0..6 {
+        let mut rig = Rig::new(3, &text_fixture_body(body));
+        let (i0, i1, i2) = (rig.peers[0].id, rig.peers[1].id, rig.peers[2].id);
+        rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line: 0, text: "ALPHA".into() }).unwrap();
+        rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 3, text: "BETA".into() }).unwrap();
+        // The third edits the copy itself, and a line next to it.
+        rig.peers[2].s.apply(i2, Edit::EditTextLine { page: 0, line: 1, text: "COPY".into() }).unwrap();
+        let sends: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+        for who in sends[order] {
+            rig.send(who);
+        }
+        rig.settle();
+        assert!(!rig.broken, "order {order}: a side was told to open the room's copy again");
+        let looks: Vec<Vec<String>> = rig.peers.iter().map(page_look).collect();
+        assert_eq!(looks[0], looks[1], "order {order}");
+        assert_eq!(looks[0], looks[2], "order {order}");
+    }
+    // The edit is told as that line's new text and the deletion of exactly the copy, not as a run of lines.
+    let mut told = Rig::new(1, &text_fixture_body(body));
+    let ti = told.peers[0].id;
+    told.peers[0].s.apply(ti, Edit::EditTextLine { page: 0, line: 0, text: "ALPHA".into() }).unwrap();
+    let ops = told.peers[0].s.take_sync_ops(ti);
+    let texts: Vec<&crate::sync_lines::TextOp> = ops.iter().filter_map(|o| if let SyncOp::Text(t) = o { Some(t) } else { None }).collect();
+    assert_eq!(texts.len(), 2, "{ops:?}");
+    assert!(texts.iter().any(|t| matches!(t, crate::sync_lines::TextOp::Drop { ids, .. } if ids == &[2])), "{ops:?}");
+    assert!(texts.iter().any(|t| matches!(t, crate::sync_lines::TextOp::Para { old, lines, .. } if old == &[1] && lines == &["ALPHA"])), "{ops:?}");
+    // One edit, no concurrent one: the other side's page is the page of a document nobody else edits.
+    let mut rig = Rig::new(2, &text_fixture_body(body));
+    let (i0, _) = (rig.peers[0].id, rig.peers[1].id);
+    rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line: 0, text: "ALPHA".into() }).unwrap();
+    rig.settle();
+    assert!(!rig.broken);
+    assert_eq!(page_text(&rig.peers[0]), want_alone);
+    assert_eq!(page_look(&rig.peers[0]), page_look(&rig.peers[1]));
 }
 
 fn contains(bytes: &[u8], needle: &[u8]) -> bool {
@@ -8746,46 +8811,148 @@ fn sync_text_looks_converge_under_random_concurrent_edits() {
     text_fuzz(true);
 }
 
+/// A page of the kinds of text a real file has: lines drawn twice (fake bold), turned text, one line in two
+/// fonts, a font that is not in the file, a Type3 font and Korean text in a font the file does not hold.
+/// `mask` picks the groups of lines on the page (bit k = group k, see the list).
+fn rich_fixture(mask: usize) -> Vec<u8> {
+    let parts = [
+        "BT /F1 12 Tf 20 950 Td (alpha one two) Tj ET BT /F1 12 Tf 20 950 Td (alpha one two) Tj ET BT /F1 12 Tf 20 900 Td (three four five) Tj ET",
+        "BT /F1 12 Tf 20 830 Td (plain ) Tj /F2 12 Tf (bold part) Tj ET",
+        "BT /F1 12 Tf 0 1 -1 0 380 640 Tm (turned up) Tj 0 -14 Td (turned two) Tj ET",
+        "BT /F5 11 Tf 20 600 Td (not embedded) Tj 0 -13 Td (second not) Tj ET",
+        "BT /F3 12 Tf 20 480 Td (abc) Tj 0 -14 Td (cab) Tj ET",
+        "BT /F4 12 Tf 20 360 Td <0001000200030001> Tj 0 -14 Td <0002000100030002> Tj ET",
+        "BT /F1 12 Tf 20 240 Td (beta six) Tj 0 -14 Td (seven eight) Tj ET",
+    ];
+    let body = parts.iter().enumerate().filter(|(i, _)| mask >> i & 1 == 1).map(|(_, p)| *p).collect::<Vec<_>>().join(" ");
+    let body = body.as_str();
+    let extra = [
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Bold >>",
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 10 10] /FontMatrix [0.1 0 0 0.1 0 0] /CharProcs << /a 9 0 R /b 9 0 R /c 9 0 R >> /Encoding << /Type /Encoding /Differences [97 /a /b /c] >> /FirstChar 97 /LastChar 99 /Widths [10 10 10] >>",
+        "<< /Type /Font /Subtype /Type0 /BaseFont /MalgunGothic /Encoding /Identity-H /DescendantFonts [10 0 R] /ToUnicode 11 0 R >>",
+        "<< /Length 31 >>\nstream\n10 0 0 0 10 10 d1 0 0 10 10 re f\nendstream",
+        "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /MalgunGothic /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 1000 >>",
+        "<< /Length 160 >>\nstream\n/CIDInit /ProcSet findresource begin 12 dict begin begincmap 3 beginbfchar <0001> <D55C> <0002> <AE00> <0003> <0020> endbfchar endcmap end end\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Garamond >>",
+    ];
+    // Objects: 6 Times-Bold, 7 Type3, 8 CJK, 9 glyph, 10 descendant, 11 ToUnicode, 12 Garamond.
+    text_fixture_with("/F1 3 0 R /F2 6 0 R /F3 7 0 R /F4 8 0 R /F5 12 0 R", body, &extra)
+}
+
 fn text_fuzz(look: bool) {
+    text_fuzz_on(look, &text_fixture, 600);
+}
+
+/// Text that is not in the file's fonts and a page of plain lines.
+#[test]
+fn sync_text_looks_converge_with_a_font_the_file_does_not_hold() {
+    text_fuzz_on(true, &|| rich_fixture(8 | 64), 400);
+}
+
+// What follows are the kinds of text the fuzz finds the steps (text and places of rows) cannot yet carry. Each
+// is a page of that kind and plain lines; run them with `--ignored` to see the first round that differs.
+
+/// A line drawn twice on one baseline (fake bold) goes with the edit of the line, and the removal is told.
+#[test]
+fn sync_text_looks_converge_with_copies_of_lines() {
+    text_fuzz_on(true, &|| rich_fixture(1 | 64), 400);
+}
+
+/// Copies and a font the file does not hold on one page: in round 4 two lines nobody edited come out
+/// Helvetica 12 instead of Garamond 11 on the side that got them back through a write of rows.
+#[test]
+#[ignore = "rows told for lines of a font the file does not hold come out in the fallback font on the side that applies them"]
+fn sync_text_looks_converge_with_copies_and_a_font_the_file_does_not_hold() {
+    text_fuzz_on(true, &|| rich_fixture(1 | 8 | 64), 400);
+}
+
+/// One line made of two fonts: a write of rows carries text and places only, so a row whose old line was bold
+/// and is told to a side whose line there is not cannot be bold again.
+#[test]
+#[ignore = "rows carry no font: an undo that restores a line of another font cannot be told"]
+fn sync_text_looks_converge_with_a_line_in_two_fonts() {
+    text_fuzz_on(true, &|| rich_fixture(2 | 64), 400);
+}
+
+#[test]
+#[ignore = "turned text is rewritten as paragraphs, whose spacing differs between the author's and the others' page"]
+fn sync_text_looks_converge_with_turned_text() {
+    text_fuzz_on(true, &|| rich_fixture(4 | 64), 400);
+}
+
+#[test]
+#[ignore = "a Type3 font's rows are drawn with a fallback font that the author's paragraph and the others' rows get differently"]
+fn sync_text_looks_converge_with_type3_text() {
+    text_fuzz_on(true, &|| rich_fixture(16 | 64), 400);
+}
+
+#[test]
+#[ignore = "text restored by an undo has to be encoded again by the others, and this font has no glyph for it (no fallback font in a build without them)"]
+fn sync_text_looks_converge_with_korean_text_in_a_font_the_file_does_not_hold() {
+    text_fuzz_on(true, &|| rich_fixture(32 | 64), 400);
+}
+
+fn text_fuzz_on(look: bool, fixture: &dyn Fn() -> Vec<u8>, rounds: usize) {
     let mut rnd = rnd_with(0x3c6e_f372_fe94_f82b);
     let mut broken = 0;
-    for round in 0..600 {
-        let mut rig = Rig::new(3, &text_fixture());
+    for round in 0..rounds {
+        let mut rig = Rig::new(3, &fixture());
+        let mut trace: Vec<String> = Vec::new();
         for _step in 0..40 {
             let who = rnd(3) as usize;
             let id = rig.peers[who].id;
-            let n = page_text(&rig.peers[who]).len() as u64;
+            let n = (page_text(&rig.peers[who]).len() as u64).max(1);
             let s = &mut rig.peers[who].s;
             match rnd(9) {
                 0 | 1 => {
-                    let _ = s.apply(id, Edit::EditTextLine { page: 0, line: rnd(n) as usize, text: format!("l{}", rnd(50)) });
+                    let (line, text) = (rnd(n) as usize, format!("l{}", rnd(50)));
+                    trace.push(format!("{who} line {line} {text}"));
+                    let _ = s.apply(id, Edit::EditTextLine { page: 0, line, text });
                 }
                 2 => {
                     let words = 1 + rnd(16);
                     let text = (0..words).map(|k| format!("w{}x{}", rnd(9), k)).collect::<Vec<_>>().join(" ");
-                    let _ = s.apply(id, Edit::EditTextBlock { page: 0, block: rnd(2) as usize, text, style: Default::default() });
+                    let blocks = pdfcraft_edit::text_blocks(&s.docs.iter().find(|d| d.id == id).unwrap().editor.as_ref().unwrap().cos, 0).map(|b| b.len()).unwrap_or(1).max(1);
+                    let block = rnd(blocks as u64) as usize;
+                    trace.push(format!("{who} block {block} {text}"));
+                    let _ = s.apply(id, Edit::EditTextBlock { page: 0, block, text, style: Default::default() });
                 }
                 3 => {
+                    trace.push(format!("{who} undo"));
                     let _ = s.undo(id);
                 }
                 4 => {
+                    trace.push(format!("{who} redo"));
                     let _ = s.redo(id);
                 }
-                5 | 6 => rig.send(who),
-                _ => rig.deliver(who),
+                5 | 6 => {
+                    trace.push(format!("{who} send"));
+                    rig.send(who)
+                }
+                _ => {
+                    trace.push(format!("{who} deliver"));
+                    rig.deliver(who)
+                }
             }
         }
         rig.settle();
         if rig.broken {
             broken += 1;
+            if std::env::var("WHY").is_ok() {
+                eprintln!("round {round} reset: {}", rig.why.chars().take(700).collect::<String>());
+                if std::env::var("WHY").as_deref() == Ok("2") {
+                    eprintln!("{trace:#?}");
+                }
+            }
             continue;
         }
         let view = |p: &Peer| if look { page_look(p) } else { page_text(p) };
         let first = view(&rig.peers[0]);
         for k in 1..3 {
-            assert_eq!(first, view(&rig.peers[k]), "round {round}: editor {k} differs");
+            assert_eq!(first, view(&rig.peers[k]), "round {round}: editor {k} differs after {trace:#?}");
         }
     }
-    eprintln!("text fuzz: {broken} of 600 rounds needed a reset, {} runs of lines", crate::sync_lines::SPLICES.with(|c| c.get()));
+    eprintln!("text fuzz: {broken} of {rounds} rounds needed a reset, {} runs of lines", crate::sync_lines::SPLICES.with(|c| c.get()));
     assert_eq!(broken, 0, "rounds that needed a reset");
 }
+

@@ -40,6 +40,10 @@ pub enum TextOp {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         at: Vec<[i64; 2]>,
     },
+    /// Remove these lines, which the author's edit took away as other drawings of the text it edited (fake
+    /// bold, an invisible text layer). Whoever applies it removes exactly them, judging nothing on its own
+    /// page. A line that was written over meanwhile is no longer there to remove, and what replaced it stays.
+    Drop { page: u64, ids: Vec<u64> },
 }
 
 /// The id of line `k` of what a paragraph write made from `seed` (bit 63 apart from page-order ids).
@@ -50,7 +54,7 @@ pub fn line_id(seed: u64, k: usize) -> u64 {
 impl TextOp {
     pub fn page(&self) -> u64 {
         match self {
-            TextOp::Line { page, .. } | TextOp::Para { page, .. } => *page,
+            TextOp::Line { page, .. } | TextOp::Para { page, .. } | TextOp::Drop { page, .. } => *page,
         }
     }
 }
@@ -136,6 +140,31 @@ impl Transform for TextOp {
                     return vec![];
                 }
                 vec![TextOp::Para { page: *page, old, seed: seed_, lines: lines_, at: at_ }]
+            }
+            // A removal of copies: the lines it names that a write meanwhile replaced are not there to remove.
+            // A write that only covered lines the removal takes away goes with them (the removal wins), so what
+            // it made goes too.
+            (TextOp::Drop { page, ids }, TextOp::Para { old, seed, lines, .. }) => {
+                let mut ids2: Vec<u64> = ids.iter().copied().filter(|i| !old.contains(i)).collect();
+                if old.iter().all(|i| ids.contains(i)) {
+                    ids2.extend(made(*seed, lines.len()));
+                }
+                if ids2.is_empty() { vec![] } else { vec![TextOp::Drop { page: *page, ids: ids2 }] }
+            }
+            (TextOp::Drop { page, ids }, TextOp::Drop { ids: gone, .. }) => {
+                let ids: Vec<u64> = ids.iter().copied().filter(|i| !gone.contains(i)).collect();
+                if ids.is_empty() { vec![] } else { vec![TextOp::Drop { page: *page, ids }] }
+            }
+            // A removal wins over an edit of the line it takes away.
+            (TextOp::Line { id, .. }, TextOp::Drop { ids, .. }) if ids.contains(id) => vec![],
+            // A write that covered lines the removal took away is a write of the rest (they are gone, so the
+            // rest lies together).
+            (TextOp::Para { page, old, seed, lines, at }, TextOp::Drop { ids, .. }) if old.iter().any(|i| ids.contains(i)) => {
+                let old: Vec<u64> = old.iter().copied().filter(|i| !ids.contains(i)).collect();
+                if old.is_empty() {
+                    return vec![];
+                }
+                vec![TextOp::Para { page: *page, old, seed: *seed, lines: lines.clone(), at: at.clone() }]
             }
             _ => vec![self.clone()],
         }
@@ -276,9 +305,30 @@ pub(crate) fn diff_text(st: &mut KeySync, cos: &pdfcraft_cos::Document) -> Vec<T
     let ids = page_ids(cos, &st.base_ids);
     let mut out = Vec::new();
     for (pi, pid) in ids.iter().enumerate().filter_map(|(i, p)| p.map(|p| (i, p))) {
-        let Some(old) = st.lines.get(&pid).cloned() else { continue };
+        let Some(mut old) = st.lines.get(&pid).cloned() else { continue };
+        let gone: Vec<u64> = st.dropped.iter().filter(|(p, _)| *p == pid).flat_map(|(_, v)| v.iter().copied()).collect();
+        st.dropped.retain(|(p, _)| *p != pid);
         let Some(now) = read_page(cos, pi) else { continue };
+        // The copies the edit removed (fake bold, an invisible text layer) go as deletions of those lines: every
+        // side removes exactly them, whatever its own page looks like. They are no part of the baseline any more.
+        if !gone.is_empty() {
+            let at: Vec<usize> = (0..old.ids.len()).filter(|i| gone.contains(&old.ids[*i])).collect();
+            if !at.is_empty() {
+                out.push(TextOp::Drop { page: pid, ids: at.iter().map(|i| old.ids[*i]).collect() });
+            }
+            let keep: Vec<usize> = (0..old.ids.len()).filter(|i| !at.contains(i)).collect();
+            let map: BTreeMap<usize, usize> = keep.iter().enumerate().map(|(n, i)| (*i, n)).collect();
+            old = PageLines {
+                ids: keep.iter().map(|i| old.ids[*i]).collect(),
+                texts: keep.iter().map(|i| old.texts[*i].clone()).collect(),
+                pos: keep.iter().map(|i| old.pos[*i]).collect(),
+                blocks: old.blocks.iter().map(|b| b.iter().filter_map(|l| map.get(l).copied()).collect::<Vec<_>>()).filter(|b| !b.is_empty()).collect(),
+            };
+        }
         if old.texts == now.texts && same_places(&old.pos, &now.pos) {
+            if !gone.is_empty() {
+                st.lines.insert(pid, PageLines { ids: old.ids, texts: now.texts, blocks: now.blocks, pos: now.pos });
+            }
             continue;
         }
         // The paragraphs before and after, paired from both ends; what is left in the middle pairs up in order
@@ -389,9 +439,50 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
         ensure_lines(doc, page);
         let (Some(st), Some(editor)) = (doc.keysync.as_mut(), doc.editor.as_mut()) else { return Ok(done) };
         let Some(tbl) = st.lines.get(&step.page()).cloned() else { continue };
+        // Removal of copies: exactly the lines named, one by one.
+        if let TextOp::Drop { ids, .. } = step {
+            let mut at: Vec<usize> = ids.iter().filter_map(|i| tbl.ids.iter().position(|x| x == i)).collect();
+            at.sort_unstable();
+            at.dedup();
+            if at.is_empty() {
+                continue;
+            }
+            let put = |cos: &mut pdfcraft_cos::Document, page: usize, at: &[usize]| -> Result<(), pdfcraft_edit::EditError> {
+                for k in at.iter().rev() {
+                    pdfcraft_edit::rewrite_lines(cos, page, *k, *k + 1, &[])?;
+                }
+                Ok(())
+            };
+            if let Err(e) = put(&mut editor.cos, page, &at) {
+                st.desync.get_or_insert(format!("text step {step:?} was refused: {e}"));
+                continue;
+            }
+            for s in editor.undo.iter_mut().map(|s| &mut s.1).chain(editor.redo.iter_mut().map(|s| &mut s.1)) {
+                let here = page_ids(s, &st.base_ids).iter().position(|p| *p == Some(step.page()));
+                if let Some(pg) = here
+                    && read_page(s, pg).is_some_and(|r| r.texts == tbl.texts && r.blocks == tbl.blocks && same_places(&r.pos, &tbl.pos))
+                {
+                    let _ = put(s, pg, &at);
+                }
+            }
+            done += 1;
+            if own {
+                continue;
+            }
+            let Some(now) = read_page(&editor.cos, page) else { continue };
+            let keep: Vec<usize> = (0..tbl.ids.len()).filter(|i| !at.contains(i)).collect();
+            let mut next = PageLines { ids: keep.iter().map(|i| tbl.ids[*i]).collect(), texts: now.texts.clone(), blocks: now.blocks.clone(), pos: now.pos.clone() };
+            if keep.iter().map(|i| &tbl.texts[*i]).ne(now.texts.iter()) {
+                st.desync.get_or_insert("the lines removed did not leave the others' text".to_string());
+                next = fresh(&now);
+            }
+            st.lines.insert(step.page(), next);
+            continue;
+        }
         // Which line, or which run of lines (and the paragraphs it touches).
         let run: Option<(usize, usize)> = match step {
             TextOp::Line { id, .. } => tbl.ids.iter().position(|x| x == id).map(|i| (i, i + 1)),
+            TextOp::Drop { .. } => None,
             TextOp::Para { old, .. } => old
                 .first()
                 .and_then(|f| tbl.ids.iter().position(|x| x == f))
@@ -409,13 +500,14 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
             _ => None,
         };
         // Rows with their places are written as they say, line by line; without, as paragraphs.
-        let placed = matches!(step, TextOp::Para { lines, .. } if !lines.is_empty());
+        let placed = matches!(step, TextOp::Para { .. });
         if span.is_none() && !placed && matches!(step, TextOp::Para { .. }) {
             st.desync.get_or_insert(format!("text step {step:?} touches lines that are not in order"));
             continue;
         }
         let put = |cos: &mut pdfcraft_cos::Document, page: usize| -> Result<(), pdfcraft_edit::EditError> {
             match step {
+                TextOp::Drop { .. } => Ok(()),
                 TextOp::Line { text, .. } => pdfcraft_edit::replace_line(cos, page, x, text).map(|_| ()),
                 TextOp::Para { lines, at, .. } => {
                     if placed {
@@ -474,7 +566,7 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
                 ids.extend_from_slice(&tbl.ids[y..]);
                 next.ids = ids;
             } else {
-                st.desync.get_or_insert("the paragraph did not come out as the others' did".to_string());
+                st.desync.get_or_insert(format!("the paragraph did not come out as the others' did: {step:?} on {:?} gave {:?}", tbl.texts, now.texts));
                 next = fresh(&now);
             }
         } else if now.texts.len() != tbl.texts.len() {
@@ -542,14 +634,32 @@ pub(crate) fn lines_from_meta(cos: &pdfcraft_cos::Document, base: &BTreeMap<pdfc
     out
 }
 
-/// Hook for the edit path: the baseline of the page whose text is about to be edited.
+/// Hook for the edit path: the baseline of the page whose text is about to be edited. What was changed
+/// before is told first (the baseline must be what the page holds when the edit starts).
 pub(crate) fn before_edit(doc: &mut crate::Document, edit: &crate::Edit) {
+    let _ = pdfcraft_edit::take_dropped_copies();
     if doc.keysync.is_none() {
         return;
     }
-    match edit {
-        crate::Edit::EditTextLine { page, .. } | crate::Edit::EditTextBlock { page, .. } => ensure_lines(doc, *page),
-        _ => {}
+    if let crate::Edit::EditTextLine { page, .. } | crate::Edit::EditTextBlock { page, .. } = edit {
+        let told = crate::Session::diff_sync(doc);
+        if let Some(st) = doc.keysync.as_mut() {
+            st.stash.extend(told);
+        }
+        ensure_lines(doc, *page);
+    }
+}
+
+/// After a text edit: the lines it removed as copies of the text it edited, by id, for the next take.
+pub(crate) fn note_dropped(doc: &mut crate::Document, edit: &crate::Edit) {
+    let dropped = pdfcraft_edit::take_dropped_copies();
+    let (crate::Edit::EditTextLine { page, .. } | crate::Edit::EditTextBlock { page, .. }) = edit else { return };
+    let (Some(st), Some(editor)) = (doc.keysync.as_mut(), doc.editor.as_ref()) else { return };
+    let Some(Some(pid)) = page_ids(&editor.cos, &st.base_ids).get(*page).copied() else { return };
+    let Some(base) = st.lines.get(&pid) else { return };
+    let ids: Vec<u64> = dropped.iter().filter_map(|i| base.ids.get(*i).copied()).collect();
+    if !ids.is_empty() {
+        st.dropped.push((pid, ids));
     }
 }
 
@@ -582,6 +692,7 @@ mod tests {
                 assert!(m[at..].iter().map(|l| l.0).take(old.len()).eq(old.iter().copied()), "{op:?} is not a run of {m:?}");
                 m.splice(at..at + old.len(), wrap(*seed, lines));
             }
+            TextOp::Drop { ids, .. } => m.retain(|l| !ids.contains(&l.0)),
         }
     }
 
@@ -604,7 +715,15 @@ mod tests {
             let base: Model = (0..9).map(|i| (i as u64 + 1, format!("b{i}"))).collect();
             let make = |rnd: &mut dyn FnMut(u64) -> u64, seeds: &mut u64| -> TextOp {
                 *seeds += 1;
-                if rnd(2) == 0 {
+                let kind = rnd(5);
+                if kind == 4 {
+                    // Copies taken away: one to three lines, not nearby each other.
+                    let mut ids: Vec<u64> = (0..1 + rnd(3)).map(|_| base[rnd(9) as usize].0).collect();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    return TextOp::Drop { page: 1, ids };
+                }
+                if kind < 2 {
                     let l = rnd(9) as usize;
                     let text = format!("t{}", rnd(5));
                     let mut after: Vec<String> = base.iter().map(|x| x.1.clone()).collect();

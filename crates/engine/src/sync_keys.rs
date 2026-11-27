@@ -43,7 +43,10 @@ pub(crate) struct KeySync {
     /// The page order as last handed out.
     last_order: Vec<u64>,
     /// Changes found by a take that [`Session::sync_apply`] had to make first, for the next take.
-    stash: Vec<SyncOp>,
+    pub(crate) stash: Vec<SyncOp>,
+    /// Lines the user's text edits removed as copies of what they edited (page id, their ids): the next
+    /// take tells them as deletions.
+    pub(crate) dropped: Vec<(u64, Vec<u64>)>,
     /// The page objects seen at the last look: a copy of a page (Duplicate) is one that is not among them
     /// and carries the id of the original.
     known_pages: std::collections::BTreeSet<pdfcraft_cos::ObjRef>,
@@ -323,6 +326,7 @@ impl Session {
             ever: last_order.iter().copied().collect(),
             last_order,
             stash: Vec::new(),
+            dropped: Vec::new(),
             desync: None,
             gap: None,
             rewrite: None,
@@ -361,7 +365,7 @@ impl Session {
     }
 
     /// What changed in `doc` since the last diff (see [`Self::take_sync_ops`]).
-    fn diff_sync(doc: &mut Document) -> Vec<SyncOp> {
+    pub(crate) fn diff_sync(doc: &mut Document) -> Vec<SyncOp> {
         let annots = doc.sync.is_none();
         let (Some(st), Some(editor)) = (doc.keysync.as_mut(), doc.editor.as_mut()) else { return Vec::new() };
         if st.seen == doc.generation {

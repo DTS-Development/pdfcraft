@@ -275,7 +275,21 @@ pub(super) fn rewrite_styled_block(
     let mut styled_spans = Vec::new();
     let mut underlines = HashMap::new();
     let mut overrides = HashMap::new();
-    for (span, source) in block.edited_spans(draft) {
+    // Rows put on given places (see `rewrite_lines`) are each in the style of the line of its number (the last
+    // one for the rows past them): where text came from is not guessed from what the rows say.
+    let sources: Vec<(std::ops::Range<usize>, usize)> = if style.place.is_empty() {
+        block.edited_spans(draft)
+    } else {
+        let mut out = Vec::new();
+        let mut start = 0;
+        for (r, row) in draft.split('\n').enumerate() {
+            let end = (start + row.len() + 1).min(draft.len());
+            out.push((start..end, block.lines[r.min(block.lines.len() - 1)]));
+            start = end;
+        }
+        out
+    };
+    for (span, source) in sources {
         let mut edges = vec![span.start, span.end];
         for r in &ranges {
             for edge in [r.range.start, r.range.end] {

@@ -1833,6 +1833,30 @@ fn rewrite_lines_puts_each_row_where_it_is_told_and_touches_nothing_else() {
     assert_eq!(at[4], before[3].origin_xy());
 }
 
+#[test]
+fn rewrite_lines_without_rows_deletes_the_run_only_and_an_edit_names_the_copies_it_removed() {
+    let mut doc = text_page("BT /F1 12 Tf 72 700 Td (one) Tj 0 -14 Td (two) Tj 0 -14 Td (three) Tj ET");
+    text::rewrite_lines(&mut doc, 0, 1, 2, &[]).unwrap();
+    let doc = reopen(&doc);
+    let texts: Vec<String> = text::text_lines(&doc, 0).unwrap().into_iter().map(|l| l.text).collect();
+    assert_eq!(texts, ["one", "three"]);
+    // A fake-bold copy of a line goes with the edit of that line, and the edit says which line it was.
+    let mut doc = text_page("BT /F1 12 Tf 72 700 Td (one) Tj ET BT /F1 12 Tf 72 700 Td (one) Tj ET BT /F1 12 Tf 72 650 Td (two) Tj ET");
+    let before = text::text_lines(&doc, 0).unwrap();
+    assert_eq!(before.len(), 3);
+    let _ = text::take_dropped_copies();
+    text::replace_line(&mut doc, 0, 0, "ONE").unwrap();
+    assert_eq!(text::take_dropped_copies(), [1]);
+    let texts: Vec<String> = text::text_lines(&reopen(&doc), 0).unwrap().into_iter().map(|l| l.text).collect();
+    assert_eq!(texts, ["ONE", "two"]);
+    // Exact text removes no copy and names none.
+    let mut doc = text_page("BT /F1 12 Tf 72 700 Td (one) Tj ET BT /F1 12 Tf 72 700 Td (one) Tj ET");
+    let _g = text::ExactText::on(true);
+    text::replace_line(&mut doc, 0, 0, "ONE").unwrap();
+    assert!(text::take_dropped_copies().is_empty());
+    assert_eq!(text::text_lines(&reopen(&doc), 0).unwrap().len(), 2);
+}
+
 /// A page whose content is one stream in three pieces, split between tokens: a marked-content
 /// dictionary closes at the start of the middle piece, and the `TJ` array that ends it is shown
 /// by the operator that starts the last one.

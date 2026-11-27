@@ -4097,8 +4097,6 @@ impl Session {
         let custom_data = self.annotation_custom_data.clone();
         let doc = self.doc_mut(id)?;
         sync_lines::before_edit(doc, &edit);
-        // The edits of a document several people edit at once leave other drawings alone (see ExactText).
-        let _exact = pdfcraft_edit::ExactText::on(doc.keysync.is_some());
         doc.edit_notices.clear();
         let name = doc.name.clone();
         let is_xfa = doc.info.xfa.is_some();
@@ -4292,6 +4290,7 @@ impl Session {
             st.rewrite.get_or_insert_with(|| format!("{label_text} rewrote the document"));
             st.rewrite_labels.insert(label_text);
         }
+        sync_lines::note_dropped(doc, &edit);
         doc.generation += 1;
         doc.edit_notices = notices;
         if !cx.xfa_removed.is_empty() {

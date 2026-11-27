@@ -859,7 +859,7 @@ pub mod indic;
 mod linebreak;
 pub mod text;
 pub use text::{
-    BlockStyle, ExactText, LineEdit, RangeStyle, TextBlock, TextLine, clear_block, reading_blocks, replace_block, replace_line, rewrite_block,
+    BlockStyle, ExactText, take_dropped_copies, LineEdit, RangeStyle, TextBlock, TextLine, clear_block, reading_blocks, replace_block, replace_line, rewrite_block,
     rewrite_lines, text_blocks, text_lines,
 };
 pub mod added;
