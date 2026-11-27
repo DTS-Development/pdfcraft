@@ -8805,6 +8805,42 @@ fn a_document_rewriting_edit_is_reported_once_and_the_rooms_copy_holds_the_resul
     assert!(s.sync_take_rewrite(id).is_some(), "the undo of a rewrite is a rewrite");
 }
 
+/// Someone rewrites the whole document while another side holds an edit the room has not confirmed: that side
+/// opens the new saved copy, and putting its dropped edit back keeps it (the edit is handed out again).
+#[test]
+fn an_edit_not_yet_confirmed_survives_the_reset_that_a_document_rewrite_causes() {
+    let mut a = Session::new().with_clock(|| 1_700_000_000);
+    let mut b = Session::new().with_clock(|| 1_700_000_000);
+    let ai = a.open("p.pdf", None, Arc::new(text_fixture()), None).unwrap();
+    let bi = b.open("p.pdf", None, Arc::new(text_fixture()), None).unwrap();
+    a.sync_keys_start_at(ai, FIRST_LEASED_ID).unwrap();
+    b.sync_keys_start_at(bi, FIRST_LEASED_ID + 1000).unwrap();
+    let last = look_at(&b, bi).len() - 1;
+    // B's edit is out but not confirmed when A's rewrite is.
+    b.apply(bi, Edit::EditTextLine { page: 0, line: last, text: "BMINE".into() }).unwrap();
+    let pending = b.take_sync_ops(bi);
+    assert!(!pending.is_empty());
+    a.apply(ai, Edit::EditTextBlock { page: 0, block: 0, text: LONG_PARA.into(), style: Default::default() }).unwrap();
+    let _ = a.take_sync_ops(ai);
+    a.apply(ai, Edit::Sanitize).unwrap();
+    assert!(a.sync_take_rewrite(ai).is_some());
+    let copy = a.save_bytes(ai).unwrap();
+    let meta = a.sync_meta(ai);
+    // Every side opens the copy; B puts its dropped edit back.
+    a.sync_keys_start_meta(ai, FIRST_LEASED_ID + 100, meta.as_deref()).unwrap();
+    b.reload(bi, copy).unwrap();
+    b.sync_keys_start_meta(bi, FIRST_LEASED_ID + 1100, meta.as_deref()).unwrap();
+    assert!(b.sync_take_gap(bi).is_none());
+    assert_eq!(b.sync_reapply(bi, &pending).unwrap(), pending.len());
+    assert_eq!(look_at(&b, bi).last().map(String::as_str), Some("BMINE"));
+    assert_eq!(look_at(&b, bi).len() - 1, last + look_at(&a, ai).len() - 1 - last, "the rewrite's text is kept");
+    // It goes out again, and A follows it to the same page.
+    let again = b.take_sync_ops(bi);
+    assert!(!again.is_empty());
+    a.sync_apply(ai, &again).unwrap();
+    assert_eq!(look_at(&a, ai), look_at(&b, bi));
+}
+
 /// A paragraph that grows into the next one (the page then reads them as one) is still told as a write of
 /// lines, and an edit in the other paragraph at the same time is kept; nobody has to open the room again.
 #[test]
