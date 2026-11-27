@@ -443,12 +443,12 @@ fn an_export_stops_writing_at_its_total_budget() {
     let src = note_with_attachment(300_000);
     let index = list_annotations(&src).into_iter().find(|e| e.nm.as_deref() == Some("att")).unwrap().index;
     let req = ExportRequest { page: 0, index, name: "att", in_reply_to: None };
-    let one = utf16_len(&export_positions_with(&src, &[req.clone()], 2_000_000).remove(0).unwrap().xfdf);
-    let out = export_positions_within(&src, &[req.clone(), req.clone(), req.clone()], 2_000_000, one);
+    let one = utf16_len(&export_positions_with(&src, std::slice::from_ref(&req), 2_000_000).remove(0).unwrap().xfdf);
+    let out = export_positions_within(&src, &[req, req, req], 2_000_000, one);
     // The budget is checked before each one: the second still fits (one written is not over one), the third doesn't.
     assert!(out[0].is_ok() && out[1].is_ok(), "{:?}", out.iter().map(|r| r.is_ok()).collect::<Vec<_>>());
     assert!(matches!(out[2], Err(DataError::OverBudget { max }) if max == one));
-    let out = export_positions_within(&src, &[req.clone(), req.clone()], 2_000_000, one - 1);
+    let out = export_positions_within(&src, &[req, req], 2_000_000, one - 1);
     assert!(out[0].is_ok() && matches!(out[1], Err(DataError::OverBudget { .. })));
 }
 

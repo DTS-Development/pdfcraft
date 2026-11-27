@@ -1866,7 +1866,7 @@ mod tests {
         assert_eq!(menu(true, false, &[]).0, [true, true, true, true, true, true], "default policy: as before");
         assert_eq!(menu(true, true, &[]), ([false, false, false, false, false, true], true), "read-only: the text copy stays");
         assert_eq!(menu(true, true, &[("edit.copy", false)]), ([false; 6], false), "nothing left: no empty box");
-        assert_eq!(menu(true, false, &[("comment.list", false)]).0[1], false, "no Comments panel, no Reply");
+        assert!(!menu(true, false, &[("comment.list", false)]).0[1], "no Comments panel, no Reply");
         assert_eq!(menu(false, true, &[("edit.copy", false)]).0, [true, true, true, true, true, true], "no lock: every item stays");
     }
 

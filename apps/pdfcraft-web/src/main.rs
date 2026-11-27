@@ -137,6 +137,7 @@ fn main() {
 /// and eframe leaves to the browser, which would open its own find bar next to the editor's. Copy, paste
 /// and the rest are not blocked.
 #[cfg(any(target_arch = "wasm32", test))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn blocks_browser_default(ctrl: bool, meta: bool, alt: bool, key: &str, code: &str) -> bool {
     // `key` follows the layout (a Korean layout reports "ㄹ" or "Process"), `code` is the physical key.
     // Ctrl+Cmd together is left alone: Chrome on a Mac uses Ctrl+Cmd+F for full screen.
@@ -438,6 +439,7 @@ mod host {
         }
 
         /// Hear `pdfcraft:open` from the parent and queue the file like a `?file=` download.
+        #[allow(clippy::too_many_arguments)]
         pub fn listen(
             &self,
             inbox: pdfcraft_ui_egui::Inbox,

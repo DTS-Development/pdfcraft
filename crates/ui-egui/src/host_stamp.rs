@@ -265,6 +265,7 @@ impl PdfCraftApp {
 
     /// Put a sign box in the middle of the page being read and select it (the same edit as any
     /// comment, so undo and saving are the usual). Returns the page, or why it was refused.
+#[allow(clippy::too_many_arguments)]
     fn place_sign_box(
         &mut self,
         id: &str,
@@ -1207,6 +1208,7 @@ mod flow_tests {
         assert_eq!(heard.borrow()[0], h.state().session.get(id).unwrap().edit_generation());
     }
 
+#[allow(clippy::type_complexity)]
     fn cursor_log(h: &mut Harness<'_, PdfCraftApp>) -> Rc<RefCell<Vec<Option<(String, serde_json::Value)>>>> {
         let sent: Rc<RefCell<Vec<Option<(String, serde_json::Value)>>>> = Rc::default();
         let sink = sent.clone();
@@ -1420,6 +1422,7 @@ mod flow_tests {
         let (mut h, ev, _) = shared_app_pages(2);
         remote_box(&mut h);
         ev.borrow_mut().clear();
+        #[allow(clippy::unreachable)]
         let StampCommand::SignIn { id, annot_id, x, y, size, name, bytes, meta, .. } = sign_in("far", "vb") else { unreachable!() };
         send(&mut h, StampCommand::SignIn { id, annot_id, page: 1, x, y, size, name, bytes, meta });
         assert!(matches!(ev.borrow().as_slice(), [StampEvent::Failed { id, error }] if id == "far" && error.contains("another page")), "{:?}", ev.borrow());

@@ -1181,6 +1181,7 @@ mod tests {
         events.borrow().iter().rev().find(|e| matches!(e, CompareEvent::Done { .. })).cloned().expect("a compare-done")
     }
 
+#[allow(clippy::panic)]
     fn list_of(e: &CompareEvent) -> ChangeList {
         match e {
             CompareEvent::Done { changes: Some(l), .. } => l.clone(),
@@ -1214,6 +1215,7 @@ mod tests {
         let kinds: Vec<_> = list.items.iter().map(|c| c.kind).collect();
         assert!(kinds.contains(&"replaced") && kinds.contains(&"inserted") && kinds.contains(&"deleted"), "{kinds:?}");
         // The counts stay the totals of the comparison.
+        #[allow(clippy::unreachable)]
         let CompareEvent::Done { replaced, inserted, deleted, .. } = done_of(&events) else { unreachable!() };
         assert_eq!(replaced + inserted + deleted, list.items.len());
 

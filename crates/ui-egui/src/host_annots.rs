@@ -1314,7 +1314,7 @@ mod tests {
 
     /// Five pages, a note near the bottom of page 3 and one near the top of page 1, selected in a read-only document.
     fn open_for_select() -> (egui_kittest::Harness<'static, PdfCraftApp>, std::sync::Arc<std::sync::Mutex<Vec<AnnotCommand>>>) {
-        let mut app = PdfCraftApp::new();
+        let app = PdfCraftApp::new();
         app.ownership_inbox.lock().unwrap().push(pdfcraft_engine::Ownership { read_only: true, ..share() });
         app.startup_inbox.lock().unwrap().push(("a.pdf".into(), pdf_pages(5)));
         let inbox = app.annot_inbox.clone();
@@ -1620,7 +1620,7 @@ mod tests {
         click(&mut h, "bare", true);
         assert!(h.state().views[0].comments.selected.is_none(), "closeOnClick deselects");
         let heard = heard.borrow();
-        let at = |f: &dyn Fn(&AnnotEvent) -> bool| heard.iter().position(|e| f(e));
+        let at = |f: &dyn Fn(&AnnotEvent) -> bool| heard.iter().position(f);
         let action = at(&|e| matches!(e, AnnotEvent::PopupAction { annot_id, .. } if annot_id == "bare")).expect("the action is told");
         let gone = at(&|e| matches!(e, AnnotEvent::Selected(None))).expect("the deselection is told");
         assert!(action < gone, "action first, then the selection going: {heard:?}");
@@ -1630,7 +1630,7 @@ mod tests {
 
     #[test]
     fn close_on_click_keeps_a_selection_that_moved_to_another_annotation() {
-        let mut app = PdfCraftApp::new();
+        let app = PdfCraftApp::new();
         app.ownership_inbox.lock().unwrap().push(pdfcraft_engine::Ownership { read_only: true, ..share() });
         app.startup_inbox.lock().unwrap().push(("a.pdf".into(), pdf()));
         let inbox = app.annot_inbox.clone();
