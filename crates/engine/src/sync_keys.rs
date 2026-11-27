@@ -44,6 +44,9 @@ pub(crate) struct KeySync {
     last_order: Vec<u64>,
     /// Changes found by a take that [`Session::sync_apply`] had to make first, for the next take.
     pub(crate) stash: Vec<SyncOp>,
+    /// Each page's `/Contents` entry as of the last look: a change of what the page draws besides its text is
+    /// found by comparing the old and the new one (see [`pdfcraft_edit::contents_shape`]).
+    pub(crate) contents: BTreeMap<u64, pdfcraft_cos::Object>,
     /// Lines the user's text edits removed as copies of what they edited (page id, their ids): the next
     /// take tells them as deletions.
     pub(crate) dropped: Vec<(u64, Vec<u64>)>,
@@ -68,9 +71,9 @@ pub(crate) struct KeySync {
     /// under a new id), which is what the list steps rely on.
     ever: std::collections::BTreeSet<u64>,
     /// Pages' content by SHA-256 (lowercase hex): what an insert step points at. Kept for the session.
-    blobs: BTreeMap<String, std::sync::Arc<Vec<u8>>>,
+    pub(crate) blobs: BTreeMap<String, std::sync::Arc<Vec<u8>>>,
     /// Hashes made here and not yet taken by the host for upload.
-    outgoing: Vec<String>,
+    pub(crate) outgoing: Vec<String>,
 }
 
 /// Ids below this belong to the pages the file came with (position + 1); the rest are leased.
@@ -248,10 +251,12 @@ pub fn blob_hash(bytes: &[u8]) -> String {
 pub fn blob_refs(ops: &[SyncOp]) -> Vec<String> {
     let mut out: Vec<String> = ops
         .iter()
-        .filter_map(|o| match o {
-            SyncOp::Pages(craft_collab_ot::seq::SeqOp::Ins { v, .. }) => v.as_str().map(str::to_string),
-            _ => None,
+        .map(|o| match o {
+            SyncOp::Pages(craft_collab_ot::seq::SeqOp::Ins { v, .. }) => v.as_str().map(str::to_string).into_iter().collect::<Vec<_>>(),
+            SyncOp::Text(t) => crate::sync_lines::blobs_of(t),
+            _ => Vec::new(),
         })
+        .flatten()
         .collect();
     out.sort();
     out.dedup();
@@ -327,6 +332,7 @@ impl Session {
         let base_ids: BTreeMap<_, _> =
             pages.iter().enumerate().map(|(i, p)| (p.obj, page_id(&editor.cos, p, &BTreeMap::new()).unwrap_or(i as u64 + 1))).collect();
         let last_order: Vec<u64> = pages.iter().map(|p| base_ids[&p.obj]).collect();
+        let contents: BTreeMap<u64, pdfcraft_cos::Object> = pages.iter().filter_map(|p| Some((base_ids[&p.obj], p.dict.get(b"Contents")?.clone()))).collect();
         let last = read_keys(&editor.cos, &base_ids, doc.sync.is_none());
         let blobs = doc.keysync.take().map(|k| k.blobs).unwrap_or_default();
         doc.keysync = Some(KeySync {
@@ -337,6 +343,7 @@ impl Session {
             ever: last_order.iter().copied().collect(),
             last_order,
             stash: Vec::new(),
+            contents,
             dropped: Vec::new(),
             desync: None,
             gap: mismatch,

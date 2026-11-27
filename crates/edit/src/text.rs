@@ -68,6 +68,70 @@ pub struct TextLine {
     /// Some of the line's text is `/ActualText`, which is already in logical order: visual-order
     /// Indic recovery would scramble it.
     actual_text: bool,
+    /// How each of its runs is drawn, as it stands in the page: only read while [`CaptureRuns`] lives.
+    pub runs: Vec<Run>,
+    /// For each show operator of the line (its index among the page's operators): the `TJ` adjustment that moves
+    /// the text matrix the way showing it did. A show that is taken out of the page leaves this behind, so the
+    /// text drawn after it in the same text object stays where it was.
+    pub(crate) shifts: Vec<(usize, f64)>,
+}
+
+/// One run of a line as the page draws it: the font resource it names, and the operators that set its state,
+/// place it (`Tm`, in page space) and show its glyphs (`Tf`, spacing, scale, colour, ..., `Tm`, then `Tj` or `TJ`).
+/// Written back as it is, it looks as it did without anyone choosing a font, an encoding or a position again.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Run {
+    pub font: String,
+    pub ops: Vec<Op>,
+}
+
+thread_local! {
+    static CAPTURE_RUNS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, [`text_lines`] also keeps each line's [`Run`]s.
+pub struct CaptureRuns(bool);
+
+impl CaptureRuns {
+    pub fn on() -> Self {
+        let was = CAPTURE_RUNS.get();
+        CAPTURE_RUNS.set(true);
+        CaptureRuns(was)
+    }
+}
+
+impl Drop for CaptureRuns {
+    fn drop(&mut self) {
+        CAPTURE_RUNS.set(self.0);
+    }
+}
+
+/// The `TJ` adjustment that moves the text matrix as showing `s` does.
+fn shift_of(s: &Shown) -> (usize, f64) {
+    let denominator = s.state.size * s.state.scale;
+    (s.op, if denominator != 0.0 && s.advance.is_finite() { -1000.0 * s.advance / denominator } else { 0.0 })
+}
+
+/// The run `s` is, from the operators it was read from (`None` unless captured, or when it shows nothing).
+fn run_of(s: &Shown, ops: &[Op]) -> Option<Run> {
+    if !CAPTURE_RUNS.get() {
+        return None;
+    }
+    let show = ops.get(s.op)?;
+    // `'` and `"` also move to the next line, which the absolute matrix already says.
+    let shown = match show.op.as_slice() {
+        b"Tj" | b"TJ" => show.clone(),
+        b"'" | b"\"" => Op::new("Tj", show.operands.last().cloned().into_iter().collect()),
+        _ => return None,
+    };
+    let state = TextState::of(&s.state);
+    let mut v = state.ops();
+    if state.render_mode != 0 {
+        v.push(Op::new("Tr", vec![Object::Int(state.render_mode)]));
+    }
+    v.push(Op::new("Tm", s.tm.then(&s.state.ctm).0.iter().map(|x| Object::Real(*x)).collect()));
+    v.push(shown);
+    Some(Run { font: String::from_utf8_lossy(&s.font).into_owned(), ops: v })
 }
 
 impl TextLine {
@@ -587,6 +651,45 @@ fn content_streams(doc: &Document, page: &Dict) -> Vec<(Object, Vec<u8>)> {
             (o, data)
         })
         .collect()
+}
+
+/// What a page's content draws besides its text, as bytes to compare: every operator outside text objects, except the
+/// ones that only set the state text is drawn in (a text edit leaves those between its text objects), `q`/`Q` and an
+/// identity `cm`.
+/// `contents` is a page's `/Contents` entry. Two contents that differ in this differ in more than their text.
+pub fn contents_shape(doc: &Document, contents: &Object) -> Vec<u8> {
+    let mut page = Dict::new();
+    page.set(b"Contents".to_vec(), contents.clone());
+    let streams = content_streams(doc, &page);
+    let pieces = Pieces::join(&streams.iter().map(|(_, d)| d.as_slice()).collect::<Vec<_>>());
+    let mut inside = false;
+    let kept: Vec<Op> = pieces
+        .parse()
+        .ops
+        .into_iter()
+        .filter(|op| {
+            match op.op.as_slice() {
+                b"BT" => {
+                    inside = true;
+                    return false;
+                }
+                b"ET" => {
+                    inside = false;
+                    return false;
+                }
+                _ => {}
+            }
+            // An identity `cm` (the text edit puts one in front of what it writes) draws nothing.
+            let identity = op.is("cm") && op.nums::<6>().is_some_and(|m| m == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+            !inside
+                && !identity
+                && !matches!(
+                    op.op.as_slice(),
+                    b"q" | b"Q" | b"Tf" | b"Tc" | b"Tw" | b"Tz" | b"TL" | b"Ts" | b"Tr" | b"g" | b"rg" | b"k" | b"cs" | b"sc" | b"scn"
+                )
+        })
+        .collect();
+    serialize_ops(&kept)
 }
 
 /// Rewrite a page's content (its streams joined, see [`Pieces`]): `edit(i)` gives the operators
@@ -1118,6 +1221,8 @@ pub fn text_lines(doc: &Document, page: usize) -> Result<Vec<TextLine>, EditErro
             l.decodable &= s.decodable;
             l.visual_order |= s.visual_order;
             l.actual_text |= s.actual_text;
+            l.runs.extend(run_of(&s, &ops));
+            l.shifts.push(shift_of(&s));
             // Spaces may use a separate subset font; they do not change the visible style.
         } else {
             lines.push(TextLine {
@@ -1138,6 +1243,8 @@ pub fn text_lines(doc: &Document, page: usize) -> Result<Vec<TextLine>, EditErro
                 scope: s.scope,
                 logical_order: s.logical_order,
                 actual_text: s.actual_text,
+                runs: run_of(&s, &ops).into_iter().collect(),
+                shifts: vec![shift_of(&s)],
                 ops: std::iter::once(s.op).chain(s.extra_ops.iter().copied()).collect(),
                 origin: Origin {
                     tm: s.tm.0,
@@ -1227,6 +1334,8 @@ fn add_shown(lines: &mut Vec<TextLine>, last: &mut Option<Pen>, s: Shown, stream
             scope: s.scope,
             logical_order: s.logical_order,
             actual_text: s.actual_text,
+            runs: Vec::new(),
+            shifts: Vec::new(),
             ops: std::iter::once(s.op).chain(s.extra_ops.iter().copied()).collect(),
             origin: Origin {
                 tm: s.tm.0,
@@ -2147,6 +2256,26 @@ pub fn rewrite_lines(doc: &mut Document, page: usize, from: usize, to: usize, ro
         BlockStyle { width: Some(14_000.0), align: Some(crate::added::Align::Left), place: rows.iter().map(|r| r.1).collect(), ..Default::default() };
     let draft = rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>().join("\n");
     regions::rewrite_styled_block(doc, page, &block, &lines, Some(&draft), &style)
+}
+
+/// Replace the lines `from..to` (indexes into [`text_lines`]) by `rows`, the runs of each new line as the author's
+/// page draws them (see [`Run`]; read with [`CaptureRuns`]). Nothing is chosen again: the runs are written as
+/// they are, so the page comes out as the author's whatever the lines were before. `names` maps a font
+/// resource a run names to the one this page holds; `install` adds fonts (name, object) to the page first.
+pub fn place_lines(
+    doc: &mut Document,
+    page: usize,
+    from: usize,
+    to: usize,
+    rows: &[Vec<Run>],
+    names: &std::collections::BTreeMap<String, String>,
+    install: &[(String, Object)],
+) -> Result<LineEdit, EditError> {
+    let lines = text_lines(doc, page)?;
+    if from >= to || to > lines.len() {
+        return Err(EditError::Invalid(format!("page {} has no lines {}..{}", page + 1, from + 1, to)));
+    }
+    regions::place_runs(doc, page, &lines, from, to, rows, names, install)
 }
 
 /// [`rewrite_block`] with the most unique characters one generated font may hold (tests lower it).

@@ -868,3 +868,99 @@ pub(super) fn rewrite_styled_block(
     })?;
     Ok(LineEdit { substituted })
 }
+
+/// Replace the lines `from..to` of the page by `rows` (each row the runs of one line) exactly as they are
+/// given: the font, size, spacing, colour, glyph codes and matrix of every run are written as they came, and
+/// nothing about them is chosen again here. `names` turns the font resource a run names into the one this page
+/// holds, and `install` adds fonts to the page's resources first. No rows deletes the lines.
+pub(super) fn place_runs(
+    doc: &mut Document,
+    page: usize,
+    lines: &[TextLine],
+    from: usize,
+    to: usize,
+    rows: &[Vec<crate::text::Run>],
+    names: &std::collections::BTreeMap<String, String>,
+    install: &[(String, Object)],
+) -> Result<LineEdit, EditError> {
+    let members: Vec<&TextLine> = lines.get(from..to).ok_or_else(|| EditError::Invalid(format!("page {} has no lines {}..{}", page + 1, from + 1, to)))?.iter().collect();
+    let lead = *members.last().ok_or_else(|| EditError::Invalid("no lines to replace".into()))?;
+    let o = &lead.origin;
+    let p = page_dict(doc, page)?;
+    let mut res = p.dict.get(b"Resources").and_then(|r| doc.resolve(r).as_dict().cloned()).unwrap_or_default();
+    let mut fonts = res.get(b"Font").and_then(|r| doc.resolve(r).as_dict().cloned()).unwrap_or_default();
+    for (name, font) in install {
+        fonts.set(name.as_bytes().to_vec(), font.clone());
+    }
+    let inverse = Matrix(o.ctm).invert().ok_or_else(|| EditError::Invalid("the lines are drawn in a space they cannot be edited in".into()))?;
+    let n = pdfcraft_content::num;
+    let mut block_ops = vec![Op::new("q", vec![])];
+    for run in rows.iter().flatten() {
+        let font = names.get(&run.font).unwrap_or(&run.font);
+        if !fonts.contains(font.as_bytes()) {
+            return Err(EditError::Invalid(format!("the font {font} of a line is not on the page")));
+        }
+        block_ops.push(Op::new("BT", vec![]));
+        for op in &run.ops {
+            if op.is("Tf") {
+                block_ops.push(Op::new("Tf", vec![Object::name(font), op.operands.get(1).cloned().unwrap_or_else(|| n(1.0))]));
+            } else if let (true, Some(tm)) = (op.is("Tm"), op.nums::<6>()) {
+                // The matrix is in page space; this block is drawn in the space of the line it replaces.
+                block_ops.push(Op::new("Tm", Matrix(tm).then(&inverse).0.iter().map(|v| Object::Real(*v)).collect()));
+            } else {
+                block_ops.push(op.clone());
+            }
+        }
+        block_ops.push(Op::new("ET", vec![]));
+    }
+    block_ops.push(Op::new("Q", vec![]));
+    let streams = content_streams(doc, &p.dict);
+    let pieces = Pieces::join(&streams.iter().map(|(_, d)| d.as_slice()).collect::<Vec<_>>());
+    let ops = pieces.parse().ops;
+    let drop: std::collections::HashSet<usize> = members.iter().flat_map(|l| l.ops.iter().copied()).collect();
+    let start = lead.ops.first().copied().unwrap_or(o.bt_op);
+    let split = ops
+        .get(o.bt_op..start)
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+        .any(|(i, op)| matches!(op.op.as_slice(), b"Tj" | b"TJ" | b"'" | b"\"") && !drop.contains(&(o.bt_op + i)));
+    let after = if split { &o.state } else { &o.bt_state };
+    block_ops.extend(after.ops());
+    if split {
+        block_ops.insert(0, Op::new("ET", vec![]));
+        block_ops.push(Op::new("BT", vec![]));
+        block_ops.push(Op::new("Tm", o.tlm.iter().map(|v| n(*v)).collect()));
+    }
+    let at = if split { start } else { o.bt_op };
+    // A show that goes leaves its advance behind when text of the same text object is drawn after it
+    // (`TJ` with a number only moves the matrix), so that text stays where it was.
+    let shifts: std::collections::HashMap<usize, f64> = members.iter().flat_map(|l| l.shifts.iter().copied()).collect();
+    let keeps_after = |i: usize| {
+        ops.iter().enumerate().skip(i + 1).take_while(|(_, op)| !op.is("ET")).any(|(k, op)| matches!(op.op.as_slice(), b"Tj" | b"TJ" | b"'" | b"\"") && !drop.contains(&k))
+    };
+    let data = splice(&pieces, &ops, |i| {
+        let mut put = if i == at { std::mem::take(&mut block_ops) } else { Vec::new() };
+        if drop.contains(&i)
+            && let Some(adj) = shifts.get(&i).filter(|a| **a != 0.0)
+            && keeps_after(i)
+        {
+            // A next-line show (`'`, `"`) also moves to the next line; keep that.
+            if ops[i].op.as_slice() == b"\"" {
+                put.extend(ops[i].operands.iter().take(2).enumerate().map(|(k, v)| Op::new(if k == 0 { "Tw" } else { "Tc" }, vec![v.clone()])));
+            }
+            if matches!(ops[i].op.as_slice(), b"'" | b"\"") {
+                put.push(Op::new("T*", vec![]));
+            }
+            put.push(Op::new("TJ", vec![Object::Array(vec![n(*adj)])]));
+        }
+        (put, !drop.contains(&i))
+    });
+    let contents = rewritten_contents(doc, &streams, data);
+    res.set(b"Font".to_vec(), Object::Dict(fonts));
+    doc.update_dict(p.obj, |d| {
+        d.set(b"Contents".to_vec(), contents);
+        d.set(b"Resources".to_vec(), Object::Dict(res));
+    })?;
+    Ok(LineEdit { substituted: None })
+}

@@ -859,8 +859,8 @@ pub mod indic;
 mod linebreak;
 pub mod text;
 pub use text::{
-    BlockStyle, ExactText, take_dropped_copies, LineEdit, RangeStyle, TextBlock, TextLine, clear_block, reading_blocks, replace_block, replace_line, rewrite_block,
-    rewrite_lines, text_blocks, text_lines,
+    BlockStyle, CaptureRuns, ExactText, contents_shape, Run, take_dropped_copies, LineEdit, RangeStyle, TextBlock, TextLine, clear_block, reading_blocks, replace_block, replace_line, rewrite_block,
+    rewrite_lines, place_lines, text_blocks, text_lines,
 };
 pub mod added;
 pub use added::{

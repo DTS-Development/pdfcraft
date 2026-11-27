@@ -9,6 +9,20 @@
 use craft_collab_ot::core::Transform;
 use serde::{Deserialize, Serialize};
 
+/// One run of a line as the author's page draws it (see `pdfcraft_edit::Run`): what every side writes as it
+/// is, so none of them has to choose a font, an encoding or a place again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireRun {
+    /// The font resource the author's page names, and the hash of the font it stands for (see `sync_fonts`).
+    pub font: String,
+    pub fh: String,
+    /// The blob holding the font when the author made it (a generated one): whoever lacks it fetches it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<String>,
+    /// The content operators of the run (state, `Tm` in page space, the glyphs), in hex.
+    pub body: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "k")]
 pub enum TextOp {
@@ -24,6 +38,11 @@ pub enum TextOp {
         seed: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ctx_at: Vec<[i64; 2]>,
+        /// The runs of the line as written, and of each line of `ctx` (empty: the side applying it chooses).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        runs: Vec<WireRun>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ctx_runs: Vec<Vec<WireRun>>,
     },
     /// Replace the run of lines `old` (in page order, one after the other) by `lines`, one row each (the
     /// author's wrapping is kept, so every side gets the same lines whatever width its paragraph has); the
@@ -39,6 +58,10 @@ pub enum TextOp {
         lines: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         at: Vec<[i64; 2]>,
+        /// The runs of each row as the author's page draws them: written as they are (empty: the rows are
+        /// written from their text, in the style of the old lines).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        runs: Vec<Vec<WireRun>>,
     },
     /// Remove these lines, which the author's edit took away as other drawings of the text it edited (fake
     /// bold, an invisible text layer). Whoever applies it removes exactly them, judging nothing on its own
@@ -59,6 +82,15 @@ impl TextOp {
     }
 }
 
+/// The blobs a step's runs carry (fonts the author made).
+pub(crate) fn blobs_of(t: &TextOp) -> Vec<String> {
+    match t {
+        TextOp::Line { runs, ctx_runs, .. } => runs.iter().chain(ctx_runs.iter().flatten()).filter_map(|w| w.blob.clone()).collect(),
+        TextOp::Para { runs, .. } => runs.iter().flatten().filter_map(|w| w.blob.clone()).collect(),
+        TextOp::Drop { .. } => Vec::new(),
+    }
+}
+
 /// The ids of the `n` lines a paragraph write from `seed` makes.
 fn made(seed: u64, n: usize) -> Vec<u64> {
     (0..n).map(|k| line_id(seed, k)).collect()
@@ -66,12 +98,12 @@ fn made(seed: u64, n: usize) -> Vec<u64> {
 
 /// `a`, a later write, aimed at the lines a write `by` made (`n` of them, from `by_seed`). Nothing is left
 /// to write on when `by` deleted them: the deletion wins.
-fn after(page: u64, by_seed: u64, n: usize, seed: u64, lines: &[String], at: &[[i64; 2]]) -> Vec<TextOp> {
+fn after(page: u64, by_seed: u64, n: usize, seed: u64, lines: &[String], at: &[[i64; 2]], runs: &[Vec<WireRun>]) -> Vec<TextOp> {
     let old = made(by_seed, n);
     if old.is_empty() {
         return vec![];
     }
-    vec![TextOp::Para { page, old, seed, lines: lines.to_vec(), at: at.to_vec() }]
+    vec![TextOp::Para { page, old, seed, lines: lines.to_vec(), at: at.to_vec(), runs: runs.to_vec() }]
 }
 
 /// `old` with the lines `by_old` taken out and the `n` lines made from `by_seed` put where they were.
@@ -105,41 +137,41 @@ impl Transform for TextOp {
                 }
             }
             // The line edit meets a write over its line.
-            (TextOp::Line { page, id, ctx, seed, ctx_at, .. }, TextOp::Para { old, seed: by, lines: by_lines, .. }) if old.contains(id) => {
+            (TextOp::Line { page, id, ctx, seed, ctx_at, ctx_runs, .. }, TextOp::Para { old, seed: by, lines: by_lines, .. }) if old.contains(id) => {
                 if a_first {
                     vec![] // the rewrap is later and wins
                 } else {
-                    after(*page, *by, by_lines.len(), *seed, ctx, ctx_at)
+                    after(*page, *by, by_lines.len(), *seed, ctx, ctx_at, ctx_runs)
                 }
             }
-            (TextOp::Para { old, lines: mine_lines, seed: mine, page, .. }, TextOp::Line { id, ctx, seed, ctx_at, .. }) if old.contains(id) => {
+            (TextOp::Para { old, lines: mine_lines, seed: mine, page, .. }, TextOp::Line { id, ctx, seed, ctx_at, ctx_runs, .. }) if old.contains(id) => {
                 if a_first {
                     // The line edit is later and wins: this write goes through, then the line edit as a write.
                     let mut v = vec![self.clone()];
-                    v.extend(after(*page, *mine, mine_lines.len(), *seed, ctx, ctx_at));
+                    v.extend(after(*page, *mine, mine_lines.len(), *seed, ctx, ctx_at, ctx_runs));
                     v
                 } else {
                     vec![self.clone()]
                 }
             }
-            (TextOp::Para { page, old, seed, lines, at }, TextOp::Para { old: old2, seed: by, lines: lines2, at: at2, .. })
+            (TextOp::Para { page, old, seed, lines, at, runs }, TextOp::Para { old: old2, seed: by, lines: lines2, at: at2, runs: runs2, .. })
                 if old.iter().any(|i| old2.contains(i)) =>
             {
                 // The write that comes later wins where they meet, except that a deletion wins over any write:
                 // then what either of them aimed at is deleted. The lines the other one made stand in for
                 // the ones it replaced.
                 let old = subst(old, old2, *by, lines2.len());
-                let (seed_, lines_, at_) = if a_first {
-                    if lines.is_empty() { (*seed, Vec::new(), Vec::new()) } else { (*by, lines2.clone(), at2.clone()) }
+                let (seed_, lines_, at_, runs_) = if a_first {
+                    if lines.is_empty() { (*seed, Vec::new(), Vec::new(), Vec::new()) } else { (*by, lines2.clone(), at2.clone(), runs2.clone()) }
                 } else if lines2.is_empty() {
-                    (*seed, Vec::new(), Vec::new())
+                    (*seed, Vec::new(), Vec::new(), Vec::new())
                 } else {
-                    (*seed, lines.clone(), at.clone())
+                    (*seed, lines.clone(), at.clone(), runs.clone())
                 };
                 if old.is_empty() {
                     return vec![];
                 }
-                vec![TextOp::Para { page: *page, old, seed: seed_, lines: lines_, at: at_ }]
+                vec![TextOp::Para { page: *page, old, seed: seed_, lines: lines_, at: at_, runs: runs_ }]
             }
             // A removal of copies: the lines it names that a write meanwhile replaced are not there to remove.
             // A write that only covered lines the removal takes away goes with them (the removal wins), so what
@@ -159,12 +191,12 @@ impl Transform for TextOp {
             (TextOp::Line { id, .. }, TextOp::Drop { ids, .. }) if ids.contains(id) => vec![],
             // A write that covered lines the removal took away is a write of the rest (they are gone, so the
             // rest lies together).
-            (TextOp::Para { page, old, seed, lines, at }, TextOp::Drop { ids, .. }) if old.iter().any(|i| ids.contains(i)) => {
+            (TextOp::Para { page, old, seed, lines, at, runs }, TextOp::Drop { ids, .. }) if old.iter().any(|i| ids.contains(i)) => {
                 let old: Vec<u64> = old.iter().copied().filter(|i| !ids.contains(i)).collect();
                 if old.is_empty() {
                     return vec![];
                 }
-                vec![TextOp::Para { page: *page, old, seed: *seed, lines: lines.clone(), at: at.clone() }]
+                vec![TextOp::Para { page: *page, old, seed: *seed, lines: lines.clone(), at: at.clone(), runs: runs.clone() }]
             }
             _ => vec![self.clone()],
         }
@@ -190,6 +222,8 @@ struct Read {
     texts: Vec<String>,
     blocks: Vec<Vec<usize>>,
     pos: Vec<Option<[f64; 2]>>,
+    /// How each line is drawn (its runs, as the page has them).
+    runs: Vec<Vec<pdfcraft_edit::Run>>,
 }
 
 /// A position in hundredths: what travels in a step.
@@ -218,10 +252,76 @@ impl Read {
 }
 
 fn read_page(cos: &pdfcraft_cos::Document, page: usize) -> Option<Read> {
+    let _capture = pdfcraft_edit::CaptureRuns::on();
     let lines = pdfcraft_edit::text_lines(cos, page).ok()?;
     let blocks = pdfcraft_edit::text_blocks(cos, page).ok()?;
     let pos = lines.iter().map(|l| l.is_upright().then(|| [l.origin_xy().0, l.origin_xy().1])).collect();
-    Some(Read { texts: lines.into_iter().map(|l| l.text).collect(), blocks: blocks.into_iter().map(|b| b.lines).collect(), pos })
+    let (texts, runs): (Vec<String>, Vec<Vec<pdfcraft_edit::Run>>) = lines.into_iter().map(|l| (l.text, l.runs)).unzip();
+    Some(Read { texts, blocks: blocks.into_iter().map(|b| b.lines).collect(), pos, runs })
+}
+
+fn to_hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn from_hex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+/// The runs of the lines `rows` as they travel: one list per row. Empty when a row has no runs read or names a
+/// font the page does not hold (the step then goes without, and whoever applies it chooses the style).
+/// A font the editor made (its resource name starts with `PC`) goes as a blob the host uploads.
+fn wire_rows(st: &mut KeySync, cos: &pdfcraft_cos::Document, page: usize, now: &Read, rows: &[usize]) -> Vec<Vec<WireRun>> {
+    let fonts = crate::sync_fonts::page_fonts(cos, page);
+    let mut known: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let Some(runs) = now.runs.get(*r).filter(|v| !v.is_empty()) else { return Vec::new() };
+        let mut row = Vec::with_capacity(runs.len());
+        for run in runs {
+            if !known.contains_key(&run.font) {
+                let Some((_, f)) = fonts.iter().find(|(n, _)| *n == run.font) else { return Vec::new() };
+                let fh = crate::sync_fonts::font_hash(cos, f);
+                let blob = if run.font.starts_with("PC") {
+                    let Some(bytes) = crate::sync_fonts::export_font(cos, f) else { return Vec::new() };
+                    let h = crate::sync_keys::blob_hash(&bytes);
+                    if st.blobs.insert(h.clone(), std::sync::Arc::new(bytes)).is_none() {
+                        st.outgoing.push(h.clone());
+                    }
+                    Some(h)
+                } else {
+                    None
+                };
+                known.insert(run.font.clone(), (fh, blob));
+            }
+            let (fh, blob) = known[&run.font].clone();
+            row.push(WireRun { font: run.font.clone(), fh, blob, body: to_hex(&pdfcraft_content::serialize_ops(&run.ops)) });
+        }
+        out.push(row);
+    }
+    out
+}
+
+/// The runs a step carries, read back (`None` when they do not read: the step is then refused).
+fn unwire(rows: &[Vec<WireRun>]) -> Option<Vec<Vec<pdfcraft_edit::Run>>> {
+    rows.iter()
+        .map(|row| {
+            row.iter()
+                .map(|w| {
+                    let bytes = from_hex(&w.body)?;
+                    Some(pdfcraft_edit::Run { font: w.font.clone(), ops: pdfcraft_content::parse(&bytes).ops })
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The fonts a step's runs name: author's resource name, font hash and blob.
+fn wanted_fonts(rows: &[Vec<WireRun>]) -> Vec<(String, String, Option<String>)> {
+    rows.iter().flatten().map(|w| (w.font.clone(), w.fh.clone(), w.blob.clone())).collect()
 }
 
 /// A paragraph is usable for line ids when its lines are consecutive.
@@ -303,8 +403,22 @@ fn places(pos: &[Option<[f64; 2]>], rows: &[usize]) -> Vec<[i64; 2]> {
 /// What the user changed in the text of the followed pages since the last look.
 pub(crate) fn diff_text(st: &mut KeySync, cos: &pdfcraft_cos::Document) -> Vec<TextOp> {
     let ids = page_ids(cos, &st.base_ids);
+    let page_list = pdfcraft_model::pages(cos);
     let mut out = Vec::new();
     for (pi, pid) in ids.iter().enumerate().filter_map(|(i, p)| p.map(|p| (i, p))) {
+        // What the page draws besides its text cannot be told as steps: a change of it is a gap.
+        let entry = page_list.get(pi).and_then(|p| p.dict.get(b"Contents").cloned());
+        if let Some(new) = entry
+            && let Some(was) = st.contents.get(&pid)
+            && *was != new
+        {
+            if pdfcraft_edit::contents_shape(cos, was) != pdfcraft_edit::contents_shape(cos, &new) {
+                st.gap.get_or_insert(format!("page {} changed in more than its text lines", pi + 1));
+            }
+            st.contents.insert(pid, new);
+        } else if let Some(new) = page_list.get(pi).and_then(|p| p.dict.get(b"Contents").cloned()) {
+            st.contents.entry(pid).or_insert(new);
+        }
         let Some(mut old) = st.lines.get(&pid).cloned() else { continue };
         let gone: Vec<u64> = st.dropped.iter().filter(|(p, _)| *p == pid).flat_map(|(_, v)| v.iter().copied()).collect();
         st.dropped.retain(|(p, _)| *p != pid);
@@ -372,6 +486,8 @@ pub(crate) fn diff_text(st: &mut KeySync, cos: &pdfcraft_cos::Document) -> Vec<T
                     for (k, l) in nbk.iter().enumerate().filter(|(k, l)| old.texts[obk[*k]] != now.texts[**l]).map(|(k, l)| (k, *l)) {
                         let seed = st.next_id;
                         st.next_id += 1;
+                        let runs = wire_rows(st, cos, pi, &now, &[l]).into_iter().next().unwrap_or_default();
+                        let ctx_runs = if runs.is_empty() { Vec::new() } else { wire_rows(st, cos, pi, &now, nbk) };
                         made.push(TextOp::Line {
                             page: pid,
                             id: old.ids[obk[k]],
@@ -379,6 +495,8 @@ pub(crate) fn diff_text(st: &mut KeySync, cos: &pdfcraft_cos::Document) -> Vec<T
                             ctx: now.block_lines(bi),
                             seed,
                             ctx_at: places(&now.pos, nbk),
+                            runs,
+                            ctx_runs,
                         });
                     }
                 } else {
@@ -390,6 +508,7 @@ pub(crate) fn diff_text(st: &mut KeySync, cos: &pdfcraft_cos::Document) -> Vec<T
                         seed,
                         lines: now.block_lines(bi),
                         at: places(&now.pos, nbk),
+                        runs: wire_rows(st, cos, pi, &now, nbk),
                     });
                     ids.extend((0..nbk.len()).map(|k| line_id(seed, k)));
                 }
@@ -407,7 +526,8 @@ pub(crate) fn diff_text(st: &mut KeySync, cos: &pdfcraft_cos::Document) -> Vec<T
                 SPLICES.with(|c| c.set(c.get() + 1));
                 st.next_id += 1;
                 let rows: Vec<usize> = (a..d).collect();
-                out.push(TextOp::Para { page: pid, old: old.ids[a..b].to_vec(), seed: st.next_id - 1, lines: run, at: places(&now.pos, &rows) });
+                let runs = wire_rows(st, cos, pi, &now, &rows);
+                out.push(TextOp::Para { page: pid, old: old.ids[a..b].to_vec(), seed: st.next_id - 1, lines: run, at: places(&now.pos, &rows), runs });
                 PageLines { ids: ids2, texts: now.texts.clone(), blocks: now.blocks.clone(), pos: now.pos.clone() }
             } else {
                 st.gap.get_or_insert(format!("the text of page {} has no lines to follow", pi + 1));
@@ -505,7 +625,20 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
             st.desync.get_or_insert(format!("text step {step:?} touches lines that are not in order"));
             continue;
         }
+        // The runs the author's page has for what this step writes: written as they are, when they came.
+        let given_runs: Option<Vec<Vec<WireRun>>> = match step {
+            TextOp::Line { runs, .. } if !runs.is_empty() => Some(vec![runs.clone()]),
+            TextOp::Para { runs, lines, .. } if !runs.is_empty() && runs.len() == lines.len() => Some(runs.clone()),
+            _ => None,
+        };
+        let blobs = &st.blobs;
         let put = |cos: &mut pdfcraft_cos::Document, page: usize| -> Result<(), pdfcraft_edit::EditError> {
+            if let Some(rows) = &given_runs {
+                let invalid = |m: String| pdfcraft_edit::EditError::Invalid(m);
+                let parsed = unwire(rows).ok_or_else(|| invalid("the runs of the step do not read".into()))?;
+                let fonts = crate::sync_fonts::resolve(cos, page, &wanted_fonts(rows), blobs).map_err(invalid)?;
+                return pdfcraft_edit::place_lines(cos, page, x, y, &parsed, &fonts.names, &fonts.install).map(|_| ());
+            }
             match step {
                 TextOp::Drop { .. } => Ok(()),
                 TextOp::Line { text, .. } => pdfcraft_edit::replace_line(cos, page, x, text).map(|_| ()),
@@ -741,13 +874,13 @@ mod tests {
                     let mut after: Vec<String> = base.iter().map(|x| x.1.clone()).collect();
                     after[l] = text.clone();
                     let p = l / 3 * 3;
-                    TextOp::Line { page: 1, id: base[l].0, text, ctx: after[p..p + 3].to_vec(), seed: *seeds, ctx_at: Vec::new() }
+                    TextOp::Line { page: 1, id: base[l].0, text, ctx: after[p..p + 3].to_vec(), seed: *seeds, ctx_at: Vec::new(), runs: Vec::new(), ctx_runs: Vec::new() }
                 } else {
                     // A run of 1..=6 lines, replaced by 0..=4 lines (a paragraph, or several merged).
                     let from = rnd(9) as usize;
                     let len = 1 + rnd(6.min(9 - from as u64)) as usize;
                     let lines: Vec<String> = (0..rnd(5)).map(|k| format!("n{}{}", rnd(3), k)).collect();
-                    TextOp::Para { page: 1, old: base[from..from + len].iter().map(|l| l.0).collect(), seed: *seeds, lines, at: Vec::new() }
+                    TextOp::Para { page: 1, old: base[from..from + len].iter().map(|l| l.0).collect(), seed: *seeds, lines, at: Vec::new(), runs: Vec::new() }
                 }
             };
             let a = make(&mut rnd, &mut seeds);

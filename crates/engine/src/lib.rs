@@ -35,6 +35,7 @@ pub mod printcheck;
 mod scan_colours;
 mod scan_fields;
 mod sync_annots;
+mod sync_fonts;
 mod sync_lines;
 mod sync_keys;
 pub mod signature_image;

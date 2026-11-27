@@ -8919,8 +8919,8 @@ fn sync_text_looks_converge_with_a_font_the_file_does_not_hold() {
     text_fuzz_on(true, &|| rich_fixture(8 | 64), 400);
 }
 
-// What follows are the kinds of text the fuzz finds the steps (text and places of rows) cannot yet carry. Each
-// is a page of that kind and plain lines; run them with `--ignored` to see the first round that differs.
+// What follows are the kinds of text whose looks the steps carry as the author's page has them (the runs of each
+// row: font, size, colour, spacing, place). Each is a page of that kind and plain lines.
 
 /// A line drawn twice on one baseline (fake bold) goes with the edit of the line, and the removal is told.
 #[test]
@@ -8928,36 +8928,29 @@ fn sync_text_looks_converge_with_copies_of_lines() {
     text_fuzz_on(true, &|| rich_fixture(1 | 64), 400);
 }
 
-/// Copies and a font the file does not hold on one page: in round 4 two lines nobody edited come out
-/// Helvetica 12 instead of Garamond 11 on the side that got them back through a write of rows.
+/// Copies and a font the file does not hold on one page: lines told back through a write of rows keep the font they had.
 #[test]
-#[ignore = "rows told for lines of a font the file does not hold come out in the fallback font on the side that applies them"]
 fn sync_text_looks_converge_with_copies_and_a_font_the_file_does_not_hold() {
     text_fuzz_on(true, &|| rich_fixture(1 | 8 | 64), 400);
 }
 
-/// One line made of two fonts: a write of rows carries text and places only, so a row whose old line was bold
-/// and is told to a side whose line there is not cannot be bold again.
+/// One line made of two fonts: each row carries its own font, and what is written over the line before it keeps its place.
 #[test]
-#[ignore = "rows carry no font: an undo that restores a line of another font cannot be told"]
 fn sync_text_looks_converge_with_a_line_in_two_fonts() {
     text_fuzz_on(true, &|| rich_fixture(2 | 64), 400);
 }
 
 #[test]
-#[ignore = "turned text is rewritten as paragraphs, whose spacing differs between the author's and the others' page"]
 fn sync_text_looks_converge_with_turned_text() {
     text_fuzz_on(true, &|| rich_fixture(4 | 64), 400);
 }
 
 #[test]
-#[ignore = "a Type3 font's rows are drawn with a fallback font that the author's paragraph and the others' rows get differently"]
 fn sync_text_looks_converge_with_type3_text() {
     text_fuzz_on(true, &|| rich_fixture(16 | 64), 400);
 }
 
 #[test]
-#[ignore = "text restored by an undo has to be encoded again by the others, and this font has no glyph for it (no fallback font in a build without them)"]
 fn sync_text_looks_converge_with_korean_text_in_a_font_the_file_does_not_hold() {
     text_fuzz_on(true, &|| rich_fixture(32 | 64), 400);
 }
@@ -9026,3 +9019,69 @@ fn text_fuzz_on(look: bool, fixture: &dyn Fn() -> Vec<u8>, rounds: usize) {
     assert_eq!(broken, 0, "rounds that needed a reset");
 }
 
+/// The author's choice of a font travels with the lines: a font the editor made for text (a stand-in for a font the file
+/// does not hold) goes as a blob, and a side that has none of it draws the same lines.
+#[test]
+fn a_font_the_editor_made_for_a_line_reaches_the_others_as_a_blob_and_the_lines_look_the_same() {
+    let mut rig = Rig::new(2, &rich_fixture(8 | 64));
+    let id = rig.peers[0].id;
+    let line = page_look(&rig.peers[0]).iter().position(|l| l.contains("Garamond")).expect("a line in a font the file does not hold");
+    rig.peers[0].s.apply(id, Edit::EditTextLine { page: 0, line, text: "Ünïcödé wörds".into() }).unwrap();
+    rig.settle();
+    assert!(!rig.broken, "{}", rig.why);
+    assert_eq!(page_look(&rig.peers[0]), page_look(&rig.peers[1]));
+    assert!(page_text(&rig.peers[1]).contains(&"Ünïcödé wörds".to_string()), "{:?}", page_text(&rig.peers[1]));
+    assert!(!rig.blobs.is_empty(), "the font the editor made did not travel");
+}
+
+/// What a page draws besides its text cannot go as steps: the change is reported as a gap rather than left unsent,
+/// and the text edits that rewrite the page's content (the lines' own operators, the state they set) are not.
+#[test]
+fn a_change_of_what_a_page_draws_besides_its_text_is_a_gap_and_a_text_edit_is_not() {
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("p.pdf", None, Arc::new(text_fixture()), None).unwrap();
+    s.sync_keys_start_at(id, FIRST_LEASED_ID).unwrap();
+    s.apply(id, Edit::EditTextLine { page: 0, line: 1, text: "EDITED".into() }).unwrap();
+    let _ = s.take_sync_ops(id);
+    assert!(s.sync_take_gap(id).is_none(), "a text edit is told as steps");
+    s.apply(id, Edit::EditTextBlock { page: 0, block: 0, text: LONG_PARA.into(), style: Default::default() }).unwrap();
+    let _ = s.take_sync_ops(id);
+    assert!(s.sync_take_gap(id).is_none(), "a paragraph write is told as steps");
+    let mut png = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png, 20, 10);
+        enc.set_color(png::ColorType::Rgb);
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&[0u8; 600]).unwrap();
+    }
+    s.apply(id, Edit::AddImage { page: 0, rect: None, name: "dot.png".into(), bytes: Arc::new(png) }).unwrap();
+    let _ = s.take_sync_ops(id);
+    let why = s.sync_take_gap(id).expect("an added image is no text line: it cannot be told as steps");
+    assert!(why.contains("page 1"), "{why}");
+    assert!(s.sync_take_gap(id).is_none(), "once");
+}
+
+/// A line of a run that a multi-paragraph write made is edited by one side while another side edits another line of
+/// the same run: both edits stay and every side draws the same page, with no reset.
+#[test]
+fn lines_of_a_run_a_multi_paragraph_write_made_are_edited_by_two_sides_at_once() {
+    let mut rig = Rig::new(2, &text_fixture());
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    let runs_before = crate::sync_lines::SPLICES.with(|c| c.get());
+    // One write over the paragraphs: the first block takes a long text that wraps to several lines.
+    rig.peers[0].s.apply(i0, Edit::EditTextBlock { page: 0, block: 0, text: LONG_PARA.into(), style: Default::default() }).unwrap();
+    rig.settle();
+    assert!(!rig.broken, "{}", rig.why);
+    assert!(crate::sync_lines::SPLICES.with(|c| c.get()) > runs_before, "the write went as a run of lines");
+    let before = page_text(&rig.peers[1]);
+    assert!(before.len() >= 4, "{before:?}");
+    rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 1, text: "MIDDLE".into() }).unwrap();
+    rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line: 2, text: "OTHER".into() }).unwrap();
+    rig.settle();
+    assert!(!rig.broken, "{}", rig.why);
+    let (a, b) = (page_text(&rig.peers[0]), page_text(&rig.peers[1]));
+    assert_eq!(a, b);
+    assert_eq!(a[1], "MIDDLE", "{a:?}");
+    assert_eq!(a[2], "OTHER", "{a:?}");
+    assert_eq!(page_look(&rig.peers[0]), page_look(&rig.peers[1]));
+}
