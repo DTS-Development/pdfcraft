@@ -585,11 +585,19 @@ fn main_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     let resp = widgets::ghost_button(ui, "panel-left", tl!("Menu"));
     egui::Popup::menu(&resp).show(|ui| {
         ui.set_min_width(230.0);
-        ui.menu_button(tl!("File"), |ui| crate::commands::registry_menu(app, ui, "File"));
-        ui.menu_button(tl!("Edit"), |ui| crate::commands::registry_menu(app, ui, "Edit"));
-        ui.menu_button(tl!("Pages"), |ui| crate::commands::registry_menu(app, ui, "Pages"));
+        // Host lock: a submenu whose commands the host turned off is not offered at all.
+        if crate::commands::menu_shown(app, "File") {
+            ui.menu_button(tl!("File"), |ui| crate::commands::registry_menu(app, ui, "File"));
+        }
+        if crate::commands::menu_shown(app, "Edit") {
+            ui.menu_button(tl!("Edit"), |ui| crate::commands::registry_menu(app, ui, "Edit"));
+        }
+        if crate::commands::menu_shown(app, "Pages") {
+            ui.menu_button(tl!("Pages"), |ui| crate::commands::registry_menu(app, ui, "Pages"));
+        }
         ui.menu_button(tl!("View"), |ui| {
             if let Some(i) = app.active {
+                let allow = ViewMenuAllow::of(app);
                 let v = &mut app.views[i];
                 let ctx = ui.ctx().clone();
                 let key = |s| crate::commands::shortcut_label(&ctx, s);
@@ -608,7 +616,9 @@ fn main_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                     v.fit = Fit::Height;
                     v.goto = Some((v.current, 0.0));
                 }
-                if widgets::menu_item(ui, tl!("Fit visible"), &crate::commands::command_shortcut_label(&ctx, "view.fit_visible")).clicked() {
+                if allow.on("view.fit_visible")
+                    && widgets::menu_item(ui, tl!("Fit visible"), &crate::commands::command_shortcut_label(&ctx, "view.fit_visible")).clicked()
+                {
                     ui.close();
                     app.execute("view.fit_visible");
                     return;
@@ -625,17 +635,27 @@ fn main_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                 if widgets::menu_item(ui, tl!("Rotate view counterclockwise"), &key(ROTATE_CCW)).clicked() {
                     v.rotate_view(false);
                 }
-                ui.separator();
-                ui.label(egui::RichText::new(tl!("Page navigation")).color(t.text_faint).small());
-                if ui.add_enabled(!v.back.is_empty(), egui::Button::new(tl!("Previous view")).shortcut_text(key(PREV_VIEW))).clicked() {
-                    v.view_history(false);
+                // Host lock: the navigation block and the page display block are left out
+                // whole when every command in them is off, and no separator is left over.
+                if allow.on("view.previous_view") || allow.on("view.next_view") {
+                    ui.separator();
+                    ui.label(egui::RichText::new(tl!("Page navigation")).color(t.text_faint).small());
+                    if allow.on("view.previous_view")
+                        && ui.add_enabled(!v.back.is_empty(), egui::Button::new(tl!("Previous view")).shortcut_text(key(PREV_VIEW))).clicked()
+                    {
+                        v.view_history(false);
+                    }
+                    if allow.on("view.next_view")
+                        && ui.add_enabled(!v.forward.is_empty(), egui::Button::new(tl!("Next view")).shortcut_text(key(NEXT_VIEW))).clicked()
+                    {
+                        v.view_history(true);
+                    }
                 }
-                if ui.add_enabled(!v.forward.is_empty(), egui::Button::new(tl!("Next view")).shortcut_text(key(NEXT_VIEW))).clicked() {
-                    v.view_history(true);
-                }
-                ui.separator();
-                if let Some(id) = page_display_menu(ui, &app.views[i]) {
-                    app.execute(id);
+                if allow.page_display() {
+                    ui.separator();
+                    if let Some(id) = page_display_menu(ui, &app.views[i], &allow) {
+                        app.execute(id);
+                    }
                 }
                 ui.separator();
             }
@@ -667,7 +687,9 @@ fn main_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                 }
             });
         });
-        ui.menu_button(tl!("Help"), |ui| crate::commands::registry_menu(app, ui, "Help"));
+        if crate::commands::menu_shown(app, "Help") {
+            ui.menu_button(tl!("Help"), |ui| crate::commands::registry_menu(app, ui, "Help"));
+        }
     });
 }
 
@@ -791,6 +813,7 @@ pub fn right_rail(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
             });
 
             // Page navigation cluster at the bottom (as in Acrobat's rail).
+            let allow = ViewMenuAllow::of(app);
             let view = &mut app.views[index];
             let mut page_display = None;
             ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
@@ -809,7 +832,7 @@ pub fn right_rail(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                 page_display = egui::Popup::menu(&resp)
                     .show(|ui| {
                         ui.set_min_width(220.0);
-                        rail_view_menu(ui, view)
+                        rail_view_menu(ui, view, &allow)
                     })
                     .and_then(|r| r.inner);
                 let tip = crate::commands::key_tip(ui.ctx(), tl!("Rotate view clockwise ({key})"), crate::commands::ROTATE_CW);
@@ -908,26 +931,97 @@ pub fn right_rail(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
         });
 }
 
-/// View ▸ Page display and the rail's Page display menu: the layouts and the cover page.
-/// Returns the command a click asks for, for the caller to run.
-fn page_display_menu(ui: &mut egui::Ui, view: &DocView) -> Option<&'static str> {
+/// The commands the View menu and the rail's Page display menu list by name, and which of them
+/// the host's policy leaves on. Without the host lock every one is on.
+pub(crate) struct ViewMenuAllow(Vec<&'static str>);
+
+impl ViewMenuAllow {
+    const IDS: [&'static str; 11] = [
+        "view.layout.single",
+        "view.layout.two_up",
+        "view.continuous",
+        "view.layout.cover",
+        "view.fit_width_scrolling",
+        "view.fit_one_page",
+        "view.fit_visible",
+        "view.previous_view",
+        "view.next_view",
+        "view.read_mode",
+        "view.full_screen",
+    ];
+
+    pub(crate) fn of(app: &PdfCraftApp) -> Self {
+        Self(Self::IDS.into_iter().filter(|id| app.host_allows(id)).collect())
+    }
+
+    pub(crate) fn on(&self, id: &str) -> bool {
+        self.0.contains(&id)
+    }
+
+    /// Whether anything in the Page display block is on.
+    fn page_display(&self) -> bool {
+        ["view.layout.single", "view.layout.two_up", "view.continuous", "view.layout.cover"].iter().any(|id| self.on(id))
+    }
+}
+
+/// Separators for a menu whose items may be left out: one is drawn only between two items that are
+/// drawn, never first, last or twice in a row.
+#[derive(Default)]
+struct MenuGaps {
+    any: bool,
+    pending: bool,
+}
+
+impl MenuGaps {
+    /// Call before drawing an item: draws the separator asked for since the last item.
+    fn item(&mut self, ui: &mut egui::Ui) {
+        if self.pending {
+            ui.separator();
+            self.pending = false;
+        }
+        self.any = true;
+    }
+
+    /// A separator belongs here, if an item comes after it.
+    fn gap(&mut self) {
+        self.pending = self.any;
+    }
+}
+
+/// Returns the command a click asks for, for the caller to run. Layouts and checkboxes the host
+/// turned off are left out, and with them the heading and separator that would stand alone.
+pub(crate) fn page_display_menu(ui: &mut egui::Ui, view: &DocView, allow: &ViewMenuAllow) -> Option<&'static str> {
     let t = Tokens::get(ui.ctx());
-    ui.label(egui::RichText::new(tl!("Page display")).color(t.text_faint).small());
+    let mut gaps = MenuGaps::default();
     let mut picked = None;
+    if !allow.page_display() {
+        return None;
+    }
+    ui.label(egui::RichText::new(tl!("Page display")).color(t.text_faint).small());
     for l in PageLayout::ORDER {
+        if !allow.on(l.command()) {
+            continue;
+        }
+        gaps.item(ui);
         if ui.add(widgets::radio(view.layout == l, tl!(l.label()))).clicked() {
             picked = Some(l.command());
         }
     }
-    ui.separator();
+    gaps.gap();
     // Continuous scrolling is an independent checkbox over the base layout, as in Acrobat (#752).
-    let mut continuous = view.continuous();
-    if ui.add(widgets::checkbox(&mut continuous, tl!("Continuous scrolling"))).changed() {
-        picked = Some("view.continuous");
+    if allow.on("view.continuous") {
+        gaps.item(ui);
+        let mut continuous = view.continuous();
+        if ui.add(widgets::checkbox(&mut continuous, tl!("Continuous scrolling"))).changed() {
+            picked = Some("view.continuous");
+        }
     }
-    let mut cover = view.cover;
-    if ui.add_enabled(view.cover_applies(), widgets::checkbox(&mut cover, tl!("Show cover page in two-page view"))).changed() {
-        picked = Some("view.layout.cover");
+    if allow.on("view.layout.cover") {
+        gaps.item(ui);
+        let mut cover = view.cover;
+        if ui.add_enabled(view.cover_applies(), widgets::checkbox(&mut cover, tl!("Show cover page in two-page view"))).changed() {
+            picked = Some("view.layout.cover");
+        }
     }
     if picked.is_some() {
         ui.close();
@@ -936,15 +1030,22 @@ fn page_display_menu(ui: &mut egui::Ui, view: &DocView) -> Option<&'static str> 
 }
 
 /// The rail's Page display menu: Acrobat's view choices around the page display. Zoom changes
-/// apply at once; the command a click asks for is returned for the caller to run.
-fn rail_view_menu(ui: &mut egui::Ui, view: &mut DocView) -> Option<&'static str> {
+/// apply at once; the command a click asks for is returned for the caller to run. What the
+/// host's policy turned off is left out, with the separators around it.
+pub(crate) fn rail_view_menu(ui: &mut egui::Ui, view: &mut DocView, allow: &ViewMenuAllow) -> Option<&'static str> {
     let mut picked = None;
+    let mut gaps = MenuGaps::default();
     for (id, label) in [("view.fit_width_scrolling", "Fit to width scrolling"), ("view.fit_one_page", "Fit one full page")] {
-        if ui.button(tl!(label)).clicked() {
-            picked = Some(id);
+        if allow.on(id) {
+            gaps.item(ui);
+            if ui.button(tl!(label)).clicked() {
+                picked = Some(id);
+            }
         }
     }
-    ui.separator();
+    gaps.gap();
+    // Zoom itself is not a command the policy switches.
+    gaps.item(ui);
     if ui.button(tl!("Actual size")).clicked() {
         view.set_zoom(1.0);
         ui.close();
@@ -953,15 +1054,21 @@ fn rail_view_menu(ui: &mut egui::Ui, view: &mut DocView) -> Option<&'static str>
         view.set_fit(Fit::Page);
         ui.close();
     }
-    if ui.button(tl!("Fit visible")).clicked() {
+    if allow.on("view.fit_visible") && ui.button(tl!("Fit visible")).clicked() {
         picked = Some("view.fit_visible");
     }
-    ui.separator();
-    picked = page_display_menu(ui, view).or(picked);
-    ui.separator();
+    gaps.gap();
+    if allow.page_display() {
+        gaps.item(ui);
+        picked = page_display_menu(ui, view, allow).or(picked);
+    }
+    gaps.gap();
     for (id, label) in [("view.read_mode", "Read mode"), ("view.full_screen", "Full screen mode")] {
-        if ui.button(tl!(label)).clicked() {
-            picked = Some(id);
+        if allow.on(id) {
+            gaps.item(ui);
+            if ui.button(tl!(label)).clicked() {
+                picked = Some(id);
+            }
         }
     }
     if picked.is_some() {
