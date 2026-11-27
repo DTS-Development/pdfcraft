@@ -1811,6 +1811,28 @@ fn text_lines_are_found_and_replaced_in_place() {
     assert_eq!(lines[1].rect, second);
 }
 
+#[test]
+fn rewrite_lines_puts_each_row_where_it_is_told_and_touches_nothing_else() {
+    let mut doc = text_page(
+        "BT /F1 12 Tf 72 700 Td (one) Tj 0 -14 Td (two) Tj 0 -14 Td (three) Tj ET BT /F1 12 Tf 72 500 Td (apart) Tj ET BT /F1 12 Tf 72 500 Td (apart) Tj ET",
+    );
+    let before = text::text_lines(&doc, 0).unwrap();
+    assert_eq!(before.len(), 5);
+    // The two lines in the middle become three rows, on places that are no paragraph's spacing; the line
+    // drawn twice on one spot beyond the run is not taken for a copy of what was rewritten.
+    text::rewrite_lines(&mut doc, 0, 1, 3, &[("a".into(), [80.0, 690.0]), ("b".into(), [90.5, 650.25]), ("c".into(), [72.0, 600.0])]).unwrap();
+    let doc = reopen(&doc);
+    let after = text::text_lines(&doc, 0).unwrap();
+    let texts: Vec<&str> = after.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(texts, ["one", "a", "b", "c", "apart", "apart"]);
+    let at: Vec<(f64, f64)> = after.iter().map(|l| l.origin_xy()).collect();
+    assert_eq!(at[0], before[0].origin_xy());
+    for (got, want) in at[1..4].iter().zip([(80.0, 690.0), (90.5, 650.25), (72.0, 600.0)]) {
+        assert!((got.0 - want.0).abs() < 0.01 && (got.1 - want.1).abs() < 0.01, "{got:?} vs {want:?}");
+    }
+    assert_eq!(at[4], before[3].origin_xy());
+}
+
 /// A page whose content is one stream in three pieces, split between tokens: a marked-content
 /// dictionary closes at the start of the middle piece, and the `TJ` array that ends it is shown
 /// by the operator that starts the last one.

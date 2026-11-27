@@ -113,7 +113,19 @@ pub(crate) fn note_history_rewrite(doc: &mut Document, label: &crate::Label) {
 pub(crate) fn rewrites_document(edit: &crate::Edit) -> bool {
     use crate::Edit::*;
     match edit {
-        ApplyRedactions { .. } | AddHeaderFooter { .. } | AddWatermark { .. } | AddBackground { .. } | RemoveMarks { .. } | RemoveHidden { .. } | Sanitize | XfaToStatic | Flatten { .. } | FlattenFillSign | Protect(_) | RemoveProtection | ConvertPdfA { .. } => true,
+        ApplyRedactions { .. }
+        | AddHeaderFooter { .. }
+        | AddWatermark { .. }
+        | AddBackground { .. }
+        | RemoveMarks { .. }
+        | RemoveHidden { .. }
+        | Sanitize
+        | XfaToStatic
+        | Flatten { .. }
+        | FlattenFillSign
+        | Protect(_)
+        | RemoveProtection
+        | ConvertPdfA { .. } => true,
         Batch { edits, .. } => edits.iter().any(rewrites_document),
         _ => false,
     }
@@ -151,7 +163,6 @@ pub fn order_ops(old: &[u64], new: &[u64]) -> Vec<craft_collab_ot::seq::SeqOp> {
     }
     out
 }
-
 
 const FIELD: &str = "field:";
 const SEP: char = '\u{1f}';
@@ -283,15 +294,35 @@ impl Session {
         // A room's saved copy carries the ids of the text lines: they come out of the document and into the
         // tracking (only where the page's text is still the one they were saved with).
         let pages0 = pdfcraft_model::pages(&editor.cos);
-        let base0: BTreeMap<_, _> = pages0.iter().enumerate().map(|(i, p)| (p.obj, page_id(&editor.cos, p, &BTreeMap::new()).unwrap_or(i as u64 + 1))).collect();
+        let base0: BTreeMap<_, _> =
+            pages0.iter().enumerate().map(|(i, p)| (p.obj, page_id(&editor.cos, p, &BTreeMap::new()).unwrap_or(i as u64 + 1))).collect();
         let lines = crate::sync_lines::read_ids(&mut editor.cos, &base0, signed);
         let pages = pdfcraft_model::pages(&editor.cos);
         // A file that already carries ids (a saved copy of a session) keeps them; the rest count from 1.
-        let base_ids: BTreeMap<_, _> = pages.iter().enumerate().map(|(i, p)| (p.obj, page_id(&editor.cos, p, &BTreeMap::new()).unwrap_or(i as u64 + 1))).collect();
+        let base_ids: BTreeMap<_, _> =
+            pages.iter().enumerate().map(|(i, p)| (p.obj, page_id(&editor.cos, p, &BTreeMap::new()).unwrap_or(i as u64 + 1))).collect();
         let last_order: Vec<u64> = pages.iter().map(|p| base_ids[&p.obj]).collect();
         let last = read_keys(&editor.cos, &base_ids, doc.sync.is_none());
         let blobs = doc.keysync.take().map(|k| k.blobs).unwrap_or_default();
-        doc.keysync = Some(KeySync { last, seen: doc.generation, base_ids, next_id: first_id, ever: last_order.iter().copied().collect(), last_order, stash: Vec::new(), desync: None, gap: None, rewrite: None, rewriting: false, rewrite_labels: Default::default(), rw_flags: editor.cos.full_save_required() || editor.cos.encryption_changed(), lines, known_pages: pages.iter().map(|p| p.obj).collect(), blobs, outgoing: Vec::new() });
+        doc.keysync = Some(KeySync {
+            last,
+            seen: doc.generation,
+            base_ids,
+            next_id: first_id,
+            ever: last_order.iter().copied().collect(),
+            last_order,
+            stash: Vec::new(),
+            desync: None,
+            gap: None,
+            rewrite: None,
+            rewriting: false,
+            rewrite_labels: Default::default(),
+            rw_flags: editor.cos.full_save_required() || editor.cos.encryption_changed(),
+            lines,
+            known_pages: pages.iter().map(|p| p.obj).collect(),
+            blobs,
+            outgoing: Vec::new(),
+        });
         Ok(())
     }
 
@@ -394,7 +425,10 @@ impl Session {
         for op in &mut page_ops {
             if let craft_collab_ot::seq::SeqOp::Ins { id, v, .. } = op {
                 let at = page_ids(&editor.cos, &st.base_ids).iter().position(|x| *x == Some(*id));
-                if let Some(bytes) = at.and_then(|k| pdfcraft_organize::extract_pages(&editor.cos, &[k]).ok()).and_then(|d| pdfcraft_cos::write_full(&d, &pdfcraft_cos::SaveOptions::default()).ok()) {
+                if let Some(bytes) = at
+                    .and_then(|k| pdfcraft_organize::extract_pages(&editor.cos, &[k]).ok())
+                    .and_then(|d| pdfcraft_cos::write_full(&d, &pdfcraft_cos::SaveOptions::default()).ok())
+                {
                     // The step names the page's content by hash; the host uploads the bytes as a blob.
                     let hash = blob_hash(&bytes);
                     if st.blobs.insert(hash.clone(), std::sync::Arc::new(bytes)).is_none() {
@@ -406,12 +440,18 @@ impl Session {
         }
         st.last_order = order;
         let now = read_keys(&editor.cos, &st.base_ids, annots);
-        let mut out: Vec<SyncReg> = now.iter().filter(|(k, v)| st.last.get(*k) != Some(v)).map(|(k, v)| SyncReg::set(k.clone(), serde_json::Value::String(v.clone()))).collect();
+        let mut out: Vec<SyncReg> = now
+            .iter()
+            .filter(|(k, v)| st.last.get(*k) != Some(v))
+            .map(|(k, v)| SyncReg::set(k.clone(), serde_json::Value::String(v.clone())))
+            .collect();
         // A page's turn is kept for the id even when the page is gone: it comes back with undo, with its turn.
         out.extend(st.last.keys().filter(|k| !now.contains_key(*k) && !k.starts_with("page:")).map(|k| SyncReg::del(k.clone())));
         let text_ops = crate::sync_lines::diff_text(st, &editor.cos);
-        let out: Vec<SyncOp> = page_ops.into_iter().map(SyncOp::Pages).chain(text_ops.into_iter().map(SyncOp::Text)).chain(out.into_iter().map(SyncOp::Reg)).collect();
-        let kept: Vec<(String, String)> = st.last.iter().filter(|(k, _)| k.starts_with("page:") && !now.contains_key(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let out: Vec<SyncOp> =
+            page_ops.into_iter().map(SyncOp::Pages).chain(text_ops.into_iter().map(SyncOp::Text)).chain(out.into_iter().map(SyncOp::Reg)).collect();
+        let kept: Vec<(String, String)> =
+            st.last.iter().filter(|(k, _)| k.starts_with("page:") && !now.contains_key(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();
         st.last = now;
         st.last.extend(kept);
         out
@@ -476,9 +516,14 @@ impl Session {
         let base = doc.keysync.as_ref().map(|s| s.base_ids.clone()).unwrap_or_default();
         let Some(editor) = doc.editor.as_mut() else { return Ok(applied) };
         for op in &ops {
-            if let Some((id, "rot")) = op.key.strip_prefix("page:").and_then(|r| r.split_once(':')).and_then(|(i, k)| Some((i.parse::<u64>().ok()?, k))) {
+            if let Some((id, "rot")) =
+                op.key.strip_prefix("page:").and_then(|r| r.split_once(':')).and_then(|(i, k)| Some((i.parse::<u64>().ok()?, k)))
+            {
                 if let Some(deg) = op.value.as_ref().and_then(|v| v.as_str()).and_then(|v| v.parse::<i64>().ok()) {
-                    for cos in std::iter::once(&mut editor.cos).chain(editor.undo.iter_mut().map(|s| &mut s.1)).chain(editor.redo.iter_mut().map(|s| &mut s.1)) {
+                    for cos in std::iter::once(&mut editor.cos)
+                        .chain(editor.undo.iter_mut().map(|s| &mut s.1))
+                        .chain(editor.redo.iter_mut().map(|s| &mut s.1))
+                    {
                         set_turn(cos, &base, id, deg);
                     }
                     applied += 1;
@@ -491,17 +536,25 @@ impl Session {
             let Some(name) = op.key.strip_prefix(FIELD) else { continue };
             // A delete of a field is not applied in this slice: fields go with a document rewrite.
             let Some(value) = op.value.as_ref().and_then(|v| v.as_str()).and_then(decode_field) else { continue };
-            for cos in std::iter::once(&mut editor.cos).chain(editor.undo.iter_mut().map(|s| &mut s.1)).chain(editor.redo.iter_mut().map(|s| &mut s.1)) {
+            for cos in
+                std::iter::once(&mut editor.cos).chain(editor.undo.iter_mut().map(|s| &mut s.1)).chain(editor.redo.iter_mut().map(|s| &mut s.1))
+            {
                 // A state without the field (older than it) or whose field differs in kind skips it.
                 let _ = pdfcraft_forms::set_value(cos, name, &value);
             }
             applied += 1;
         }
         // Annotation properties go in together, so a reply finds its parent.
-        let notes: Vec<(&str, Option<&str>)> = ops.iter().filter(|o| o.key.starts_with(crate::sync_annots::PREFIX)).map(|o| (o.key.as_str(), o.value.as_ref().and_then(|v| v.as_str()))).collect();
+        let notes: Vec<(&str, Option<&str>)> = ops
+            .iter()
+            .filter(|o| o.key.starts_with(crate::sync_annots::PREFIX))
+            .map(|o| (o.key.as_str(), o.value.as_ref().and_then(|v| v.as_str())))
+            .collect();
         let notes_done = !notes.is_empty();
         if notes_done {
-            for cos in std::iter::once(&mut editor.cos).chain(editor.undo.iter_mut().map(|s| &mut s.1)).chain(editor.redo.iter_mut().map(|s| &mut s.1)) {
+            for cos in
+                std::iter::once(&mut editor.cos).chain(editor.undo.iter_mut().map(|s| &mut s.1)).chain(editor.redo.iter_mut().map(|s| &mut s.1))
+            {
                 crate::sync_annots::apply(cos, &notes);
             }
             applied += notes.len();
@@ -526,7 +579,10 @@ impl Session {
         doc.generation += 1;
         // Only when the user has no change waiting to be handed out; otherwise the next take
         // must still see the generation move.
-        if was_seen && !own && let Some(st) = doc.keysync.as_mut() {
+        if was_seen
+            && !own
+            && let Some(st) = doc.keysync.as_mut()
+        {
             st.seen = doc.generation;
         }
         if let Err(e) = Session::refresh_scoped(doc, if notes_done { Scope::Full } else { Scope::Form }) {
@@ -561,7 +617,10 @@ impl Session {
                     // for others): a stand-in page, always last, holds the place until the batch is through.
                     if ids.len() == 1 && ids[0] != Some(STAND_IN) {
                         let r = pdfcraft_organize::insert_blank_page(&mut editor.cos, 1, 595.0, 842.0).map_err(|e| bad(e.to_string()))?;
-                        editor.cos.update_dict(r, |d| d.set(PAGE_ID.to_vec(), pdfcraft_cos::Object::Int(STAND_IN as i64))).map_err(|e| bad(e.to_string()))?;
+                        editor
+                            .cos
+                            .update_dict(r, |d| d.set(PAGE_ID.to_vec(), pdfcraft_cos::Object::Int(STAND_IN as i64)))
+                            .map_err(|e| bad(e.to_string()))?;
                     }
                     pdfcraft_organize::delete_pages(&mut editor.cos, &[*i]).map_err(|e| bad(e.to_string()))?;
                     for s in editor.undo.iter_mut().map(|s| &mut s.1).chain(editor.redo.iter_mut().map(|s| &mut s.1)) {

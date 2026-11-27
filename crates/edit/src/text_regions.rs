@@ -710,6 +710,10 @@ pub(super) fn rewrite_styled_block(
         {
             baseline = anchor.origin.baseline;
         }
+        let placed = style.place.get(row_index).copied();
+        if let Some([_, y]) = placed {
+            baseline = y;
+        }
         let anchor = anchor.unwrap_or(first);
         if kept.get(row_index).copied().unwrap_or(false) {
             // Kept rows only occur without spacing or size changes, so this is the step below.
@@ -719,7 +723,11 @@ pub(super) fn rewrite_styled_block(
         let w = measured.get(row_index).copied().unwrap_or(0.0);
         let align = style.align.unwrap_or(if centered { crate::added::Align::Center } else { crate::added::Align::Left });
         let original_rect = block.rows.get(row_index).and_then(|row| row_rect(row, lines)).unwrap_or(block.rect);
-        let left = if style.width.is_none() && style.align.is_none() { original_rect[0] } else { block.rect[0] };
+        let left = match placed {
+            Some([x, _]) => x,
+            None if style.width.is_none() && style.align.is_none() => original_rect[0],
+            None => block.rect[0],
+        };
         let available = if style.width.is_none() && style.align.is_none() { original_rect[2] - original_rect[0] } else { width };
         let mut x = left
             + match align {
@@ -819,7 +827,8 @@ pub(super) fn rewrite_styled_block(
         };
     }
     block_ops.push(Op::new("Q", vec![]));
-    let mut drop = coincident_ops(lines, &members);
+    // Rows put on exact places replace those lines and nothing else: what is drawn on the same place stays.
+    let mut drop = if style.place.is_empty() { coincident_ops(lines, &members) } else { Default::default() };
     drop.extend(members.iter().flat_map(|l| l.ops.iter().copied()));
     let start = lead.ops.first().copied().unwrap_or(o.bt_op);
     let split = ops

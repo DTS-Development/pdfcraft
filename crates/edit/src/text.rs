@@ -442,6 +442,16 @@ impl TextLine {
         self.origin.baseline
     }
 
+    /// Where the line starts, in user space: `(x, baseline)`.
+    pub fn origin_xy(&self) -> (f64, f64) {
+        (self.origin.x, self.origin.baseline)
+    }
+
+    /// Whether the line reads left to right along the page's x axis.
+    pub fn is_upright(&self) -> bool {
+        self.upright()
+    }
+
     /// Paint position of the line's last text-showing operator: `(content-stream index,
     /// operator index in the page's joined stream)`. Lines paint in order of this tuple.
     /// (Lines from `text_lines` never come from form XObjects, so `stream` is always a
@@ -495,6 +505,32 @@ fn to_frame(dir: (f64, f64), p: (f64, f64)) -> (f64, f64) {
 /// The box covering both `[x0, y0, x1, y1]` boxes.
 fn union(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
     [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+}
+
+thread_local! {
+    static EXACT_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, rewriting a line or paragraph removes only that text, never another drawing on the same
+/// baseline (see `coincident_ops`). The document whose text several people edit at once needs it: whether a
+/// copy of a line sits exactly on another depends on the order the edits arrived in, so an edit that removed
+/// it would give different pages. `on` false does nothing.
+pub struct ExactText(bool);
+
+impl ExactText {
+    pub fn on(on: bool) -> Self {
+        let was = EXACT_TEXT.get();
+        if on {
+            EXACT_TEXT.set(true);
+        }
+        ExactText(was)
+    }
+}
+
+impl Drop for ExactText {
+    fn drop(&mut self) {
+        EXACT_TEXT.set(self.0);
+    }
 }
 
 /// What replacing a line did.
@@ -1853,6 +1889,9 @@ fn font_size_before(ops: &[Op], at: usize) -> Option<f64> {
 /// share box area when the leading is tighter than the font's ascent plus descent; its baseline
 /// is farther away, so it stays.
 fn coincident_ops(lines: &[TextLine], targets: &[&TextLine]) -> std::collections::HashSet<usize> {
+    if EXACT_TEXT.get() {
+        return std::collections::HashSet::new();
+    }
     let area = |r: [f64; 4]| ((r[2] - r[0]) * (r[3] - r[1])).max(0.0);
     let mut drop = std::collections::HashSet::new();
     for line in lines {
@@ -2022,6 +2061,9 @@ pub struct BlockStyle {
     /// For an invisible paragraph ([`TextBlock::invisible`]): fill its old area with this colour
     /// (RGB 0–1) before the new text, hiding the scanned word beneath it.
     pub cover: Option<[f64; 3]>,
+    /// Row `i` starts exactly at `place[i]` (user space: x, baseline) instead of where the old row `i` was
+    /// (see [`rewrite_lines`]); a row past the list goes on from the one before.
+    pub place: Vec<[f64; 2]>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2039,6 +2081,63 @@ pub struct RangeStyle {
 /// Rewrite paragraph `block` with new text (or its own) and formatting, rewrapped to its width.
 pub fn rewrite_block(doc: &mut Document, page: usize, block: usize, text: Option<&str>, style: &BlockStyle) -> Result<LineEdit, EditError> {
     rewrite_block_with_limit(doc, page, block, text, style, MAX_TYPE3_GLYPHS)
+}
+
+/// Replace the run of lines `from..to` (indexes into [`text_lines`]; one font, size and colour, upright) by
+/// `rows`: each row's text and where it starts (user space: x, baseline). Only these lines are touched,
+/// whatever the page's paragraphs are, and each row is kept as it is (no wrapping): the same call gives the
+/// same page wherever the paragraphs around it were grouped differently. The rows take the first replaced
+/// line's font (or Helvetica when it can't show the text), size and colour.
+pub fn rewrite_lines(doc: &mut Document, page: usize, from: usize, to: usize, rows: &[(String, [f64; 2])]) -> Result<LineEdit, EditError> {
+    let lines = text_lines(doc, page)?;
+    if from >= to || to > lines.len() || rows.is_empty() {
+        return Err(EditError::Invalid(format!("page {} has no lines {}..{}", page + 1, from + 1, to)));
+    }
+    let members: Vec<&TextLine> = lines[from..to].iter().collect();
+    let first = members[0];
+    if !members.iter().all(|l| {
+        l.upright()
+            && l.font == first.font
+            && l.size == first.size
+            && l.color == first.color
+            && l.base_font == first.base_font
+            && l.bold == first.bold
+            && l.italic == first.italic
+    }) {
+        return Err(EditError::Invalid("these lines differ in style or are turned: they can only be rewritten as paragraphs".into()));
+    }
+    // A paragraph of the run alone, one row per line.
+    let mut editor_text = String::new();
+    let mut spans = Vec::new();
+    let mut rect = first.rect;
+    for (k, l) in members.iter().enumerate() {
+        if k > 0 {
+            editor_text.push('\n');
+        }
+        let start = editor_text.len();
+        editor_text.push_str(&l.text);
+        spans.push((start..editor_text.len(), from + k));
+        rect = union(rect, l.rect);
+    }
+    let block = TextBlock {
+        text: members.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" "),
+        editor_text,
+        spans,
+        rect,
+        base_font: first.base_font.clone(),
+        size: first.size,
+        bold: first.bold,
+        italic: first.italic,
+        color: first.color,
+        rotation: first.rotation(),
+        lines: (from..to).collect(),
+        rows: (from..to).map(|i| vec![i]).collect(),
+        invisible: members.iter().all(|l| l.origin.state.render_mode == 3),
+    };
+    let style =
+        BlockStyle { width: Some(14_000.0), align: Some(crate::added::Align::Left), place: rows.iter().map(|r| r.1).collect(), ..Default::default() };
+    let draft = rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>().join("\n");
+    regions::rewrite_styled_block(doc, page, &block, &lines, Some(&draft), &style)
 }
 
 /// [`rewrite_block`] with the most unique characters one generated font may hold (tests lower it).

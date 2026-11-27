@@ -6273,10 +6273,25 @@ mod ownership {
     fn signed_page(actor: Option<&str>) -> (Session, DocId) {
         let (mut s, id) = session_with(2);
         act(&mut s, actor, false);
-        let add = Edit::AddSignBox { page: 0, rect: [20.0, 200.0, 100.0, 240.0], role: "reviewer".into(), signer: None, label: "sign".into(), author: "Ada".into() };
+        let add = Edit::AddSignBox {
+            page: 0,
+            rect: [20.0, 200.0, 100.0, 240.0],
+            role: "reviewer".into(),
+            signer: None,
+            label: "sign".into(),
+            author: "Ada".into(),
+        };
         s.apply(id, add).unwrap();
         let file = MarkFile { name: "q.png".into(), bytes: quadrant_png(), page: 0 };
-        let sign = Edit::SignInBox { page: 0, index: 0, rect: [20.0, 200.0, 100.0, 240.0], name: "sig".into(), file, author: "Ada".into(), meta: PPM_JSON.into() };
+        let sign = Edit::SignInBox {
+            page: 0,
+            index: 0,
+            rect: [20.0, 200.0, 100.0, 240.0],
+            name: "sig".into(),
+            file,
+            author: "Ada".into(),
+            meta: PPM_JSON.into(),
+        };
         s.apply(id, sign).unwrap();
         s.apply(id, rect_at(1, 10.0)).unwrap();
         (s, id)
@@ -6332,10 +6347,25 @@ mod ownership {
     #[test]
     fn fill_sign_flattening_keeps_a_signature_stamp() {
         let (mut s, id) = session_with(1);
-        let add = Edit::AddSignBox { page: 0, rect: [20.0, 200.0, 100.0, 240.0], role: "reviewer".into(), signer: None, label: "sign".into(), author: "Ada".into() };
+        let add = Edit::AddSignBox {
+            page: 0,
+            rect: [20.0, 200.0, 100.0, 240.0],
+            role: "reviewer".into(),
+            signer: None,
+            label: "sign".into(),
+            author: "Ada".into(),
+        };
         s.apply(id, add).unwrap();
         let file = MarkFile { name: "q.png".into(), bytes: quadrant_png(), page: 0 };
-        let sign = Edit::SignInBox { page: 0, index: 0, rect: [20.0, 200.0, 100.0, 240.0], name: "Signature".into(), file, author: "Ada".into(), meta: PPM_JSON.into() };
+        let sign = Edit::SignInBox {
+            page: 0,
+            index: 0,
+            rect: [20.0, 200.0, 100.0, 240.0],
+            name: "Signature".into(),
+            file,
+            author: "Ada".into(),
+            meta: PPM_JSON.into(),
+        };
         s.apply(id, sign).unwrap();
         refused(&mut s, id, Edit::FlattenFillSign, SIGNED);
     }
@@ -7050,9 +7080,7 @@ mod annot_sync {
         let cos = &s.get(id).unwrap().editor.as_ref().unwrap().cos;
         let p = &pdfcraft_model::pages(cos)[page];
         let list = p.dict.get(b"Annots").map(|a| cos.resolve(a)).and_then(|a| a.as_array().cloned()).unwrap_or_default();
-        list.iter()
-            .filter_map(|e| cos.resolve(e).as_dict().and_then(|d| d.get(b"NM").and_then(|o| o.as_string()).map(|s| s.to_text())))
-            .collect()
+        list.iter().filter_map(|e| cos.resolve(e).as_dict().and_then(|d| d.get(b"NM").and_then(|o| o.as_string()).map(|s| s.to_text()))).collect()
     }
 
     fn owner_of(s: &Session, id: DocId, nm: &str) -> Option<String> {
@@ -7129,7 +7157,9 @@ mod annot_sync {
     fn host_custom_data_goes_on_new_comments_and_replies_until_it_is_stopped() {
         let (mut s, id) = sharing("alice");
         s.set_annotation_custom_data(host_pairs()).unwrap();
-        let has = |xfdf: &str| xfdf.contains("trn-custom-data") && ["commentId", "c-1", "iframeComment", "true", "tagNo", "T-100"].iter().all(|t| xfdf.contains(t));
+        let has = |xfdf: &str| {
+            xfdf.contains("trn-custom-data") && ["commentId", "c-1", "iframeComment", "true", "tagNo", "T-100"].iter().all(|t| xfdf.contains(t))
+        };
         // Two comments and two answers (a reply and a status), all with the same values.
         s.apply(id, rect(0, 10.0)).unwrap();
         let first = only(s.take_annot_changes(id));
@@ -7153,7 +7183,18 @@ mod annot_sync {
         assert!(!later.xfdf.contains("commentId") && !later.xfdf.contains("tagNo"), "{}", later.xfdf);
         // Sign boxes and the page operations' copies never take them.
         s.set_annotation_custom_data(host_pairs()).unwrap();
-        s.apply(id, Edit::AddSignBox { page: 0, rect: [20.0, 200.0, 100.0, 240.0], role: "reviewer".into(), signer: None, label: "sign".into(), author: "alice".into() }).unwrap();
+        s.apply(
+            id,
+            Edit::AddSignBox {
+                page: 0,
+                rect: [20.0, 200.0, 100.0, 240.0],
+                role: "reviewer".into(),
+                signer: None,
+                label: "sign".into(),
+                author: "alice".into(),
+            },
+        )
+        .unwrap();
         let sign_box = only(s.take_annot_changes(id));
         assert!(!sign_box.xfdf.contains("commentId"), "{}", sign_box.xfdf);
     }
@@ -7527,7 +7568,10 @@ mod annot_sync {
         assert_eq!(a.take_annot_changes(id), None);
         let d = a.get(id).unwrap();
         let cos = &d.editor.as_ref().unwrap().cos;
-        let linked = pdfcraft_annot::summaries(cos).into_iter().find(|s| s.name.as_deref() == Some(reply.annot_id.as_str())).expect("the reply is still there");
+        let linked = pdfcraft_annot::summaries(cos)
+            .into_iter()
+            .find(|s| s.name.as_deref() == Some(reply.annot_id.as_str()))
+            .expect("the reply is still there");
         assert!(linked.in_reply_to.is_some() || linked.parent.is_some(), "{linked:?}");
         // And the reply goes with a deleted parent only when the server says so.
         assert!(names(&a, id, 0).contains(&parent));
@@ -7669,11 +7713,8 @@ mod annot_sync {
     fn a_picture_is_kept_only_in_a_shared_document() {
         let (mut s, id) = session_with(1);
         let file = MarkFile { name: "stamp.png".into(), bytes: quadrant_png(), page: 0 };
-        s.apply(
-            id,
-            Edit::AddCustomStamp { page: 0, rect: [50.0, 50.0, 130.0, 90.0], name: "A".into(), file, author: "a".into(), extra: None },
-        )
-        .unwrap();
+        s.apply(id, Edit::AddCustomStamp { page: 0, rect: [50.0, 50.0, 130.0, 90.0], name: "A".into(), file, author: "a".into(), extra: None })
+            .unwrap();
         let cos = &s.get(id).unwrap().editor.as_ref().unwrap().cos;
         let page = &pdfcraft_model::pages(cos)[0];
         let list = page.dict.get(b"Annots").map(|a| cos.resolve(a)).and_then(|a| a.as_array().cloned()).unwrap_or_default();
@@ -8166,7 +8207,8 @@ fn pages_fuzz(pages: usize, rounds: usize, seed: u64) -> usize {
             let d = p.s.docs.iter().find(|d| d.id == p.id).unwrap();
             let cos = &d.editor.as_ref().unwrap().cos;
             let ids = p.s.sync_page_ids(p.id);
-            let turns: Vec<i64> = pdfcraft_model::pages(cos).iter().map(|pg| pg.dict.get(b"Rotate").and_then(|r| cos.resolve(r).as_int()).unwrap_or(0)).collect();
+            let turns: Vec<i64> =
+                pdfcraft_model::pages(cos).iter().map(|pg| pg.dict.get(b"Rotate").and_then(|r| cos.resolve(r).as_int()).unwrap_or(0)).collect();
             (ids, turns)
         };
         let first = view(&rig.peers[0]);
@@ -8305,7 +8347,10 @@ fn a_page_turn_is_a_register_keyed_by_the_page_id() {
     a.sync_apply(ia, &from_b).unwrap();
     let turns = |s: &Session, id: DocId| {
         let cos = &s.docs.iter().find(|d| d.id == id).unwrap().editor.as_ref().unwrap().cos;
-        pdfcraft_model::pages(cos).iter().map(|p| (p.obj.num, p.dict.get(b"Rotate").and_then(|r| cos.resolve(r).as_int()).unwrap_or(0))).collect::<Vec<_>>()
+        pdfcraft_model::pages(cos)
+            .iter()
+            .map(|p| (p.obj.num, p.dict.get(b"Rotate").and_then(|r| cos.resolve(r).as_int()).unwrap_or(0)))
+            .collect::<Vec<_>>()
     };
     assert_eq!(turns(&a, ia), turns(&b, ib));
     assert_eq!(turns(&b, ib)[0].1, 90);
@@ -8356,7 +8401,11 @@ fn annotations_merge_by_property_and_the_later_write_wins_on_one_property() {
     a.sync_keys_start(ia).unwrap();
     b.sync_keys_start(ib).unwrap();
     let shape = Shape::Rectangle { rect: [20.0, 20.0, 60.0, 60.0] };
-    a.apply(ia, Edit::AddAnnotation(NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: "hi".into(), author: "Ada".into() })).unwrap();
+    a.apply(
+        ia,
+        Edit::AddAnnotation(NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: "hi".into(), author: "Ada".into() }),
+    )
+    .unwrap();
     let made = a.take_sync_ops(ia);
     assert!(made.iter().any(|o| matches!(o, SyncOp::Reg(r) if r.key.matches(':').count() == 1 && r.key.starts_with("annot:"))), "{made:?}");
     b.sync_apply(ib, &made).unwrap();
@@ -8396,7 +8445,11 @@ fn annotations_stay_out_of_the_room_when_annot_sync_is_on() {
     a.set_ownership(Ownership { actor: Some("u1".into()), annot_sync: true, ..Default::default() });
     a.sync_keys_start(ia).unwrap();
     let shape = Shape::Rectangle { rect: [20.0, 20.0, 60.0, 60.0] };
-    a.apply(ia, Edit::AddAnnotation(NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: String::new(), author: "Ada".into() })).unwrap();
+    a.apply(
+        ia,
+        Edit::AddAnnotation(NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: String::new(), author: "Ada".into() }),
+    )
+    .unwrap();
     assert!(a.take_sync_ops(ia).iter().all(|o| !matches!(o, SyncOp::Reg(r) if r.key.starts_with("annot:"))));
 }
 
@@ -8480,18 +8533,7 @@ fn page_look(p: &Peer) -> Vec<String> {
     pdfcraft_edit::text_lines(&d.editor.as_ref().unwrap().cos, 0)
         .unwrap()
         .into_iter()
-        .map(|l| {
-            format!(
-                "{} | {} {} b{} i{} {:?} | {:?}",
-                l.text,
-                l.base_font,
-                r2(l.size),
-                l.bold,
-                l.italic,
-                l.color.map(r2),
-                l.rect.map(r2)
-            )
-        })
+        .map(|l| format!("{} | {} {} b{} i{} {:?} | {:?}", l.text, l.base_font, r2(l.size), l.bold, l.italic, l.color.map(r2), l.rect.map(r2)))
         .collect()
 }
 
@@ -8696,10 +8738,9 @@ fn sync_text_converges_under_random_concurrent_edits() {
     text_fuzz(false);
 }
 
-/// The same, comparing also what each line looks like (font, size, colour, box). Not yet: a paragraph write
-/// is laid out by the engine's paragraph grouping, which differs between copies that saw other edits first.
+/// The same, comparing also what each line looks like (font, size, colour, box): a write of lines carries
+/// where the author's rows are, so every copy puts them on the same places.
 #[test]
-#[ignore = "geometry of a run written into a differently grouped paragraph"]
 fn sync_text_looks_converge_under_random_concurrent_edits() {
     text_fuzz(true);
 }

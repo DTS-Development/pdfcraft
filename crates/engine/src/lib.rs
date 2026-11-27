@@ -4097,6 +4097,8 @@ impl Session {
         let custom_data = self.annotation_custom_data.clone();
         let doc = self.doc_mut(id)?;
         sync_lines::before_edit(doc, &edit);
+        // The edits of a document several people edit at once leave other drawings alone (see ExactText).
+        let _exact = pdfcraft_edit::ExactText::on(doc.keysync.is_some());
         doc.edit_notices.clear();
         let name = doc.name.clone();
         let is_xfa = doc.info.xfa.is_some();
