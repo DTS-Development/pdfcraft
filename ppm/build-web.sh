@@ -12,8 +12,8 @@ cd "$root/apps/$app"
 # 컴파일 시점 값이라 실행 중에 풀 수 없다.
 # 인자 없음: release(PR·배포용). --fast: 로컬 확인용(LTO 없음, wasm-opt 건너뜀, 크기 큼).
 case "${1:-}" in
-  "") trunk build --release --features host-lock ;;
-  --fast) trunk build --cargo-profile web-fast --features host-lock ;;
+  "") trunk build --release --locked --features host-lock ;;
+  --fast) trunk build --cargo-profile web-fast --locked --features host-lock ;;
   *) echo "usage: $0 [--fast]" >&2; exit 2 ;;
 esac
 # OFL-1.1 §2: the license travels with the embedded font.
