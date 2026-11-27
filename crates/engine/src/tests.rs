@@ -9133,10 +9133,10 @@ fn sync_text_looks_converge_while_korean_is_set_with_the_fallback_font() {
     }
 }
 
-/// A page whose second line is drawn half transparent (`gs`) under a clip, the first one plain.
+/// A page whose second line is drawn half transparent (`gs`) with a stroke colour set right before it, outside any `q`/`Q`.
 fn transparent_fixture() -> Vec<u8> {
-    let body = "BT /F1 12 Tf 20 250 Td (plain line) Tj ET q 20 100 300 60 re W n /GS1 gs 0 0 1 RG BT /F1 12 Tf 20 120 Td (faded line) Tj ET Q";
-    text_fixture_res("/F1 3 0 R", "/ExtGState << /GS1 << /ca 0.5 /CA 0.5 >> >>", body, &[])
+    let body = "BT /F1 12 Tf 20 250 Td (plain line) Tj ET /GS1 gs 0 0 1 RG BT /F1 12 Tf 20 120 Td (faded line) Tj ET /GS0 gs 0 0 0 RG BT /F1 12 Tf 20 20 Td (tail line) Tj ET";
+    text_fixture_res("/F1 3 0 R", "/ExtGState << /GS1 << /ca 0.5 /CA 0.5 >> /GS0 << /ca 1 /CA 1 >> >>", body, &[])
 }
 
 /// What the page's streams hold, joined (to see which graphics state the lines are drawn under).
@@ -9183,13 +9183,18 @@ fn sync_keeps_the_graphics_state_of_a_line_through_edit_and_undo() {
 
     let mut rig = Rig::new(2, &bytes);
     let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    // First the line is emptied and brought back by undo, so the receiver holds it as written from the run, not as the file had it.
+    rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line, text: String::new() }).unwrap();
+    rig.settle();
+    rig.peers[0].s.undo(i0).unwrap();
+    rig.settle();
     rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line, text: "changed".into() }).unwrap();
     rig.settle();
     for (who, p) in rig.peers.iter().enumerate() {
         assert_eq!(page_look_of(&p.s, p.id), alone_edited.0, "peer {who} after the edit");
         assert!(shown(&p.s, p.id, 0).rgba == alone_edited.2, "peer {who}: the edited page is not drawn as the single editor draws it");
         let ops = page_ops(&p.s, p.id);
-        assert!(ops.contains("/GS1 gs") && ops.contains("0 0 1 RG") && ops.contains(" W"), "peer {who} lost the state: {ops}");
+        assert!(ops.contains("/GS1 gs") && ops.contains("0 0 1 RG"), "peer {who} lost the state: {ops}");
     }
     rig.peers[0].s.undo(i0).unwrap();
     rig.settle();
@@ -9216,6 +9221,12 @@ fn sync_keeps_the_graphics_state_of_a_paragraph_that_grows_and_is_undone() {
 
     let mut rig = Rig::new(2, &bytes);
     let i0 = rig.peers[0].id;
+    // As above: the receiver first holds the paragraph as rewritten from the run.
+    let line = page_look_of(&rig.peers[0].s, i0).iter().position(|l| l.starts_with("faded line")).unwrap();
+    rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line, text: String::new() }).unwrap();
+    rig.settle();
+    rig.peers[0].s.undo(i0).unwrap();
+    rig.settle();
     rig.peers[0].s.apply(i0, Edit::EditTextBlock { page: 0, block, text: long.into(), style: Default::default() }).unwrap();
     rig.settle();
     for (who, p) in rig.peers.iter().enumerate() {
