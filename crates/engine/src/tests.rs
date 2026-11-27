@@ -8599,36 +8599,48 @@ fn look_at(s: &Session, id: DocId) -> Vec<String> {
 
 const LONG_PARA: &str = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen";
 
-/// The room's saved copy carries the line ids, so a copy opened from it names its lines as the room does;
-/// a file the user saves or exports does not carry them.
+/// The meta that goes with the room's saved copy names the lines, so a copy opened with it names them as the
+/// room does; the file itself has nothing of it, and without the meta the copy counts from 1.
 #[test]
-fn the_rooms_saved_copy_carries_line_ids_and_a_users_export_does_not() {
+fn a_copy_opened_with_the_rooms_meta_names_its_lines_as_the_room_does() {
     let mut rig = Rig::new(2, &text_fixture());
     let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
     rig.peers[0].s.apply(i0, Edit::EditTextBlock { page: 0, block: 0, text: LONG_PARA.into(), style: Default::default() }).unwrap();
     rig.send(0);
     rig.settle();
-    assert!(!contains(&rig.peers[1].s.save_bytes(i1).unwrap(), b"PpmLines"), "an export has no line ids");
-    let copy = rig.peers[1].s.sync_room_copy(i1, false).unwrap();
-    assert!(contains(&copy, b"PpmLines"), "the room's copy has them");
-    assert!(!contains(&rig.peers[1].s.save_bytes(i1).unwrap(), b"PpmLines"), "making the copy does not put them into the document");
-    // A late joiner opens the copy and follows the lines by the same ids.
+    let copy = rig.peers[1].s.save_bytes(i1).unwrap();
+    assert!(!contains(&copy, b"PpmLines"), "the file carries no line ids");
+    let meta = rig.peers[1].s.sync_meta(i1).expect("the page's lines are not named by place any more");
+    assert!(rig.peers[0].s.sync_meta(i0).is_some());
+    // A late joiner opens the copy with the meta and follows the lines by the same ids.
     let mut late = Session::new().with_clock(|| 1_700_000_000);
     let lid = late.open("p.pdf", None, copy.clone(), None).unwrap();
-    late.sync_keys_start_at(lid, FIRST_LEASED_ID + 9000).unwrap();
+    late.sync_keys_start_meta(lid, FIRST_LEASED_ID + 9000, Some(&meta)).unwrap();
     assert_eq!(look_at(&late, lid), page_text(&rig.peers[0]));
+    // Another one without it names them by place: a step aimed at the room's id finds nothing.
+    let mut blind = Session::new().with_clock(|| 1_700_000_000);
+    let bid = blind.open("p.pdf", None, copy.clone(), None).unwrap();
+    blind.sync_keys_start_at(bid, FIRST_LEASED_ID + 9500).unwrap();
     rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line: 2, text: "EDITED".into() }).unwrap();
     let ops = rig.peers[0].s.take_sync_ops(i0);
     assert!(!ops.is_empty());
+    assert!(blind.sync_apply(bid, &ops).is_err());
     late.sync_apply(lid, &ops).unwrap();
     assert_eq!(look_at(&late, lid), page_text(&rig.peers[0]));
-    // What the joiner saves has none of it, in no revision of the file.
+    // What the joiner saves has none of it either.
     assert!(!contains(&late.save_bytes(lid).unwrap(), b"PpmLines"));
+    // A meta made for other text is left out: the page counts from 1.
+    let mut other = Session::new().with_clock(|| 1_700_000_000);
+    let oid = other.open("p.pdf", None, Arc::new(text_fixture()), None).unwrap();
+    other.sync_keys_start_meta(oid, FIRST_LEASED_ID + 9700, Some(&meta)).unwrap();
+    assert!(other.sync_meta(oid).is_none());
+    other.sync_keys_start_meta(oid, FIRST_LEASED_ID + 9700, Some("not json")).unwrap();
 }
 
-/// A signed file's room copy is the plain save (line ids would be a change after the signature): still valid.
+/// A signed file's lines are named by the meta, not by anything in the file: the file stays valid and a late
+/// joiner still follows a remote line edit.
 #[test]
-fn a_signed_rooms_copy_stays_valid_and_has_no_line_ids() {
+fn a_signed_file_and_its_meta_let_a_late_joiner_follow_a_line_edit() {
     let p12 = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../sign/tests/data/ec-p256.p12")).unwrap();
     let digital_id = sign::pkcs12::open(&p12, "test").unwrap();
     let mut s = Session::new().with_clock(|| 1_800_000_000);
@@ -8638,37 +8650,25 @@ fn a_signed_rooms_copy_stays_valid_and_has_no_line_ids() {
     let ops = s.take_sync_ops(id);
     assert!(ops.iter().any(|o| matches!(o, SyncOp::Text(_))));
     let signed = s.sign(id, &digital_id, SignOptions { page: 0, rect: Some([20.0, 20.0, 180.0, 60.0]), ..SignOptions::default() }).unwrap();
-    s.mark_signed(id, signed, None).unwrap();
+    s.mark_signed(id, signed.clone(), None).unwrap();
     s.set_trusted_certificates(vec![digital_id.certificate.clone()]);
-    let copy = s.sync_room_copy(id, false).unwrap();
-    assert!(!contains(&copy, b"PpmLines"));
+    assert!(s.sync_take_rewrite(id).is_some());
+    // The host saves the file as it is and the meta, and every side (this one too) tracks the copy again.
+    let meta = s.sync_meta(id).expect("the lines have new ids");
+    s.sync_keys_start_meta(id, FIRST_LEASED_ID + 500, Some(&meta)).unwrap();
     let mut u = Session::new().with_clock(|| 1_800_000_000);
     u.set_trusted_certificates(vec![digital_id.certificate.clone()]);
-    let uid = u.open("room.pdf", None, copy.clone(), None).unwrap();
+    let uid = u.open("room.pdf", None, signed.clone(), None).unwrap();
     assert_eq!(u.get(uid).unwrap().signatures[0].status, SignatureStatus::Valid);
-    // Opening it for editing keeps the file valid when saved again.
-    u.sync_keys_start(uid).unwrap();
-    assert_eq!(u.get(uid).unwrap().signatures[0].status, SignatureStatus::Valid);
-}
-
-/// The line ids add no PDF/A finding.
-#[test]
-fn the_rooms_copy_of_a_pdfa_file_has_the_same_pdfa_findings() {
-    let mut s = Session::new().with_clock(|| 1_700_000_000);
-    let id = s.open("a.pdf", None, Arc::new(text_fixture()), None).unwrap();
-    s.apply(id, Edit::ConvertPdfA { level: pdfcraft_preflight::Level::A2b }).unwrap();
-    s.sync_keys_start(id).unwrap();
-    s.apply(id, Edit::EditTextBlock { page: 0, block: 0, text: LONG_PARA.into(), style: Default::default() }).unwrap();
-    let _ = s.take_sync_ops(id);
-    let plain = s.save_bytes(id).unwrap();
-    let copy = s.sync_room_copy(id, false).unwrap();
-    assert!(contains(&copy, b"PpmLines"));
-    let findings = |bytes: Arc<Vec<u8>>| {
-        let mut t = Session::new().with_clock(|| 1_700_000_000);
-        let tid = t.open("x.pdf", None, bytes, None).unwrap();
-        t.get(tid).unwrap().pdfa_verify(pdfcraft_preflight::Level::A2b).len()
-    };
-    assert_eq!(findings(copy), findings(plain));
+    u.sync_keys_start_meta(uid, FIRST_LEASED_ID + 9000, Some(&meta)).unwrap();
+    assert_eq!(u.get(uid).unwrap().signatures[0].status, SignatureStatus::Valid, "tracking changes nothing in the file");
+    assert_eq!(look_at(&u, uid), look_at(&s, id));
+    // A line edit on a line the room named after the paragraph write reaches the late joiner by its id.
+    s.apply(id, Edit::EditTextLine { page: 0, line: 2, text: "EDITED".into() }).unwrap();
+    let ops = s.take_sync_ops(id);
+    assert!(!ops.is_empty());
+    u.sync_apply(uid, &ops).unwrap();
+    assert_eq!(look_at(&u, uid), look_at(&s, id));
 }
 
 /// An edit that rewrites the whole document is not told as steps: it is reported once, nothing more is handed
@@ -8688,8 +8688,9 @@ fn a_document_rewriting_edit_is_reported_once_and_the_rooms_copy_holds_the_resul
     assert!(rig.peers[0].s.take_sync_ops(i0).is_empty(), "nothing is handed out until the copy is tracked again");
     // The others open the saved copy and carry on from it.
     let copy = rig.peers[0].s.save_bytes(i0).unwrap();
+    let meta = rig.peers[0].s.sync_meta(i0);
     rig.peers[1].s.reload(i1, copy).unwrap();
-    rig.peers[1].s.sync_keys_start_at(i1, FIRST_LEASED_ID + 1000).unwrap();
+    rig.peers[1].s.sync_keys_start_meta(i1, FIRST_LEASED_ID + 1000, meta.as_deref()).unwrap();
     assert_eq!(page_text(&rig.peers[1])[..2], ["BEFORE".to_string(), "AFTER".to_string()]);
     assert!(rig.peers[1].s.sync_take_rewrite(i1).is_none());
     // Undoing the rewrite is a rewrite too.

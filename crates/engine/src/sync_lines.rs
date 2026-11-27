@@ -500,65 +500,44 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
     Ok(done)
 }
 
-const LINES_KEY: &[u8] = b"PpmLines";
-const LINES_SUM: &[u8] = b"PpmLinesH";
-
-/// A short fingerprint of a page's line texts: the saved ids only apply to the text they were saved with.
+/// A short fingerprint of a page's line texts: the ids only apply to the text they were made for.
 fn texts_sum(texts: &[String]) -> String {
     crate::sync_keys::blob_hash(texts.join("\n").as_bytes())[..32].to_string()
 }
 
-/// Write the line ids of every followed page whose ids are not the default (position + 1) into the page
-/// dictionaries of `cos`, a copy made for the room's saved file. They are never written into the working
-/// document, so a file the user saves or exports does not have them.
-pub(crate) fn write_ids(cos: &mut pdfcraft_cos::Document, st: &KeySync) {
-    for (pi, page) in pdfcraft_model::pages(cos).iter().enumerate() {
-        let Some(Some(pid)) = page_ids(cos, &st.base_ids).get(pi).copied() else { continue };
-        let Some(t) = st.lines.get(&pid) else { continue };
+/// The ids of the lines of every followed page whose ids are not the default (position + 1), as the meta that
+/// goes with the room's saved copy: whoever opens that copy names the lines as the room does. The ids are
+/// decimal strings (a number would lose its low bits in a host that reads JSON into doubles). `None` when
+/// every page still has the default ids.
+pub(crate) fn meta_of(st: &KeySync) -> Option<String> {
+    let mut pages = serde_json::Map::new();
+    for (pid, t) in &st.lines {
         if t.ids.iter().enumerate().all(|(k, id)| *id == k as u64 + 1) {
             continue;
         }
-        // Ids with the top bit set go as the same bits read as a signed number.
-        let ids: Vec<pdfcraft_cos::Object> = t.ids.iter().map(|id| pdfcraft_cos::Object::Int(*id as i64)).collect();
-        let sum = texts_sum(&t.texts);
-        let _ = cos.update_dict(page.obj, |d| {
-            d.set(LINES_KEY.to_vec(), pdfcraft_cos::Object::Array(ids));
-            d.set(LINES_SUM.to_vec(), pdfcraft_cos::PdfString::text(&sum));
-        });
+        let ids: Vec<serde_json::Value> = t.ids.iter().map(|id| serde_json::Value::String(id.to_string())).collect();
+        pages.insert(pid.to_string(), serde_json::json!({ "sum": texts_sum(&t.texts), "ids": ids }));
     }
+    if pages.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({ "v": 1, "lines": pages }).to_string())
 }
 
-/// Take the line ids out of the page dictionaries of a room's saved file (they stay out of the working
-/// document) and return those that still fit the page's text.
-pub(crate) fn read_ids(cos: &mut pdfcraft_cos::Document, base: &BTreeMap<pdfcraft_cos::ObjRef, u64>, signed: bool) -> BTreeMap<u64, PageLines> {
+/// The line ids a room's meta holds that still fit the page's text (the ones saved for another text, or a
+/// meta that does not read, are left out: those pages count from 1).
+pub(crate) fn lines_from_meta(cos: &pdfcraft_cos::Document, base: &BTreeMap<pdfcraft_cos::ObjRef, u64>, meta: &str) -> BTreeMap<u64, PageLines> {
     let mut out = BTreeMap::new();
-    let mut found = false;
-    for (pi, page) in pdfcraft_model::pages(cos).iter().enumerate() {
-        if page.dict.get(LINES_KEY).is_none() {
-            continue;
-        }
-        found = true;
-        let ids: Vec<u64> = page
-            .dict
-            .get(LINES_KEY)
-            .and_then(|o| cos.resolve(o).as_array().map(|a| a.iter().filter_map(|x| cos.resolve(x).as_int()).map(|n| n as u64).collect()))
-            .unwrap_or_default();
-        let sum = page.dict.get(LINES_SUM).and_then(|o| cos.resolve(o).as_string().map(|s| s.to_text()));
-        if let (Some(pid), Some(r)) = (page_ids(cos, base).get(pi).copied().flatten(), read_page(cos, pi))
-            && ids.len() == r.texts.len()
-            && sum.as_deref() == Some(texts_sum(&r.texts).as_str())
-        {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(meta) else { return out };
+    let Some(pages) = v.get("lines").and_then(|l| l.as_object()) else { return out };
+    for (pi, _) in pdfcraft_model::pages(cos).iter().enumerate() {
+        let Some(pid) = page_ids(cos, base).get(pi).copied().flatten() else { continue };
+        let Some(entry) = pages.get(&pid.to_string()) else { continue };
+        let ids: Option<Vec<u64>> = entry.get("ids").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()?.parse().ok()).collect());
+        let (Some(ids), Some(r)) = (ids, read_page(cos, pi)) else { continue };
+        if ids.len() == r.texts.len() && entry.get("sum").and_then(|x| x.as_str()) == Some(texts_sum(&r.texts).as_str()) {
             out.insert(pid, PageLines { ids, texts: r.texts, blocks: r.blocks, pos: r.pos });
         }
-        let _ = cos.update_dict(page.obj, |d| {
-            d.remove(LINES_KEY);
-            d.remove(LINES_SUM);
-        });
-    }
-    // The copy the user saves must not carry the key anywhere in its bytes: a full rewrite drops the old
-    // revision that holds it (a signed file cannot be rewritten; its earlier revision stays as it is).
-    if found && !signed {
-        cos.require_full_save();
     }
     out
 }

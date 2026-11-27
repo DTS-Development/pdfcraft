@@ -288,15 +288,26 @@ impl Session {
 
     /// [`Self::sync_keys_start`] with the first id the server leased for pages made here.
     pub fn sync_keys_start_at(&mut self, id: DocId, first_id: u64) -> Result<(), EditError> {
+        self.sync_keys_start_meta(id, first_id, None)
+    }
+
+    /// The meta that goes with this side's saved copy ([`Self::save_bytes`]): the ids of the text lines
+    /// (nothing in the file carries them, so a signed file stays as it is). `None` when there is nothing to
+    /// tell: everything is still named by its place. Whoever opens that copy passes it to
+    /// [`Self::sync_keys_start_meta`]; none means the copy is the first document and counts from 1.
+    pub fn sync_meta(&self, id: DocId) -> Option<String> {
+        crate::sync_lines::meta_of(self.get(id)?.keysync.as_ref()?)
+    }
+
+    /// [`Self::sync_keys_start_at`] for a copy the room saved: `meta` is what [`Self::sync_meta`] gave then.
+    pub fn sync_keys_start_meta(&mut self, id: DocId, first_id: u64, meta: Option<&str>) -> Result<(), EditError> {
         let doc = self.doc_mut(id)?;
-        let signed = doc.is_signed();
         let editor = doc.editor.as_mut().ok_or_else(|| EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default()))?;
-        // A room's saved copy carries the ids of the text lines: they come out of the document and into the
-        // tracking (only where the page's text is still the one they were saved with).
+        // The room's meta names the text lines (only where the page's text is still the one it was made for).
         let pages0 = pdfcraft_model::pages(&editor.cos);
         let base0: BTreeMap<_, _> =
             pages0.iter().enumerate().map(|(i, p)| (p.obj, page_id(&editor.cos, p, &BTreeMap::new()).unwrap_or(i as u64 + 1))).collect();
-        let lines = crate::sync_lines::read_ids(&mut editor.cos, &base0, signed);
+        let lines = meta.map(|m| crate::sync_lines::lines_from_meta(&editor.cos, &base0, m)).unwrap_or_default();
         let pages = pdfcraft_model::pages(&editor.cos);
         // A file that already carries ids (a saved copy of a session) keeps them; the rest count from 1.
         let base_ids: BTreeMap<_, _> =
@@ -333,7 +344,7 @@ impl Session {
     }
 
     /// Why the whole document was rewritten here (once): the others cannot follow it as steps. The host
-    /// saves the room's copy ([`Self::sync_room_copy`]) as the new saved copy and every side opens it again
+    /// saves the copy ([`Self::save_bytes`] with [`Self::sync_meta`]) as the new saved copy and every side opens it again
     /// (`client.reset`); steps taken before the edit were already handed out. Nothing is handed out
     /// by [`Self::take_sync_ops`] from now on, until [`Self::sync_keys_start`] tracks the new copy.
     pub fn sync_take_rewrite(&mut self, id: DocId) -> Option<String> {
