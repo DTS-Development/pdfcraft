@@ -8512,11 +8512,16 @@ fn text_fixture_body(body: &str) -> Vec<u8> {
 
 /// A one-page file: `fonts` is the page's font dictionary (F1 is object 3, Helvetica), `extra` the objects 6 and on.
 fn text_fixture_with(fonts: &str, body: &str, extra: &[&str]) -> Vec<u8> {
+    text_fixture_res(fonts, "", body, extra)
+}
+
+/// [`text_fixture_with`] with more entries (`more`, e.g. `/ExtGState << ... >>`) in the page's resources.
+fn text_fixture_res(fonts: &str, more: &str, body: &str, extra: &[&str]) -> Vec<u8> {
     let height = if extra.is_empty() { 300 } else { 1000 };
     let mut objs: Vec<Vec<u8>> = vec![b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()];
     objs.push(format!("<< /Type /Pages /Kids [4 0 R] /Count 1 /MediaBox [0 0 400 {height}] >>").into_bytes());
     objs.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec());
-    objs.push(format!("<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Resources << /Font << {fonts} >> >> >>").into_bytes());
+    objs.push(format!("<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Resources << /Font << {fonts} >> {more} >> >>").into_bytes());
     objs.push(format!("<< /Length {} >>\nstream\n{body}\nendstream", body.len()).into_bytes());
     objs.extend(extra.iter().map(|o| o.as_bytes().to_vec()));
     let mut out = b"%PDF-1.7\n".to_vec();
@@ -8956,6 +8961,11 @@ fn sync_text_looks_converge_with_korean_text_in_a_font_the_file_does_not_hold() 
 }
 
 fn text_fuzz_on(look: bool, fixture: &dyn Fn() -> Vec<u8>, rounds: usize) {
+    text_fuzz_words(look, fixture, rounds, false)
+}
+
+/// [`text_fuzz_on`]; `korean`: half of the texts the editors write are Hangul (needs a build with the fallback font).
+fn text_fuzz_words(look: bool, fixture: &dyn Fn() -> Vec<u8>, rounds: usize, korean: bool) {
     let mut rnd = rnd_with(0x3c6e_f372_fe94_f82b);
     let mut broken = 0;
     for round in 0..rounds {
@@ -8968,13 +8978,13 @@ fn text_fuzz_on(look: bool, fixture: &dyn Fn() -> Vec<u8>, rounds: usize) {
             let s = &mut rig.peers[who].s;
             match rnd(9) {
                 0 | 1 => {
-                    let (line, text) = (rnd(n) as usize, format!("l{}", rnd(50)));
+                    let (line, text) = (rnd(n) as usize, if korean && rnd(2) == 0 { format!("한글{}", rnd(50)) } else { format!("l{}", rnd(50)) });
                     trace.push(format!("{who} line {line} {text}"));
                     let _ = s.apply(id, Edit::EditTextLine { page: 0, line, text });
                 }
                 2 => {
                     let words = 1 + rnd(16);
-                    let text = (0..words).map(|k| format!("w{}x{}", rnd(9), k)).collect::<Vec<_>>().join(" ");
+                    let text = (0..words).map(|k| if korean && rnd(2) == 0 { format!("한글{}", rnd(9)) } else { format!("w{}x{}", rnd(9), k) }).collect::<Vec<_>>().join(" ");
                     let blocks = pdfcraft_edit::text_blocks(&s.docs.iter().find(|d| d.id == id).unwrap().editor.as_ref().unwrap().cos, 0).map(|b| b.len()).unwrap_or(1).max(1);
                     let block = rnd(blocks as u64) as usize;
                     trace.push(format!("{who} block {block} {text}"));
@@ -9084,4 +9094,213 @@ fn lines_of_a_run_a_multi_paragraph_write_made_are_edited_by_two_sides_at_once()
     assert_eq!(a[1], "MIDDLE", "{a:?}");
     assert_eq!(a[2], "OTHER", "{a:?}");
     assert_eq!(page_look(&rig.peers[0]), page_look(&rig.peers[1]));
+}
+
+/// Whether this build can set Korean text in a file that has no Korean font (the official builds carry a fallback font;
+/// one built without says so). The synced editor must behave as the single editor does.
+fn korean_can_be_set() -> bool {
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("p.pdf", None, Arc::new(rich_fixture(32 | 64)), None).unwrap();
+    let line = page_look_of(&s, id).iter().position(|l| l.starts_with("beta six")).unwrap();
+    s.apply(id, Edit::EditTextLine { page: 0, line, text: "한글 편집".into() }).is_ok()
+}
+
+fn page_look_of(s: &Session, id: DocId) -> Vec<String> {
+    let d = s.docs.iter().find(|d| d.id == id).unwrap();
+    pdfcraft_edit::text_lines(&d.editor.as_ref().unwrap().cos, 0).unwrap().into_iter().map(|l| format!("{} | {}", l.text, l.base_font)).collect()
+}
+
+/// Korean text set in a file that has no Korean font: with the fallback font, every side draws the same lines
+/// with no reset (the fallback travels as the author's choice); without it, the synced editor refuses as the single one does.
+#[test]
+fn sync_text_looks_converge_while_korean_is_set_with_the_fallback_font() {
+    if korean_can_be_set() {
+        text_fuzz_words(true, &|| rich_fixture(32 | 64), 300, true);
+    } else {
+        let mut rig = Rig::new(2, &rich_fixture(32 | 64));
+        let id = rig.peers[0].id;
+        let line = page_look(&rig.peers[0]).iter().position(|l| l.starts_with("beta six")).unwrap();
+        let before = page_look(&rig.peers[0]);
+        let err = rig.peers[0].s.apply(id, Edit::EditTextLine { page: 0, line, text: "한글 편집".into() }).unwrap_err().to_string();
+        let mut single = Session::new().with_clock(|| 1_700_000_000);
+        let sid = single.open("p.pdf", None, Arc::new(rich_fixture(32 | 64)), None).unwrap();
+        let alone = single.apply(sid, Edit::EditTextLine { page: 0, line, text: "한글 편집".into() }).unwrap_err().to_string();
+        assert_eq!(err, alone, "the synced editor refuses as the single one does");
+        rig.settle();
+        assert!(!rig.broken, "{}", rig.why);
+        assert_eq!(page_look(&rig.peers[0]), before, "a refused edit changes nothing");
+        assert_eq!(page_look(&rig.peers[0]), page_look(&rig.peers[1]));
+    }
+}
+
+/// A page whose second line is drawn half transparent (`gs`) under a clip, the first one plain.
+fn transparent_fixture() -> Vec<u8> {
+    let body = "BT /F1 12 Tf 20 250 Td (plain line) Tj ET q 20 100 300 60 re W n /GS1 gs 0 0 1 RG BT /F1 12 Tf 20 120 Td (faded line) Tj ET Q";
+    text_fixture_res("/F1 3 0 R", "/ExtGState << /GS1 << /ca 0.5 /CA 0.5 >> >>", body, &[])
+}
+
+/// What the page's streams hold, joined (to see which graphics state the lines are drawn under).
+fn page_ops(s: &Session, id: DocId) -> String {
+    let d = s.docs.iter().find(|d| d.id == id).unwrap();
+    let cos = &d.editor.as_ref().unwrap().cos;
+    let page = &pdfcraft_model::pages(cos)[0];
+    let list: Vec<pdfcraft_cos::Object> = match page.dict.get(b"Contents").map(|c| cos.resolve(c)) {
+        Some(c) => match &*c {
+            pdfcraft_cos::Object::Array(a) => a.clone(),
+            _ => vec![page.dict.get(b"Contents").unwrap().clone()],
+        },
+        None => Vec::new(),
+    };
+    list.iter()
+        .filter_map(|o| match &*cos.resolve(o) {
+            pdfcraft_cos::Object::Stream(st) => st.decoded().ok(),
+            _ => None,
+        })
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A line drawn under transparency, a clip and a stroke colour keeps them when it is edited and when the edit is undone,
+/// on the side that edits and on the side that receives, exactly as the single editor leaves it.
+#[test]
+fn sync_keeps_the_graphics_state_of_a_line_through_edit_and_undo() {
+    let bytes = transparent_fixture();
+    let mut alone = Session::new().with_clock(|| 1_700_000_000);
+    let sid = alone.open("p.pdf", None, Arc::new(bytes.clone()), None).unwrap();
+    let line = page_look_of(&alone, sid).iter().position(|l| l.starts_with("faded line")).unwrap();
+    alone.apply(sid, Edit::EditTextLine { page: 0, line, text: "changed".into() }).unwrap();
+    let alone_edited = (page_look_of(&alone, sid), page_ops(&alone, sid), shown(&alone, sid, 0).rgba);
+    assert!(alone_edited.1.contains("/GS1 gs"), "the single editor keeps the state: {}", alone_edited.1);
+    alone.undo(sid).unwrap();
+    let alone_undone = (page_look_of(&alone, sid), shown(&alone, sid, 0).rgba);
+    assert_ne!(alone_edited.2, alone_undone.1, "the edit changes the picture");
+    // The picture tells transparency from none: the same page with the `gs` left out draws the faded line darker.
+    let opaque = String::from_utf8(bytes.clone()).unwrap().replace("/GS1 gs 0 0 1 RG", "0 0 1 RG");
+    let mut plain = Session::new().with_clock(|| 1_700_000_000);
+    let pid = plain.open("p.pdf", None, Arc::new(opaque.into_bytes()), None).unwrap();
+    assert!(shown(&plain, pid, 0).rgba != alone_undone.1, "the fixture's transparency is visible");
+
+    let mut rig = Rig::new(2, &bytes);
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line, text: "changed".into() }).unwrap();
+    rig.settle();
+    for (who, p) in rig.peers.iter().enumerate() {
+        assert_eq!(page_look_of(&p.s, p.id), alone_edited.0, "peer {who} after the edit");
+        assert!(shown(&p.s, p.id, 0).rgba == alone_edited.2, "peer {who}: the edited page is not drawn as the single editor draws it");
+        let ops = page_ops(&p.s, p.id);
+        assert!(ops.contains("/GS1 gs") && ops.contains("0 0 1 RG") && ops.contains(" W"), "peer {who} lost the state: {ops}");
+    }
+    rig.peers[0].s.undo(i0).unwrap();
+    rig.settle();
+    for (who, p) in rig.peers.iter().enumerate() {
+        assert_eq!(page_look_of(&p.s, p.id), alone_undone.0, "peer {who} after the undo");
+        assert!(shown(&p.s, p.id, 0).rgba == alone_undone.1, "peer {who}: the undone page is not drawn as the single editor draws it: {}", page_ops(&p.s, p.id));
+    }
+    assert!(!rig.broken, "{}", rig.why);
+    let _ = i1;
+}
+
+/// A paragraph under transparency that is set again, longer (more rows than it had), and then undone: same drawing as alone.
+#[test]
+fn sync_keeps_the_graphics_state_of_a_paragraph_that_grows_and_is_undone() {
+    let bytes = transparent_fixture();
+    let long = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen";
+    let mut alone = Session::new().with_clock(|| 1_700_000_000);
+    let sid = alone.open("p.pdf", None, Arc::new(bytes.clone()), None).unwrap();
+    let block = alone.get(sid).unwrap().text_blocks(0).iter().position(|b| b.text.starts_with("faded")).unwrap();
+    alone.apply(sid, Edit::EditTextBlock { page: 0, block, text: long.into(), style: Default::default() }).unwrap();
+    let grown = (page_look_of(&alone, sid), shown(&alone, sid, 0).rgba);
+    alone.undo(sid).unwrap();
+    let undone = shown(&alone, sid, 0).rgba;
+
+    let mut rig = Rig::new(2, &bytes);
+    let i0 = rig.peers[0].id;
+    rig.peers[0].s.apply(i0, Edit::EditTextBlock { page: 0, block, text: long.into(), style: Default::default() }).unwrap();
+    rig.settle();
+    for (who, p) in rig.peers.iter().enumerate() {
+        assert_eq!(page_look_of(&p.s, p.id), grown.0, "peer {who} after the edit");
+        assert!(shown(&p.s, p.id, 0).rgba == grown.1, "peer {who}: the grown paragraph is not drawn as alone: {}", page_ops(&p.s, p.id));
+    }
+    rig.peers[0].s.undo(i0).unwrap();
+    rig.settle();
+    for (who, p) in rig.peers.iter().enumerate() {
+        assert!(shown(&p.s, p.id, 0).rgba == undone, "peer {who}: the undone paragraph is not drawn as alone: {}", page_ops(&p.s, p.id));
+    }
+    assert!(!rig.broken, "{}", rig.why);
+}
+
+/// A line under transparency that is emptied and then brought back by undo: drawn as alone, on the receiving side too.
+#[test]
+fn sync_keeps_the_graphics_state_of_a_line_that_is_emptied_and_undone() {
+    let bytes = transparent_fixture();
+    let mut alone = Session::new().with_clock(|| 1_700_000_000);
+    let sid = alone.open("p.pdf", None, Arc::new(bytes.clone()), None).unwrap();
+    let line = page_look_of(&alone, sid).iter().position(|l| l.starts_with("faded line")).unwrap();
+    let start = shown(&alone, sid, 0).rgba;
+    let mut rig = Rig::new(2, &bytes);
+    let i0 = rig.peers[0].id;
+    rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line, text: String::new() }).unwrap();
+    rig.settle();
+    let emptied = page_look_of(&rig.peers[1].s, rig.peers[1].id);
+    assert_eq!(emptied, page_look_of(&rig.peers[0].s, i0));
+    rig.peers[0].s.undo(i0).unwrap();
+    rig.settle();
+    for (who, p) in rig.peers.iter().enumerate() {
+        assert_eq!(page_look_of(&p.s, p.id), page_look_of(&alone, sid), "peer {who} after the undo");
+        assert!(shown(&p.s, p.id, 0).rgba == start, "peer {who}: the brought-back line is not drawn as the file draws it: {}", page_ops(&p.s, p.id));
+    }
+    assert!(!rig.broken, "{}", rig.why);
+}
+
+/// A document of `pages` text pages with `lines` lines each (to time what a request-time shadow copy costs).
+fn big_text_fixture(pages: usize, lines: usize) -> Vec<u8> {
+    let mut objs: Vec<Vec<u8>> = vec![b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()];
+    let kids: String = (0..pages).map(|i| format!("{} 0 R ", 4 + i * 2)).collect();
+    objs.push(format!("<< /Type /Pages /Kids [{kids}] /Count {pages} /MediaBox [0 0 600 800] >>").into_bytes());
+    objs.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec());
+    for p in 0..pages {
+        let body: String = (0..lines).map(|l| format!("BT /F1 11 Tf 40 {} Td (page {p} line {l} the quick brown fox jumps over the lazy dog) Tj ET\n", 780 - l * 17)).collect();
+        objs.push(format!("<< /Type /Page /Parent 2 0 R /Contents {} 0 R /Resources << /Font << /F1 3 0 R >> >> >>", 5 + p * 2).into_bytes());
+        objs.push(format!("<< /Length {} >>\nstream\n{body}\nendstream", body.len()).into_bytes());
+    }
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(o);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    out
+}
+
+/// Timing, not a check: what building the confirmed copy for a save request costs on a large document
+/// (open the last saved copy with its ids, apply one confirmed change, write the bytes). Run with `--ignored --nocapture`.
+#[test]
+#[ignore]
+fn time_the_request_time_shadow_copy_on_a_large_document() {
+    for (pages, lines) in [(100, 40), (400, 40), (1000, 40)] {
+        let bytes = big_text_fixture(pages, lines);
+        let t = std::time::Instant::now();
+        let mut rig = Rig::new(2, &bytes);
+        let open = t.elapsed();
+        let i0 = rig.peers[0].id;
+        let t = std::time::Instant::now();
+        rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line: 3, text: "changed".into() }).unwrap();
+        let edit = t.elapsed();
+        let t = std::time::Instant::now();
+        rig.settle();
+        let settle = t.elapsed();
+        let t = std::time::Instant::now();
+        let saved = rig.peers[1].s.save_bytes(rig.peers[1].id).unwrap();
+        let save = t.elapsed();
+        eprintln!("TIMING {pages} pages x {lines} lines ({} KB): open+sync-start x2 {open:?}, one edit {edit:?}, delivered {settle:?}, save_bytes {save:?}", saved.len() / 1024);
+    }
 }

@@ -894,24 +894,36 @@ pub(super) fn place_runs(
     }
     let inverse = Matrix(o.ctm).invert().ok_or_else(|| EditError::Invalid("the lines are drawn in a space they cannot be edited in".into()))?;
     let n = pdfcraft_content::num;
-    let mut block_ops = vec![Op::new("q", vec![])];
+    // The runs are in page space: the block starts by undoing the space of the line it replaces, so each run is drawn as
+    // the author's page draws it, with its own graphics state (transparency, clip, stroke) and none of it leaking out.
+    let mut block_ops = vec![Op::new("q", vec![]), Op::new("cm", inverse.0.iter().map(|v| Object::Real(*v)).collect())];
+    let gs_names: Vec<Vec<u8>> = res.get(b"ExtGState").and_then(|r| doc.resolve(r).as_dict().cloned()).map(|d| d.iter().map(|(k, _)| k.clone()).collect()).unwrap_or_default();
     for run in rows.iter().flatten() {
         let font = names.get(&run.font).unwrap_or(&run.font);
         if !fonts.contains(font.as_bytes()) {
             return Err(EditError::Invalid(format!("the font {font} of a line is not on the page")));
         }
-        block_ops.push(Op::new("BT", vec![]));
+        block_ops.push(Op::new("q", vec![]));
+        let mut in_text = false;
         for op in &run.ops {
+            if op.is("gs") && op.name(0).is_some_and(|n| !gs_names.iter().any(|g| g == n)) {
+                return Err(EditError::Invalid("a line's graphics state is not on the page".into()));
+            }
+            // The text object opens at the first text operator; what comes before sets graphics state.
+            if !in_text && matches!(op.op.as_slice(), b"Tf" | b"Tc" | b"Tw" | b"Tz" | b"TL" | b"Ts" | b"Tr" | b"Tm" | b"Tj" | b"TJ") {
+                block_ops.push(Op::new("BT", vec![]));
+                in_text = true;
+            }
             if op.is("Tf") {
                 block_ops.push(Op::new("Tf", vec![Object::name(font), op.operands.get(1).cloned().unwrap_or_else(|| n(1.0))]));
-            } else if let (true, Some(tm)) = (op.is("Tm"), op.nums::<6>()) {
-                // The matrix is in page space; this block is drawn in the space of the line it replaces.
-                block_ops.push(Op::new("Tm", Matrix(tm).then(&inverse).0.iter().map(|v| Object::Real(*v)).collect()));
             } else {
                 block_ops.push(op.clone());
             }
         }
-        block_ops.push(Op::new("ET", vec![]));
+        if in_text {
+            block_ops.push(Op::new("ET", vec![]));
+        }
+        block_ops.push(Op::new("Q", vec![]));
     }
     block_ops.push(Op::new("Q", vec![]));
     let streams = content_streams(doc, &p.dict);

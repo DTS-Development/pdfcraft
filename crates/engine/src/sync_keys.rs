@@ -46,7 +46,7 @@ pub(crate) struct KeySync {
     pub(crate) stash: Vec<SyncOp>,
     /// Each page's `/Contents` entry as of the last look: a change of what the page draws besides its text is
     /// found by comparing the old and the new one (see [`pdfcraft_edit::contents_shape`]).
-    pub(crate) contents: BTreeMap<u64, pdfcraft_cos::Object>,
+    pub(crate) contents: BTreeMap<u64, (pdfcraft_cos::Object, Vec<u8>)>,
     /// Lines the user's text edits removed as copies of what they edited (page id, their ids): the next
     /// take tells them as deletions.
     pub(crate) dropped: Vec<(u64, Vec<u64>)>,
@@ -332,7 +332,8 @@ impl Session {
         let base_ids: BTreeMap<_, _> =
             pages.iter().enumerate().map(|(i, p)| (p.obj, page_id(&editor.cos, p, &BTreeMap::new()).unwrap_or(i as u64 + 1))).collect();
         let last_order: Vec<u64> = pages.iter().map(|p| base_ids[&p.obj]).collect();
-        let contents: BTreeMap<u64, pdfcraft_cos::Object> = pages.iter().filter_map(|p| Some((base_ids[&p.obj], p.dict.get(b"Contents")?.clone()))).collect();
+        // The entry and what it draws besides text, kept because the streams the entry names can be freed (and their numbers reused) by later edits.
+        let contents: BTreeMap<u64, (pdfcraft_cos::Object, Vec<u8>)> = pages.iter().filter_map(|p| { let c = p.dict.get(b"Contents")?.clone(); let shape = pdfcraft_edit::contents_shape(&editor.cos, &c); Some((base_ids[&p.obj], (c, shape))) }).collect();
         let last = read_keys(&editor.cos, &base_ids, doc.sync.is_none());
         let blobs = doc.keysync.take().map(|k| k.blobs).unwrap_or_default();
         doc.keysync = Some(KeySync {

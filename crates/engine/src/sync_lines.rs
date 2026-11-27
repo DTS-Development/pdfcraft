@@ -406,18 +406,21 @@ pub(crate) fn diff_text(st: &mut KeySync, cos: &pdfcraft_cos::Document) -> Vec<T
     let page_list = pdfcraft_model::pages(cos);
     let mut out = Vec::new();
     for (pi, pid) in ids.iter().enumerate().filter_map(|(i, p)| p.map(|p| (i, p))) {
-        // What the page draws besides its text cannot be told as steps: a change of it is a gap.
-        let entry = page_list.get(pi).and_then(|p| p.dict.get(b"Contents").cloned());
-        if let Some(new) = entry
-            && let Some(was) = st.contents.get(&pid)
-            && *was != new
-        {
-            if pdfcraft_edit::contents_shape(cos, was) != pdfcraft_edit::contents_shape(cos, &new) {
-                st.gap.get_or_insert(format!("page {} changed in more than its text lines", pi + 1));
+        // What the page draws besides its text cannot be told as steps: a change of it is a gap. The old shape is the one
+        // kept when the entry was last seen (the streams it named may be freed since).
+        if let Some(new) = page_list.get(pi).and_then(|p| p.dict.get(b"Contents").cloned()) {
+            match st.contents.get(&pid) {
+                Some((was, _)) if *was == new => {}
+                other => {
+                    let shape = pdfcraft_edit::contents_shape(cos, &new);
+                    if let Some((_, old_shape)) = other
+                        && *old_shape != shape
+                    {
+                        st.gap.get_or_insert(format!("page {} changed in more than its text lines", pi + 1));
+                    }
+                    st.contents.insert(pid, (new, shape));
+                }
             }
-            st.contents.insert(pid, new);
-        } else if let Some(new) = page_list.get(pi).and_then(|p| p.dict.get(b"Contents").cloned()) {
-            st.contents.entry(pid).or_insert(new);
         }
         let Some(mut old) = st.lines.get(&pid).cloned() else { continue };
         let gone: Vec<u64> = st.dropped.iter().filter(|(p, _)| *p == pid).flat_map(|(_, v)| v.iter().copied()).collect();

@@ -125,7 +125,8 @@ fn run_of(s: &Shown, ops: &[Op]) -> Option<Run> {
         _ => return None,
     };
     let state = TextState::of(&s.state);
-    let mut v = state.ops();
+    let mut v = s.state.gfx.clone();
+    v.extend(state.ops());
     if state.render_mode != 0 {
         v.push(Op::new("Tr", vec![Object::Int(state.render_mode)]));
     }
@@ -632,6 +633,9 @@ struct Ts {
     leading: f64,
     rise: f64,
     render_mode: i64,
+    /// The graphics state besides the text state that shows in how text looks: `gs`, stroke colour, line style and
+    /// the clip (as operators in page space), in the order they were set. Kept so a line written again looks the same.
+    gfx: Vec<Op>,
 }
 
 fn content_streams(doc: &Document, page: &Dict) -> Vec<(Object, Vec<u8>)> {
@@ -653,43 +657,51 @@ fn content_streams(doc: &Document, page: &Dict) -> Vec<(Object, Vec<u8>)> {
         .collect()
 }
 
-/// What a page's content draws besides its text, as bytes to compare: every operator outside text objects, except the
-/// ones that only set the state text is drawn in (a text edit leaves those between its text objects), `q`/`Q` and an
-/// identity `cm`.
-/// `contents` is a page's `/Contents` entry. Two contents that differ in this differ in more than their text.
+/// What a page's content draws besides its text, as bytes to compare: each painting operator (path painting, shading,
+/// image, form) with its path and the matrix it is drawn under. What only sets state (colours, `gs`, clips, `q`/`Q`, the
+/// text state a text edit leaves between its text objects) is not in it, so two contents that differ in this differ in
+/// more than their text: something was added, removed, replaced or moved. `contents` is a page's `/Contents` entry.
 pub fn contents_shape(doc: &Document, contents: &Object) -> Vec<u8> {
     let mut page = Dict::new();
     page.set(b"Contents".to_vec(), contents.clone());
     let streams = content_streams(doc, &page);
     let pieces = Pieces::join(&streams.iter().map(|(_, d)| d.as_slice()).collect::<Vec<_>>());
-    let mut inside = false;
-    let kept: Vec<Op> = pieces
-        .parse()
-        .ops
-        .into_iter()
-        .filter(|op| {
-            match op.op.as_slice() {
-                b"BT" => {
-                    inside = true;
-                    return false;
+    let (mut ctm, mut stack) = (Matrix::IDENTITY, Vec::<Matrix>::new());
+    let (mut path, mut kept) = (Vec::<Op>::new(), Vec::<u8>::new());
+    let mut out = |ctm: &Matrix, path: &mut Vec<Op>, op: &Op| {
+        kept.extend(format!("{:?}", ctm.0.map(|v| (v * 1e4).round() / 1e4)).as_bytes());
+        for p in path.drain(..) {
+            pdfcraft_content::write_op(&p, &mut kept);
+        }
+        pdfcraft_content::write_op(op, &mut kept);
+    };
+    let mut clip = false;
+    for op in pieces.parse().ops {
+        match op.op.as_slice() {
+            b"q" => stack.push(ctm),
+            b"Q" => ctm = stack.pop().unwrap_or(ctm),
+            b"cm" => {
+                if let Some(m) = op.nums::<6>() {
+                    ctm = Matrix(m).then(&ctm);
                 }
-                b"ET" => {
-                    inside = false;
-                    return false;
-                }
-                _ => {}
             }
-            // An identity `cm` (the text edit puts one in front of what it writes) draws nothing.
-            let identity = op.is("cm") && op.nums::<6>().is_some_and(|m| m == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
-            !inside
-                && !identity
-                && !matches!(
-                    op.op.as_slice(),
-                    b"q" | b"Q" | b"Tf" | b"Tc" | b"Tw" | b"Tz" | b"TL" | b"Ts" | b"Tr" | b"g" | b"rg" | b"k" | b"cs" | b"sc" | b"scn"
-                )
-        })
-        .collect();
-    serialize_ops(&kept)
+            b"m" | b"l" | b"c" | b"v" | b"y" | b"h" | b"re" => path.push(op),
+            b"W" | b"W*" => clip = true,
+            b"n" => {
+                path.clear();
+                clip = false;
+            }
+            b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"S" | b"s" => {
+                let _ = clip;
+                clip = false;
+                out(&ctm, &mut path, &op);
+            }
+            b"Do" | b"sh" => out(&ctm, &mut Vec::new(), &op),
+            _ if op.inline.is_some() => out(&ctm, &mut Vec::new(), &op),
+            _ => {}
+        }
+    }
+    kept
 }
 
 /// Rewrite a page's content (its streams joined, see [`Pieces`]): `edit(i)` gives the operators
@@ -877,6 +889,7 @@ impl Carry {
             leading: 0.0,
             rise: 0.0,
             render_mode: 0,
+            gfx: Vec::new(),
         };
         Carry { ts, stack: Vec::new(), marked: Vec::new() }
     }
@@ -900,6 +913,9 @@ fn interpret(
     let mut at_bt = (0usize, ts.clone());
     let mut stack: Vec<Ts> = std::mem::take(&mut carry.stack);
     let (mut tm, mut tlm) = (Matrix::IDENTITY, Matrix::IDENTITY);
+    // The path being built outside text objects, and whether a clip operator was met on it.
+    let mut path: Vec<Op> = Vec::new();
+    let mut clip_pending = false;
     let mut bt = 0usize;
     let mut marked = std::mem::take(&mut carry.marked);
     let mut actual: Vec<Option<(usize, usize, String)>> = Vec::new();
@@ -971,6 +987,27 @@ fn interpret(
                 tlm = Matrix::IDENTITY;
                 bt += 1;
                 at_bt = (i, ts.clone());
+            }
+            b"gs" | b"w" | b"J" | b"j" | b"M" | b"d" | b"ri" | b"i" | b"G" | b"RG" | b"K" | b"CS" | b"SC" | b"SCN" => {
+                let (name, group) = (op.op.clone(), |n: &[u8]| matches!(n, b"G" | b"RG" | b"K" | b"CS" | b"SC" | b"SCN"));
+                // A later setting replaces the earlier one of its kind (a stroke colour is one group).
+                ts.gfx.retain(|o| if matches!(name.as_slice(), b"G" | b"RG" | b"K" | b"CS") { !group(&o.op) } else { o.op != name });
+                ts.gfx.push(op.clone());
+            }
+            b"m" | b"l" | b"c" | b"v" | b"y" | b"h" | b"re" => path.push(op.clone()),
+            b"W" | b"W*" => {
+                path.push(op.clone());
+                clip_pending = true;
+            }
+            b"n" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"S" | b"s" => {
+                if clip_pending && let Some(inv) = ts.ctm.invert() {
+                    ts.gfx.push(Op::new("cm", ts.ctm.0.iter().map(|v| Object::Real(*v)).collect()));
+                    ts.gfx.extend(path.iter().cloned());
+                    ts.gfx.push(Op::new("n", vec![]));
+                    ts.gfx.push(Op::new("cm", inv.0.iter().map(|v| Object::Real(*v)).collect()));
+                }
+                path.clear();
+                clip_pending = false;
             }
             b"g" | b"rg" | b"k" | b"cs" => ts.fill = vec![op.clone()],
             b"sc" | b"scn" => {
