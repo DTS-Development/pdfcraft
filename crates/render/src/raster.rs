@@ -200,12 +200,14 @@ fn request_reading(config: &RenderConfig, req: &RenderRequest) -> ReadingColors 
 /// its scale, tile or tag: the canvas tags every zoom level and tile anew, so a wider key would
 /// let one pathological page tie up a worker for the full watchdog limit per zoom and per tile
 /// (exhausting worker replacements) and re-parse the document for every new request.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct RequestFailureKey {
     page: usize,
     kind: RequestKind,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl From<RenderRequest> for RequestFailureKey {
     fn from(req: RenderRequest) -> Self {
         Self { page: req.page, kind: req.kind }
@@ -263,7 +265,7 @@ struct AtomicRenderStats {
 }
 
 impl AtomicRenderStats {
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(not(target_arch = "wasm32"))]
     fn record_request(&self, req: RenderRequest) {
         self.render_requests.fetch_add(1, Ordering::Relaxed);
         if req.tile.is_some() {
@@ -571,7 +573,7 @@ struct Shared {
     busy: Mutex<Vec<Option<Busy>>>,
     /// Exact requests the watchdog gave up on: answered with an error at once, so a pathological
     /// request cannot trap every worker in turn while other scales, tiles, or generations remain usable.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(not(target_arch = "wasm32"))]
     stuck: Mutex<std::collections::HashSet<RequestFailureKey>>,
     stats: AtomicRenderStats,
     /// Per worker id: set to stop that worker's render at its next content operator once nobody
@@ -746,11 +748,11 @@ pub struct RenderPool {
     shared: Arc<Shared>,
     wake: Mutex<Vec<SyncSender<()>>>,
     results: ResultReceiver,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(not(target_arch = "wasm32"))]
     results_tx: Arc<WorkQueue>,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(not(target_arch = "wasm32"))]
     bytes: Arc<Vec<u8>>,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(not(target_arch = "wasm32"))]
     config: RenderConfig,
     _workers: Mutex<Vec<JoinHandle<()>>>,
     stuck_after: std::time::Duration,
@@ -769,14 +771,18 @@ impl RenderPool {
     fn with_mode(bytes: Arc<Vec<u8>>, threads: usize, config: RenderConfig, inline: bool) -> Self {
         let threads = if inline || cfg!(target_arch = "wasm32") { 0 } else { threads.max(1) };
         let shared = Arc::new(Shared::default());
+        #[cfg(not(target_arch = "wasm32"))]
         let results_tx = shared.queue.clone();
         let results = ResultReceiver(shared.queue.clone());
         let mut pool = Self {
             shared,
             wake: Mutex::new(Vec::new()),
             results,
+            #[cfg(not(target_arch = "wasm32"))]
             results_tx,
+            #[cfg(not(target_arch = "wasm32"))]
             bytes: bytes.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
             config: config.clone(),
             _workers: Mutex::new(Vec::new()),
             stuck_after: STUCK_AFTER,

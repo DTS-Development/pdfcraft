@@ -154,7 +154,7 @@ impl RecoveryStore {
             Err(TryLockError::WouldBlock) => true,
             Ok(()) => {
                 let _ = file.unlock();
-                #[cfg_attr(target_arch = "wasm32", allow(clippy::drop_non_drop))]
+                #[cfg(not(target_arch = "wasm32"))]
                 drop(file);
                 let _ = std::fs::remove_file(&path);
                 false
