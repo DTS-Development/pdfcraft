@@ -8681,6 +8681,7 @@ fn a_copy_opened_with_the_rooms_meta_names_its_lines_as_the_room_does() {
     let mut late = Session::new().with_clock(|| 1_700_000_000);
     let lid = late.open("p.pdf", None, copy.clone(), None).unwrap();
     late.sync_keys_start_meta(lid, FIRST_LEASED_ID + 9000, Some(&meta)).unwrap();
+    assert!(late.sync_take_gap(lid).is_none(), "a meta that fits is not reported");
     assert_eq!(look_at(&late, lid), page_text(&rig.peers[0]));
     // Another one without it names them by place: a step aimed at the room's id finds nothing.
     let mut blind = Session::new().with_clock(|| 1_700_000_000);
@@ -8699,7 +8700,40 @@ fn a_copy_opened_with_the_rooms_meta_names_its_lines_as_the_room_does() {
     let oid = other.open("p.pdf", None, Arc::new(text_fixture()), None).unwrap();
     other.sync_keys_start_meta(oid, FIRST_LEASED_ID + 9700, Some(&meta)).unwrap();
     assert!(other.sync_meta(oid).is_none());
+    // ... and that is not left quiet: ids that differ from the room's would split this side from the others.
+    let why = other.sync_take_gap(oid).expect("a meta for other text is reported");
+    assert!(why.starts_with("meta-mismatch"), "{why}");
+    assert!(other.sync_take_gap(oid).is_none(), "once");
     other.sync_keys_start_meta(oid, FIRST_LEASED_ID + 9700, Some("not json")).unwrap();
+    assert!(other.sync_take_gap(oid).is_some_and(|w| w.starts_with("meta-mismatch")));
+    // A matching meta, and no meta at all (the first document), are not.
+    other.sync_keys_start_meta(oid, FIRST_LEASED_ID + 9700, None).unwrap();
+    assert!(other.sync_take_gap(oid).is_none());
+}
+
+/// A copy saved while the side holds edits not yet handed out still comes with the meta that fits its bytes:
+/// whoever opens the two together names the lines as this side does, and no mismatch is reported.
+#[test]
+fn a_saved_copy_and_its_meta_agree_while_edits_are_still_unsent() {
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("p.pdf", None, Arc::new(text_fixture()), None).unwrap();
+    s.sync_keys_start(id).unwrap();
+    s.apply(id, Edit::EditTextBlock { page: 0, block: 0, text: LONG_PARA.into(), style: Default::default() }).unwrap();
+    // Nothing was taken: the paragraph write is still pending when the copy is made.
+    let bytes = s.save_bytes(id).unwrap();
+    let meta = s.sync_meta(id).expect("the paragraph's lines have new ids");
+    let mut u = Session::new().with_clock(|| 1_700_000_000);
+    let uid = u.open("room.pdf", None, bytes, None).unwrap();
+    u.sync_keys_start_meta(uid, FIRST_LEASED_ID + 9000, Some(&meta)).unwrap();
+    assert!(u.sync_take_gap(uid).is_none(), "the meta fits the bytes");
+    assert_eq!(look_at(&u, uid), look_at(&s, id));
+    // The pending steps still go out afterwards, and the other side follows them by the same ids.
+    let ops = s.take_sync_ops(id);
+    assert!(ops.iter().any(|o| matches!(o, SyncOp::Text(_))));
+    s.apply(id, Edit::EditTextLine { page: 0, line: 2, text: "EDITED".into() }).unwrap();
+    let more = s.take_sync_ops(id);
+    u.sync_apply(uid, &more).unwrap();
+    assert_eq!(look_at(&u, uid), look_at(&s, id));
 }
 
 /// A signed file's lines are named by the meta, not by anything in the file: the file stays valid and a late

@@ -298,8 +298,16 @@ impl Session {
     /// (nothing in the file carries them, so a signed file stays as it is). `None` when there is nothing to
     /// tell: everything is still named by its place. Whoever opens that copy passes it to
     /// [`Self::sync_keys_start_meta`]; none means the copy is the first document and counts from 1.
-    pub fn sync_meta(&self, id: DocId) -> Option<String> {
-        crate::sync_lines::meta_of(self.get(id)?.keysync.as_ref()?)
+    ///
+    /// It describes the document [`Self::save_bytes`] writes right now, edits not yet handed out included
+    /// (they are told first, so the lines' ids and texts are those of the bytes). The host that wants the
+    /// room's confirmed document takes both from a side that holds no unconfirmed edit.
+    pub fn sync_meta(&mut self, id: DocId) -> Option<String> {
+        let doc = self.doc_mut(id).ok()?;
+        let told = Session::diff_sync(doc);
+        let st = doc.keysync.as_mut()?;
+        st.stash.extend(told);
+        crate::sync_lines::meta_of(st)
     }
 
     /// [`Self::sync_keys_start_at`] for a copy the room saved: `meta` is what [`Self::sync_meta`] gave then.
@@ -310,7 +318,10 @@ impl Session {
         let pages0 = pdfcraft_model::pages(&editor.cos);
         let base0: BTreeMap<_, _> =
             pages0.iter().enumerate().map(|(i, p)| (p.obj, page_id(&editor.cos, p, &BTreeMap::new()).unwrap_or(i as u64 + 1))).collect();
-        let lines = meta.map(|m| crate::sync_lines::lines_from_meta(&editor.cos, &base0, m)).unwrap_or_default();
+        let (lines, bad) = meta.map(|m| crate::sync_lines::lines_from_meta(&editor.cos, &base0, m)).unwrap_or_default();
+        // Ids that do not fit the copy would leave this side naming lines differently from the others: say so
+        // (the host asks the room for a fresh saved copy) rather than count from 1 quietly.
+        let mismatch = (!bad.is_empty()).then(|| format!("meta-mismatch: {}", bad.join("; ")));
         let pages = pdfcraft_model::pages(&editor.cos);
         // A file that already carries ids (a saved copy of a session) keeps them; the rest count from 1.
         let base_ids: BTreeMap<_, _> =
@@ -328,7 +339,7 @@ impl Session {
             stash: Vec::new(),
             dropped: Vec::new(),
             desync: None,
-            gap: None,
+            gap: mismatch,
             rewrite: None,
             rewriting: false,
             rewrite_labels: Default::default(),

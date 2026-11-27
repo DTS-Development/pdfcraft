@@ -616,22 +616,34 @@ pub(crate) fn meta_of(st: &KeySync) -> Option<String> {
     Some(serde_json::json!({ "v": 1, "lines": pages }).to_string())
 }
 
-/// The line ids a room's meta holds that still fit the page's text (the ones saved for another text, or a
-/// meta that does not read, are left out: those pages count from 1).
-pub(crate) fn lines_from_meta(cos: &pdfcraft_cos::Document, base: &BTreeMap<pdfcraft_cos::ObjRef, u64>, meta: &str) -> BTreeMap<u64, PageLines> {
+/// The line ids a room's meta holds, with what did not fit: a page the meta names whose text is not the one the
+/// ids were made for (or that is not in the copy at all), or a meta that does not read. Those pages count
+/// from 1 here and so would name lines differently from the others: the caller asks for a resync.
+pub(crate) fn lines_from_meta(
+    cos: &pdfcraft_cos::Document,
+    base: &BTreeMap<pdfcraft_cos::ObjRef, u64>,
+    meta: &str,
+) -> (BTreeMap<u64, PageLines>, Vec<String>) {
     let mut out = BTreeMap::new();
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(meta) else { return out };
-    let Some(pages) = v.get("lines").and_then(|l| l.as_object()) else { return out };
+    let Some(pages) = serde_json::from_str::<serde_json::Value>(meta).ok().and_then(|v| v.get("lines")?.as_object().cloned()) else {
+        return (out, vec!["the meta does not read".to_string()]);
+    };
+    let mut bad: Vec<String> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     for (pi, _) in pdfcraft_model::pages(cos).iter().enumerate() {
         let Some(pid) = page_ids(cos, base).get(pi).copied().flatten() else { continue };
         let Some(entry) = pages.get(&pid.to_string()) else { continue };
+        seen.insert(pid.to_string());
         let ids: Option<Vec<u64>> = entry.get("ids").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()?.parse().ok()).collect());
-        let (Some(ids), Some(r)) = (ids, read_page(cos, pi)) else { continue };
-        if ids.len() == r.texts.len() && entry.get("sum").and_then(|x| x.as_str()) == Some(texts_sum(&r.texts).as_str()) {
-            out.insert(pid, PageLines { ids, texts: r.texts, blocks: r.blocks, pos: r.pos });
+        match (ids, read_page(cos, pi)) {
+            (Some(ids), Some(r)) if ids.len() == r.texts.len() && entry.get("sum").and_then(|x| x.as_str()) == Some(texts_sum(&r.texts).as_str()) => {
+                out.insert(pid, PageLines { ids, texts: r.texts, blocks: r.blocks, pos: r.pos });
+            }
+            _ => bad.push(format!("page {pid} is not the text its line ids were made for")),
         }
     }
-    out
+    bad.extend(pages.keys().filter(|k| !seen.contains(*k)).map(|k| format!("page {k} of the meta is not in the copy")));
+    (out, bad)
 }
 
 /// Hook for the edit path: the baseline of the page whose text is about to be edited. What was changed
