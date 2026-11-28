@@ -563,7 +563,19 @@ pub(crate) fn host_off_text() -> &'static str {
     if crate::i18n::current().code() == "ko" { HOST_OFF_KO } else { HOST_OFF }
 }
 
+/// Whether the page leaves the About dialog out. Only a host build (`host`) listens, and only to
+/// `?about=off` (also `0`, `false`, `no`): the framing page shows the open-source notices itself and
+/// wants no version / contributors dialog on its screen. Anything else keeps it.
+pub fn about_off(host: bool, requested: Option<&str>) -> bool {
+    host && requested.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"))
+}
+
 impl PdfCraftApp {
+    /// Leave the About dialog out (the framing page's `?about=off`, see [`about_off`]).
+    pub fn set_about_hidden(&mut self, hidden: bool) {
+        self.about_hidden = hidden;
+    }
+
     pub(crate) fn notify_host_off(&mut self) {
         self.notify(host_off_text().to_string());
     }
@@ -699,6 +711,10 @@ impl PdfCraftApp {
     /// Whether the host lock and the host's policy let command `id` run now, and show where it
     /// has a button. Always true without the lock.
     pub(crate) fn host_allows(&self, id: &str) -> bool {
+        // The framing page asked for no About dialog (`?about=off`).
+        if id == "help.about" && self.about_hidden {
+            return false;
+        }
         // The page keeps the annotations itself (`annotSync`): the file isn't saved from here.
         if matches!(id, "file.save" | "file.save_as") && self.active_shares_annotations() {
             return false;
@@ -1347,6 +1363,28 @@ mod tests {
             assert_eq!(open_scope(Some("viewer")), EditScope::Viewer);
             assert_eq!(open_scope(Some("builder")), EditScope::All);
         }
+    }
+
+    /// `?about=off`: only a host build listens; then `help.about` is off (no entry, no dialog) and
+    /// nothing else changes.
+    #[test]
+    fn a_page_that_asked_for_no_about_gets_no_about_command() {
+        for off in ["off", "OFF", "0", "false", "no", " off "] {
+            assert!(about_off(true, Some(off)), "{off:?}");
+            assert!(!about_off(false, Some(off)), "a build without the lock keeps About: {off:?}");
+        }
+        for keep in [None, Some(""), Some("on"), Some("1"), Some("true"), Some("hide")] {
+            assert!(!about_off(true, keep), "{keep:?}");
+        }
+        let mut app = locked();
+        assert!(app.host_allows("help.about"));
+        app.execute("help.about");
+        assert!(matches!(app.dialog, Some(crate::Dialog::About)), "About opens by default");
+        app.dialog = None;
+        app.set_about_hidden(true);
+        assert!(!app.host_allows("help.about") && app.host_allows("comment.note") && app.host_allows("help.shortcuts"));
+        app.execute("help.about");
+        assert!(app.dialog.is_none(), "About stays shut");
     }
 
     #[test]
