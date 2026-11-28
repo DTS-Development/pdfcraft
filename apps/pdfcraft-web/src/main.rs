@@ -89,6 +89,8 @@ fn main() {
                         if let Some(lang) = query_param("lang").filter(|l| !l.eq_ignore_ascii_case(pdfcraft_ui_egui::i18n::AUTO)) {
                             let _ = app.set_option("language", &lang);
                         }
+                        // `?about=off` on the PPM page: no About entry or dialog.
+                        app.set_about_hidden(pdfcraft_ui_egui::about_off(pdfcraft_ui_egui::HOST_LOCK, query_param("about").as_deref()));
                         // A host-driven frame starts clean: the previous frame's open side panel
                         // (compare, ...) and egui memory in localStorage are neither read nor saved (#26).
                         app.start_fresh_for_host(&cc.egui_ctx);

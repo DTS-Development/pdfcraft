@@ -76,7 +76,7 @@ pub use host_compare::{
     ChangeItem, ChangeList, ChangeSide, CompareCommand, CompareEvent, CompareInbox, CompareOp, HostCompareFn, MAX_COMPARE_BYTES, SideColors, names_from_json, overlay_style_from_json, side_colors_from_json,
 };
 pub use host_popup::{PopupAction, parse_actions as parse_popup_actions};
-pub use host_lock::{HOST_LOCK, commands_manifest, open_scope, parse_mode, policy_overrides, with_policy};
+pub use host_lock::{HOST_LOCK, about_off, commands_manifest, open_scope, parse_mode, policy_overrides, with_policy};
 pub use host_stamp::{HostStampFn, MAX_PNG_BYTES, SIGN_BOX_SIZE, StampCommand, StampEvent, StampInbox};
 pub use host_view::{HostViewFn, MAX_HIGHLIGHT_RECTS, PageSize, ViewCommand, ViewEvent, ViewInbox};
 pub use pdfcraft_engine::{AnnotChanges, RejectedAnnot, RemoteAnnot};
@@ -659,6 +659,10 @@ pub struct PdfCraftApp {
     /// A build for an embedding page (see [`HOST_LOCK`]). Private and set only from the build, so
     /// nothing at run time unlocks it; tests of this crate set it to try both.
     pub(crate) host_lock: bool,
+    /// The page that frames a host build asked for no About dialog (`?about=off`): `help.about` is
+    /// off, so it has no menu entry and the dialog (version, contributors, models) does not open.
+    /// The host shows the open-source notices on its own screen.
+    pub(crate) about_hidden: bool,
     /// While the host names the user ([`Self::set_host_author`]): the name saved in settings, which
     /// `persist` keeps writing so the host's name never reaches a PdfCraft opened without a host.
     stored_author: Option<String>,
@@ -1074,6 +1078,7 @@ impl PdfCraftApp {
             os_events: None,
             host_save: None,
             host_lock: HOST_LOCK,
+            about_hidden: false,
             stored_author: None,
             host_fresh: None,
             host_dirty: None,
