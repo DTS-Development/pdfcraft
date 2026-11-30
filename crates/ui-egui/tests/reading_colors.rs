@@ -1,5 +1,8 @@
 //! Preferences ▸ Reading colours: the app-wide preference (Acrobat's Replace Document Colors),
 //! how it survives a restart, and how documents open with it.
+// These drive the upstream app on the user's own files; a host-lock build opens nothing without
+// its embedding page (host_lock.rs), so they run only in the upstream build.
+#![cfg(not(feature = "host-lock"))]
 
 use egui::accesskit::Role;
 use egui_kittest::Harness;

@@ -2,6 +2,9 @@
 //! UI and render stack, so grouping them saves a link unit apiece. Tests that hold a GPU device,
 //! write screenshots, use process-ID temporary paths or probe installed fonts stay standalone
 //! in `tests/`. A file in this folder is only built if it is listed here.
+// These drive the upstream app on the user's own files; a host-lock build opens nothing without
+// its embedding page (host_lock.rs), so they run only in the upstream build.
+#![cfg(not(feature = "host-lock"))]
 
 #[path = "../support/mod.rs"]
 mod support;

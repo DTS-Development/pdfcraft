@@ -1034,7 +1034,7 @@ impl PdfCraftApp {
                 let mut session = Session::new();
                 // Host lock: a document opened without the host's say-so (a comparison that
                 // arrives first, say) is a viewer's too, never the wider default.
-                if HOST_LOCK {
+                if host_lock::STARTS_LOCKED {
                     session.set_open_ownership(host_lock::viewer_ownership());
                 }
                 session
@@ -1115,7 +1115,7 @@ impl PdfCraftApp {
             unsaved_flag: Default::default(),
             os_events: None,
             host_save: None,
-            host_lock: HOST_LOCK,
+            host_lock: host_lock::STARTS_LOCKED,
             stored_author: None,
             host_fresh: None,
             host_dirty: None,
@@ -2707,7 +2707,7 @@ impl PdfCraftApp {
             self.view_defaults = defaults;
         }
         // A host build is always Korean: a saved language choice is not restored.
-        if let Some(language) = v["language"].as_str().and_then(i18n::normalize_pref).filter(|_| !HOST_LOCK) {
+        if let Some(language) = v["language"].as_str().and_then(i18n::normalize_pref).filter(|_| !self.host_lock) {
             self.language = language.to_string();
         }
         if let Some(on) = v["flatten_fill_sign"].as_bool() {

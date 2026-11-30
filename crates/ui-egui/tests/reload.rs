@@ -1,6 +1,9 @@
 //! A document reloads when its file changes on disk (#431): a LaTeX or Typst build rewriting the
 //! open PDF. Here the watcher looks once per frame on the test's thread (`run_inline`); in the
 //! app a worker thread looks every quarter second.
+// These drive the upstream app on the user's own files; a host-lock build opens nothing without
+// its embedding page (host_lock.rs), so they run only in the upstream build.
+#![cfg(not(feature = "host-lock"))]
 
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};

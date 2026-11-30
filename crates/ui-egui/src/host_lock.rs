@@ -14,6 +14,10 @@ use pdfcraft_engine::{EditClass, EditClasses, EditScope, Ownership};
 /// Whether this build is made for an embedding page.
 pub const HOST_LOCK: bool = cfg!(feature = "host-lock");
 
+/// The lock a new app starts with: the build's, except in this crate's unit tests. Those start
+/// unlocked in either build, as the upstream suite expects, and set `host_lock` to try the lock.
+pub(crate) const STARTS_LOCKED: bool = HOST_LOCK && !cfg!(test);
+
 /// `pdfcraft:open` `mode`: `"builder"` lets everything not locked for every host through, and
 /// anything else, including no mode or a value of another type, is the narrowest, `"viewer"`.
 pub fn parse_mode(mode: Option<&str>) -> EditScope {
@@ -1354,10 +1358,12 @@ mod tests {
     /// another; the upstream build keeps the saved choice.
     #[test]
     fn a_saved_language_is_not_restored_in_a_host_build() {
-        let mut app = PdfCraftApp::new();
-        app.restore(r#"{"language":"en"}"#);
-        let expected = if HOST_LOCK { crate::i18n::AUTO } else { "en" };
-        assert_eq!(app.language, expected);
+        for (locked, expected) in [(true, crate::i18n::AUTO), (false, "en")] {
+            let mut app = PdfCraftApp::new();
+            app.host_lock = locked;
+            app.restore(r#"{"language":"en"}"#);
+            assert_eq!(app.language, expected, "locked: {locked}");
+        }
     }
 
     /// Every command in the manifest carries a Korean label, so the admin screen never shows an

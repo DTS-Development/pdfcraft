@@ -3,6 +3,9 @@
 //! any other open, save or folder picker). Commands now return at once, and the chosen files are
 //! used on a later frame. `pick_override` stands in for the native panel and, like it, answers
 //! on a later frame.
+// These drive the upstream app on the user's own files; a host-lock build opens nothing without
+// its embedding page (host_lock.rs), so they run only in the upstream build.
+#![cfg(not(feature = "host-lock"))]
 
 mod support;
 

@@ -1,5 +1,8 @@
 //! Prepare a form in the real shell (egui_kittest): field tools, placing, selecting, moving,
 //! Field Properties and deleting.
+// These drive the upstream app on the user's own files; a host-lock build opens nothing without
+// its embedding page (host_lock.rs), so they run only in the upstream build.
+#![cfg(not(feature = "host-lock"))]
 
 use egui::Pos2;
 use egui_kittest::Harness;

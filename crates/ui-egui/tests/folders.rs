@@ -1,5 +1,8 @@
 //! Pinned folders on Home: File ▸ Pin folder to Home…, the newest PDFs listed per folder,
 //! opening one, unpinning, and the setting surviving a restart.
+// These drive the upstream app on the user's own files; a host-lock build opens nothing without
+// its embedding page (host_lock.rs), so they run only in the upstream build.
+#![cfg(not(feature = "host-lock"))]
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
