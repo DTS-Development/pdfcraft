@@ -2500,6 +2500,10 @@ struct EditCtx {
     ownership: Ownership,
     /// The host's values for the comments this edit creates ([`Session::set_annotation_custom_data`]).
     custom_data: Vec<(String, String)>,
+    /// Inside a batch of stamps: the batch claims its new comments once, not each stamp.
+    claim_held: bool,
+    /// Inside a batch of stamps: every page's rotation, read once for the batch.
+    rotations: Option<Vec<i64>>,
     /// Pictures this edit already embedded for custom stamps, keyed by the file's bytes (the same
     /// `Arc`) and page: a batch stamping one picture on many pages embeds it, and keeps its file, once.
     marks: Vec<StampPicture>,
@@ -2540,6 +2544,8 @@ impl EditCtx {
             renamed_fields: Vec::new(),
             ownership: Ownership::default(),
             custom_data: Vec::new(),
+            claim_held: false,
+            rotations: None,
             marks: Vec::new(),
         }
     }
@@ -2587,18 +2593,38 @@ impl EditCtx {
 fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut EditCtx) -> Result<(), EditError> {
     owner_guard::check(doc, edit, &cx.ownership)?;
     owner_guard::check_scope(edit, cx.ownership.scope, cx.ownership.allow)?;
-    let claim = cx.ownership.actor.clone().filter(|_| owner_guard::creates_comments(edit)).map(|a| {
+    // A batch of stamps only (the host's stamps on many pages): no stamp depends on another, so
+    // they are claimed in one pass after the last instead of one pass over every comment each,
+    // which made a batch quadratic in its pages.
+    let stamps = matches!(edit, Edit::Batch { edits, .. } if !edits.is_empty() && edits.iter().all(|e| matches!(e, Edit::AddCustomStamp { .. })));
+    let claim = cx.ownership.actor.clone().filter(|_| !cx.claim_held && (stamps || owner_guard::creates_comments(edit))).map(|a| {
         let known = pdfcraft_annot::ownership::known(doc, &a);
         (a, known)
     });
-    run_edit_body(doc, edit, cx)?;
-    if let Some((actor, known)) = claim {
-        // The host's values go on the comments and answers it creates, not on copied pages' or imported ones.
-        let custom = if owner_guard::takes_custom_data(edit) { std::mem::take(&mut cx.custom_data) } else { Vec::new() };
-        pdfcraft_annot::ownership::claim_new_with(doc, &known, &actor, &mut || cx.meta().id, &custom)?;
-        cx.custom_data = custom;
+    let held = cx.claim_held;
+    let run = |doc: &mut pdfcraft_cos::Document, cx: &mut EditCtx| -> Result<(), EditError> {
+        cx.claim_held = held || stamps;
+        let ran = run_edit_body(doc, edit, cx);
+        cx.claim_held = held;
+        ran?;
+        if let Some((actor, known)) = claim {
+            // The host's values go on the comments and answers it creates, not on copied pages' or imported ones.
+            let custom = if stamps || owner_guard::takes_custom_data(edit) { std::mem::take(&mut cx.custom_data) } else { Vec::new() };
+            pdfcraft_annot::ownership::claim_new_with(doc, &known, &actor, &mut || cx.meta().id, &custom)?;
+            cx.custom_data = custom;
+        }
+        Ok(())
+    };
+    if !stamps || cx.rotations.is_some() {
+        return run(doc, cx);
     }
-    Ok(())
+    // Stamps add comments and leave the pages as they are, so the page tree is walked once for
+    // the whole batch (each stamp would walk it several times).
+    let refs = pdfcraft_annot::page_refs(doc)?;
+    cx.rotations = Some(pdfcraft_organize::page_rotations(doc)?);
+    let ran = pdfcraft_annot::with_page_refs(refs, || run(doc, cx));
+    cx.rotations = None;
+    ran
 }
 
 /// [`run_edit`] for a whole edit: when there is an actor, no comment of anyone else's may be
@@ -2651,7 +2677,10 @@ fn add_custom_stamp(
     let mark = cached.unwrap_or(cx.marks.len() - 1);
     let (sw, sh) = (src.size.0.max(1.0), src.size.1.max(1.0));
     let natural = rect[2] == rect[0] && rect[3] == rect[1];
-    let rotation = pdfcraft_organize::page_rotation(doc, page)?;
+    let rotation = match cx.rotations.as_ref() {
+        Some(all) => *all.get(page).ok_or(pdfcraft_organize::OrganizeError::NoSuchPage(page))?,
+        None => pdfcraft_organize::page_rotation(doc, page)?,
+    };
     let rect = if natural {
         let k = (200.0 / sw.max(sh)).min(1.0);
         let (w, h) = if matches!(rotation, 90 | 270) { (sh * k, sw * k) } else { (sw * k, sh * k) };

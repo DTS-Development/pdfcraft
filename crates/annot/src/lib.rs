@@ -658,8 +658,34 @@ impl ReviewState {
 
 // ── pages and /Annots ───────────────────────────────────────────────────────────────────────
 
+thread_local! {
+    /// The pages [`with_page_refs`] holds while its edits run.
+    static HELD_PAGES: std::cell::RefCell<Option<std::rc::Rc<[ObjRef]>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with the page lookups answered from `refs` instead of a walk of the page tree each.
+/// Only for edits that cannot add, remove or reorder pages (a batch of stamps: each stamp would
+/// otherwise walk every page several times, making the batch quadratic in its pages).
+pub fn with_page_refs<R>(refs: Vec<ObjRef>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<std::rc::Rc<[ObjRef]>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HELD_PAGES.with(|h| *h.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(HELD_PAGES.with(|h| h.borrow_mut().replace(refs.into())));
+    f()
+}
+
+fn held_pages() -> Option<std::rc::Rc<[ObjRef]>> {
+    HELD_PAGES.with(|h| h.borrow().clone())
+}
+
 /// The page object of each leaf page, in order.
 pub fn page_refs(doc: &Document) -> Result<Vec<ObjRef>, AnnotError> {
+    if let Some(held) = held_pages() {
+        return Ok(held.to_vec());
+    }
     let root = doc.root().ok_or(AnnotError::NoPageTree)?;
     let pages = doc.get(root).as_dict().and_then(|d| d.reference(b"Pages")).ok_or(AnnotError::NoPageTree)?;
     let mut out = Vec::new();
@@ -684,6 +710,9 @@ pub fn page_refs(doc: &Document) -> Result<Vec<ObjRef>, AnnotError> {
 }
 
 fn page_ref(doc: &Document, page: usize) -> Result<ObjRef, AnnotError> {
+    if let Some(held) = held_pages() {
+        return held.get(page).copied().ok_or(AnnotError::NoSuchPage(page));
+    }
     page_refs(doc)?.get(page).copied().ok_or(AnnotError::NoSuchPage(page))
 }
 

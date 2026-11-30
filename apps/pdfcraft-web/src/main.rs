@@ -274,7 +274,10 @@ async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
 ///   embedded once for all, and all the stamps are one undoable edit: one page that fails stamps none. With
 ///   `fit: true` a stamp larger than a page is shrunk to it (ratio kept) and moved to lie inside it, instead of
 ///   refusing a page it doesn't start on. Reported with `pdfcraft:stamps-placed`
-///   `{ id, stamps: [{ page, x, y, width, height }] }` in page order, or `pdfcraft:stamp-failed` `{ id, error }`.
+///   `{ id, stamps: [{ page, x, y, width, height }] }` in page order, or `pdfcraft:stamp-failed` `{ id, error }`
+///   (pages named in it count from 1). Pages x (PNG + meta) may come to at most 64 MB: every stamp goes to
+///   `annots-changed` with its own copy of the picture. A `pdfcraft:stamp-cancel` `{ id }` that arrives before
+///   the batch is taken drops it (answered with `stamp-failed`).
 /// - `pdfcraft:sign-in-box` (from the parent): `{ id, annotId, page, x, y, width?, height?, name, bytes, meta }`
 ///   signs in the sign box `annotId` (its `/NM`; it must be a FreeText with `/PpmSignRole` on `page`, and
 ///   not locked): the same as `stamp-place`, but in one edit the sign box is removed and the stamp put
@@ -713,6 +716,8 @@ mod host {
                 }
                 E::PlacedMany { id, stamps } => {
                     let list: js_sys::Array = stamps.iter().filter_map(|at| message(&placement_fields(at))).collect();
+                    // A stamp left out would read as a shorter batch; building a plain object doesn't fail.
+                    debug_assert_eq!(list.length() as usize, stamps.len());
                     vec![("type", "pdfcraft:stamps-placed".into()), ("id", id.as_str().into()), ("stamps", list.into())]
                 }
                 E::Cancelled { id } => vec![("type", "pdfcraft:stamp-cancelled".into()), ("id", id.as_str().into())],

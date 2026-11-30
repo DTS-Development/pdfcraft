@@ -7158,6 +7158,51 @@ mod annot_sync {
         assert!(!sign_box.xfdf.contains("commentId"), "{}", sign_box.xfdf);
     }
 
+    /// A batch of stamps reads the pages once for the whole batch and claims its stamps in one
+    /// pass: what it leaves is what the same stamps placed one by one leave (place, turn on a
+    /// rotated page, owner, host values), in one undo step.
+    #[test]
+    fn a_batch_of_stamps_leaves_what_single_stamps_leave() {
+        let stamps = || {
+            let mut natural = add_ppm_stamp(1);
+            if let Edit::AddCustomStamp { rect, .. } = &mut natural {
+                *rect = [60.0, 150.0, 60.0, 150.0];
+            }
+            vec![add_ppm_stamp(0), natural, add_ppm_stamp(1)]
+        };
+        let ready = || {
+            let (mut s, id) = sharing("alice");
+            s.apply(id, Edit::RotatePages { pages: vec![1], degrees: 90 }).unwrap();
+            s.take_annot_changes(id);
+            s.set_annotation_custom_data(host_pairs()).unwrap();
+            (s, id)
+        };
+        let (mut one, a) = ready();
+        let steps = history(&one, a);
+        for edit in stamps() {
+            one.apply(a, edit).unwrap();
+        }
+        let (mut many, b) = ready();
+        many.apply(b, Edit::Batch { label: "Add stamp".into(), edits: stamps() }).unwrap();
+        assert_eq!(history(&many, b), steps + 1, "one undo step");
+
+        let laid = |s: &Session, id| {
+            let cos = &s.get(id).unwrap().editor.as_ref().unwrap().cos;
+            pdfcraft_annot::summaries(cos).into_iter().map(|x| (x.page, x.index, x.subtype, x.author, x.rect)).collect::<Vec<_>>()
+        };
+        assert_eq!(laid(&many, b), laid(&one, a));
+        let changes = many.take_annot_changes(b).expect("a change");
+        assert_eq!(changes.upserts.len(), 3, "{changes:?}");
+        let mut names: Vec<_> = changes.upserts.iter().map(|u| u.annot_id.clone()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 3, "each stamp its own /NM");
+        for up in &changes.upserts {
+            assert!(up.xfdf.contains("commentId") && up.xfdf.contains("T-100"), "{}", up.xfdf);
+            assert_eq!(owner_of(&many, b, &up.annot_id).as_deref(), Some("alice"));
+        }
+    }
+
     #[test]
     fn host_custom_data_also_goes_on_replace_text() {
         let (mut s, id) = sharing("alice");

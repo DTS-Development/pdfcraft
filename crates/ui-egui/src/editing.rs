@@ -512,7 +512,7 @@ impl PdfCraftApp {
         };
         // A host-armed stamp is only "placed" if the edit is accepted, and the host hears where it landed.
         let accepted = if matches!(&edit, Edit::AddCustomStamp { extra: Some(_), .. }) {
-            let outcome = self.apply_placing(edit.clone(), "the stamp could not be placed").and_then(crate::host_stamp::one_placement);
+            let outcome = self.apply_placing_one(edit.clone(), "the stamp could not be placed");
             let accepted = outcome.is_ok();
             if let Some(view) = self.views.get_mut(i) {
                 view.host_stamp_outcome = Some(outcome);
