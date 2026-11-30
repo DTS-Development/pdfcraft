@@ -1959,15 +1959,22 @@ fn no_sign_box_reply(doc: &Document, r: ObjRef) -> Result<(), AnnotError> {
     }
 }
 
-const SIGN_BOX_TEXT: [f64; 3] = [1.0, 0.0, 0.0];
+/// A new sign box's text colour: mid gray (#6B7280). Whole 255ths, so the hex round-trips.
+pub const SIGN_BOX_TEXT: [f64; 3] = [107.0 / 255.0, 114.0 / 255.0, 128.0 / 255.0];
+/// A new sign box's dashed border colour (the `/DA` colour): light gray (#9CA3AF).
+pub const SIGN_BOX_BORDER: [f64; 3] = [156.0 / 255.0, 163.0 / 255.0, 175.0 / 255.0];
+/// A new sign box's text size in points (a little smaller than a plain text box's 12).
+pub const SIGN_BOX_FONT_SIZE: f64 = 10.0;
 
-/// A sign box the way the PPM web viewer draws one: a centred, black, 1 pt dashed (4,3) text box
+/// A sign box in the PPM web viewer's form (FreeText, centred, 1 pt dashed (4,3) border, no fill)
 /// whose text and subject are `label`, with `role` kept in `/PpmSignRole` and, when given, the
-/// assigned `signer` in `/PpmSigner`. `rect` is in user space.
+/// assigned `signer` in `/PpmSigner`. `rect` is in user space. A new box gets a quiet look: gray
+/// [`SIGN_BOX_TEXT`] text at [`SIGN_BOX_FONT_SIZE`] pt in a light gray [`SIGN_BOX_BORDER`] border.
+/// Boxes already saved keep the colours they carry (often the web viewer's red text).
 #[allow(clippy::too_many_arguments)]
 pub fn add_sign_box(doc: &mut Document, page: usize, rect: [f64; 4], role: &str, signer: Option<&str>, label: &str, author: &str, meta: &Meta) -> Result<usize, AnnotError> {
-    let shape = Shape::TextBox { rect, font_size: 12.0 };
-    let style = Style { color: [0.0, 0.0, 0.0], opacity: 1.0, width: 1.0, fill: None };
+    let shape = Shape::TextBox { rect, font_size: SIGN_BOX_FONT_SIZE };
+    let style = Style { color: SIGN_BOX_BORDER, opacity: 1.0, width: 1.0, fill: None };
     let index = add_annotation(doc, &NewAnnotation { page, shape, style, contents: label.to_string(), author: author.to_string() }, meta)?;
     let (_, r) = annot_ref(doc, page, index)?;
     doc.update_dict(r, |d| {
@@ -1978,7 +1985,7 @@ pub fn add_sign_box(doc: &mut Document, page: usize, rect: [f64; 4], role: &str,
         d.set(b"BS".to_vec(), Object::Dict(bs));
         d.set(b"Q".to_vec(), Object::Int(1));
         d.set(b"Subj".to_vec(), PdfString::text(label));
-        // Red text in a black box, as the web viewer draws a sign field.
+        // Gray text in a lighter gray box: present but quieter than the page's own content.
         d.set(appearance::TEXT_COLOR_KEY.to_vec(), num_array(&SIGN_BOX_TEXT));
         d.set(SIGN_ROLE_KEY.as_bytes().to_vec(), PdfString::text(role));
         if let Some(s) = signer {
