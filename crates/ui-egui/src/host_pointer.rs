@@ -11,6 +11,8 @@ use crate::host_view::{PagePoint, ViewEvent};
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PointerCoords {
     pub enabled: bool,
+    /// Also write the place next to the pointer in the editor.
+    pub show: bool,
     /// The document and place last told (`Some(None)`: off every page); `None` when nothing was told yet.
     pub sent: Option<Option<(pdfcraft_engine::DocId, PagePoint)>>,
 }
@@ -304,6 +306,40 @@ mod tests {
             h.run_steps(2);
         }
         assert_eq!(clicks(&ev), 1, "{:?}", ev.borrow());
+    }
+
+    /// The texts drawn in the last frame.
+    fn texts(h: &Harness<'static, PdfCraftApp>) -> Vec<String> {
+        h.output()
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// With `show` the place is written next to the pointer while it is on a page; without it, or off the page, it isn't.
+    #[test]
+    fn show_writes_the_place_beside_the_pointer() {
+        let (mut h, ev) = app(&[0, 0]);
+        let r = page_rect(&h, 0);
+        let p = r.min + vec2(40.0, 50.0);
+        let written = |h: &Harness<'static, PdfCraftApp>| texts(h).into_iter().filter(|t| t.contains(" · x ")).collect::<Vec<_>>();
+        view(&mut h, ViewCommand::PointerCoords { enabled: true, show: false });
+        let at = hover(&mut h, &ev, p).unwrap();
+        assert!(written(&h).is_empty(), "{:?}", texts(&h));
+        view(&mut h, ViewCommand::PointerCoords { enabled: true, show: true });
+        h.hover_at(p);
+        h.run_steps(2);
+        assert_eq!(written(&h), vec![format!("Page 1 · x {:.1} · y {:.1} pt", at.x, at.y)]);
+        hover(&mut h, &ev, pos2(r.min.x - 10.0, r.center().y));
+        assert!(written(&h).is_empty(), "off the page: {:?}", written(&h));
+        view(&mut h, ViewCommand::PointerCoords { enabled: false, show: true });
+        h.hover_at(p);
+        h.run_steps(2);
+        assert!(written(&h).is_empty(), "off: {:?}", written(&h));
     }
 
     #[test]

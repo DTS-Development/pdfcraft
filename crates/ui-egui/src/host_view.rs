@@ -352,9 +352,9 @@ impl PdfCraftApp {
                     });
                     false
                 }
-                ViewCommand::PointerCoords { enabled, .. } => {
+                ViewCommand::PointerCoords { enabled, show } => {
                     // Forget what was told, so turning it on again tells the place at once.
-                    self.pointer_coords = crate::host_pointer::PointerCoords { enabled, sent: None };
+                    self.pointer_coords = crate::host_pointer::PointerCoords { enabled, show, sent: None };
                     true
                 }
             };

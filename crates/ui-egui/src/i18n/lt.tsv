@@ -2721,3 +2721,4 @@ compare viewer	Red: words only in {a} or changed / Green: words only in {b} or c
 compare viewer	Only the first {n} pages were compared ({an} {a}, {bn} {b}).	Palyginta tik pirmieji {n} puslapiai ({an}: {a}, {bn}: {b}).
 compare viewer	{name} + overlay	{name} + sluoksniavimas
 compare viewer	Couldn't build the overlay.	Nepavyko sukurti sutapdinimo.
+	Page {p} · x {x} · y {y} pt	Puslapis {p} · x {x} · y {y} pt
