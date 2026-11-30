@@ -1,5 +1,8 @@
 //! Autosave and crash recovery: a session is "crashed" by dropping the app without a clean
 //! quit, and a new session must offer, recover or discard what was autosaved.
+// These drive the upstream app on the user's own files; a host-lock build opens nothing without
+// its embedding page (host_lock.rs), so they run only in the upstream build.
+#![cfg(not(feature = "host-lock"))]
 
 mod support;
 

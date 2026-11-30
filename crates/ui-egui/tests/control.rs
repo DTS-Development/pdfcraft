@@ -1,5 +1,8 @@
 //! The UI control channel (M3.9): an agent can see the widget tree, click, type, press keys,
 //! run commands, change view options and take screenshots of the running app.
+// These drive the upstream app on the user's own files; a host-lock build opens nothing without
+// its embedding page (host_lock.rs), so they run only in the upstream build.
+#![cfg(not(feature = "host-lock"))]
 
 use std::sync::{Arc, Mutex};
 

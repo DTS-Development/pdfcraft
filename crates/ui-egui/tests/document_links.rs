@@ -1,5 +1,8 @@
 //! Addresses a document asks to open (links, button URI actions, `app.launchURL`) wait for the
 //! user's permission, and anything but a web or email address is refused (#90, #91).
+// These drive the upstream app on the user's own files; a host-lock build opens nothing without
+// its embedding page (host_lock.rs), so they run only in the upstream build.
+#![cfg(not(feature = "host-lock"))]
 
 mod support;
 

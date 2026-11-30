@@ -2,6 +2,9 @@
 //! the row, not the chain top the document embedded in the CMS (audit v3-098). Signing with a
 //! certificate whose CMS carries its issuer chain gives a signature whose `chain.last()` (the
 //! self-signed root) differs from its `certificate` (the signer); the click must trust the signer.
+// These drive the upstream app on the user's own files; a host-lock build opens nothing without
+// its embedding page (host_lock.rs), so they run only in the upstream build.
+#![cfg(not(feature = "host-lock"))]
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
