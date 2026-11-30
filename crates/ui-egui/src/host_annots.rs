@@ -49,6 +49,9 @@ pub enum AnnotEvent {
     /// A button the host put on the selected annotation's bar was clicked: the action's `id`, the annotation, its page (from 0)
     /// and its place on the page as shown (`[x, y, width, height]`, like `SignBoxSelected`).
     PopupAction { id: String, annot_id: String, subject: Option<String>, page: usize, rect: [f64; 4] },
+    /// The user clicked this annotation on the page: told on every click, also when it was already
+    /// selected (`Selected` only tells a change). Not for a drag, nor for the program's choice.
+    Clicked(String),
 }
 
 /// Requests from the host, drained every frame once the shared document is open.
@@ -186,6 +189,7 @@ impl AnnotEvent {
                 }
                 vec![("pdfcraft:annotation-popup-action", msg)]
             }
+            Self::Clicked(id) => vec![("pdfcraft:annot-clicked", json!({ "annotId": id, "source": "user" }))],
         }
     }
 }
@@ -237,6 +241,9 @@ impl PdfCraftApp {
     /// annotation messages, and report which annotation is selected. The user's changes go first so
     /// the page sees them before it sees its own news acted on.
     pub(crate) fn host_annots_tick(&mut self) {
+        // This frame's clicks are taken from every view, so one on a document the page doesn't follow
+        // (or made while it opens) is never told later as if it were new.
+        let clicks: Vec<(DocId, (usize, usize))> = self.views.iter_mut().filter_map(|v| v.comments.clicked.take().map(|c| (v.id, c))).collect();
         // The messages wait for the document they belong to (the page sends them right behind
         // `pdfcraft:open`): not for an earlier one, nor while a password is still asked for.
         if self.annot_open_waiting {
@@ -262,7 +269,17 @@ impl PdfCraftApp {
         self.run_annot_commands(doc, commands);
         if self.host_annots.is_some() {
             self.report_annot_selection(doc);
+            self.report_annot_clicks(doc, &clicks);
             self.report_popup_click(doc);
+        }
+    }
+
+    /// Tell the page of each click on an annotation of `doc`, after the selection it made was told.
+    fn report_annot_clicks(&self, doc: DocId, clicks: &[(DocId, (usize, usize))]) {
+        for &(_, (page, index)) in clicks.iter().filter(|(d, _)| *d == doc) {
+            if let (Some(name), Some(report)) = (self.annot_name(doc, page, index), self.host_annots.as_ref()) {
+                report(&AnnotEvent::Clicked(name));
+            }
         }
     }
 
@@ -1310,6 +1327,108 @@ mod tests {
         h.run_steps(3);
         let heard = heard.borrow();
         assert!(heard.contains(&AnnotEvent::Selected(Some("big".into()))), "selected by the click in a read-only document: {heard:?}");
+    }
+
+    /// A shared document (`read_only` for a viewer) holding `squares` (name, author, rect) in that
+    /// order, with what the page hears.
+    #[allow(clippy::type_complexity)]
+    fn open_with_squares(
+        read_only: bool,
+        squares: &[(&str, &str, &str)],
+    ) -> (egui_kittest::Harness<'static, PdfCraftApp>, std::rc::Rc<std::cell::RefCell<Vec<AnnotEvent>>>) {
+        let heard: std::rc::Rc<std::cell::RefCell<Vec<AnnotEvent>>> = Default::default();
+        let sink = heard.clone();
+        let mut app = PdfCraftApp::new();
+        app.ownership_inbox.lock().unwrap().push(pdfcraft_engine::Ownership { read_only, ..share() });
+        app.startup_inbox.lock().unwrap().push(("a.pdf".into(), pdf()));
+        app.host_annots = Some(Box::new(move |e| sink.borrow_mut().push(e.clone())));
+        let inbox = app.annot_inbox.clone();
+        let mut h = egui_kittest::Harness::builder().build_eframe(move |_| app);
+        for _ in 0..20 {
+            h.run_steps(2);
+        }
+        let items = squares
+            .iter()
+            .map(|(name, author, rect)| RemoteAnnot {
+                annot_id: (*name).into(),
+                author_id: (*author).into(),
+                xfdf: format!(
+                    r##"<?xml version="1.0" encoding="UTF-8" ?><xfdf xmlns="http://ns.adobe.com/xfdf/" xml:space="preserve"><annots><square page="0" name="{name}" rect="{rect}" title="Kim" flags="print" interior-color="#FF0000"/></annots></xfdf>"##
+                ),
+            })
+            .collect();
+        inbox.lock().unwrap().push(AnnotCommand::Reset { seq: 0, items });
+        h.run_steps(4);
+        (h, heard)
+    }
+
+    fn press_release(h: &mut egui_kittest::Harness<'static, PdfCraftApp>, down: egui::Pos2, up: egui::Pos2) {
+        h.hover_at(down);
+        h.event(egui::Event::PointerButton { pos: down, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.run_steps(2);
+        if up != down {
+            for k in 1..=4 {
+                h.hover_at(down + (up - down) * (k as f32 / 4.0));
+                h.run_steps(1);
+            }
+        }
+        h.event(egui::Event::PointerButton { pos: up, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+        h.run_steps(3);
+    }
+
+    /// The annotations selected and clicked that the page heard, in order (not the "nothing
+    /// selected" told when the document opens).
+    fn selections_and_clicks(heard: &[AnnotEvent]) -> Vec<AnnotEvent> {
+        heard.iter().filter(|e| matches!(e, AnnotEvent::Selected(Some(_)) | AnnotEvent::Clicked(_))).cloned().collect()
+    }
+
+    /// `annot-clicked` comes on every click, the selected annotation's again too, while
+    /// `annots-selected` still comes only when the selection changes; in a viewer's read-only document.
+    #[test]
+    fn every_click_on_an_annotation_is_told_even_when_it_is_already_selected() {
+        let (mut h, heard) = open_with_squares(true, &[("big", "u-kim", "5,5,195,295")]);
+        let center = h.state().views[0].viewport_rect().center();
+        for _ in 0..3 {
+            press_release(&mut h, center, center);
+        }
+        let big = || "big".to_string();
+        assert_eq!(
+            selections_and_clicks(&heard.borrow()),
+            vec![AnnotEvent::Selected(Some(big())), AnnotEvent::Clicked(big()), AnnotEvent::Clicked(big()), AnnotEvent::Clicked(big())],
+            "{:?}",
+            heard.borrow()
+        );
+        assert_eq!(
+            AnnotEvent::Clicked(big()).to_messages(),
+            vec![("pdfcraft:annot-clicked", serde_json::json!({"annotId": "big", "source": "user"}))]
+        );
+    }
+
+    /// Where annotations overlap, the click names the one it selects: the one drawn on top.
+    #[test]
+    fn a_click_where_annotations_overlap_names_the_one_on_top() {
+        let (mut h, heard) = open_with_squares(true, &[("under", "u-kim", "5,5,195,295"), ("over", "u-kim", "50,50,150,250")]);
+        let center = h.state().views[0].viewport_rect().center();
+        press_release(&mut h, center, center);
+        assert_eq!(selections_and_clicks(&heard.borrow()), vec![AnnotEvent::Selected(Some("over".into())), AnnotEvent::Clicked("over".into())]);
+    }
+
+    /// Moving an annotation by dragging it is no click; the program selecting one is none either.
+    #[test]
+    fn a_drag_or_the_programs_choice_is_no_click() {
+        let (mut h, heard) = open_with_squares(false, &[("mine", "alice", "50,50,150,250")]);
+        let center = h.state().views[0].viewport_rect().center();
+        press_release(&mut h, center, center + egui::vec2(40.0, 30.0));
+        let heard_now = heard.borrow().clone();
+        assert!(
+            heard_now.iter().any(|e| matches!(e, AnnotEvent::Changed { changes, .. } if changes.upserts.iter().any(|u| u.annot_id == "mine"))),
+            "the drag moved it: {heard_now:?}"
+        );
+        assert!(!heard_now.iter().any(|e| matches!(e, AnnotEvent::Clicked(_))), "{heard_now:?}");
+        let doc = h.state().views[0].id;
+        h.state_mut().select_annot(doc, "mine", false);
+        h.run_steps(3);
+        assert!(!heard.borrow().iter().any(|e| matches!(e, AnnotEvent::Clicked(_))), "{:?}", heard.borrow());
     }
 
     /// Five pages, a note near the bottom of page 3 and one near the top of page 1, selected in a read-only document.

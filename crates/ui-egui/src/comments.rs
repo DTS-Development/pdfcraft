@@ -516,6 +516,9 @@ pub struct CommentView {
     pub context_at: Option<(usize, [f64; 2])>,
     /// A one-shot tool just finished; the app returns to the Select tool unless pinned.
     pub tool_done: bool,
+    /// The comment a click on the page landed on this frame (page, index): told to the embedding
+    /// page as `annot-clicked` every time, the selected one again too. A drag is no click.
+    pub(crate) clicked: Option<(usize, usize)>,
 }
 
 impl CommentView {
@@ -1142,6 +1145,7 @@ fn select_input(
             }
             Some(a) => {
                 cv.selected = Some((cx.page, a.index));
+                cv.clicked = Some((cx.page, a.index));
                 cv.reveal = true;
                 consumed = true;
             }
