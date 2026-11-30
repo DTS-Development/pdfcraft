@@ -374,6 +374,15 @@ async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
 ///   rects of `goto`) or `pdfcraft:page-info-failed` `{ id, error }` (no document).
 ///   `pdfcraft:page-changed` `{ page }` (to the parent, page from 0) follows the page being read: once when the
 ///   first page of a document is drawn, then whenever it changes or another document comes to the front.
+/// - `pdfcraft:pointer-coords` (from the parent): `{ enabled, show? }` turns on (`true`) or off telling where the
+///   pointer is on a page and where a page is clicked, for every document, also those opened later, until it is sent
+///   again; off at start. While on, `pdfcraft:pointer-moved` `{ page, x, y }` (to the parent) says where the pointer is:
+///   page from 0, `x`, `y` in points on the page as shown (the space of `stamp-place`, the crop box's top-left corner at
+///   0, 0, upright whatever the page's `/Rotate` or the view's turn), or `{ page: null }` off every page (between pages,
+///   outside the document area, or with a dialog, menu or popup over it). At most one a frame, only when it changed.
+///   `pdfcraft:page-clicked` `{ page, x, y }` follows every click (no drag) of the primary button on a page, also on a
+///   comment (after its `annot-clicked`), a link or with a tool armed; the click still does what it does. With
+///   `show: true` the place is also written next to the pointer.
 /// - `pdfcraft:opened` (to the parent): once for each `pdfcraft:open`, when a page of that document was first drawn
 ///   (`ready` only says the app listens).
 /// - `pdfcraft:dirty` (to the parent): `{ dirty }` whenever unsaved work appears or goes away.
@@ -829,7 +838,7 @@ mod host {
             Box::new(move |event| bridge.post_view(event))
         }
 
-        /// Hear `pdfcraft:goto`, `pdfcraft:highlight`, `pdfcraft:highlight-clear` and `pdfcraft:page-info` from the parent. A request that
+        /// Hear `pdfcraft:goto`, `pdfcraft:highlight`, `pdfcraft:highlight-clear`, `pdfcraft:page-info` and `pdfcraft:pointer-coords` from the parent. A request that
         /// can't be read is answered with its `-failed` message when it has an `id`.
         pub fn listen_view(&self, views: pdfcraft_ui_egui::ViewInbox, ctx: egui::Context) {
             let bridge = self.clone();
@@ -841,7 +850,7 @@ mod host {
                 }
                 let data = event.data();
                 let Some(kind) = string(&data, "type") else { return };
-                let Some(name) = kind.strip_prefix("pdfcraft:").filter(|n| matches!(*n, "goto" | "highlight" | "highlight-clear" | "page-info"))
+                let Some(name) = kind.strip_prefix("pdfcraft:").filter(|n| matches!(*n, "goto" | "highlight" | "highlight-clear" | "page-info" | "pointer-coords"))
                 else {
                     return;
                 };
@@ -875,7 +884,7 @@ mod host {
             }
         }
 
-        /// Tell the parent about the view: `pdfcraft:opened`, `goto-done`, `goto-failed`, `highlight-done`, `highlight-failed`, `page-info-done`, `page-info-failed`, `page-changed`.
+        /// Tell the parent about the view: `pdfcraft:opened`, `goto-done`, `goto-failed`, `highlight-done`, `highlight-failed`, `page-info-done`, `page-info-failed`, `page-changed`, `pointer-moved`, `page-clicked`.
         pub fn post_view(&self, event: &pdfcraft_ui_egui::ViewEvent) {
             let (name, fields) = event.to_message();
             let mut pairs: Vec<(&str, JsValue)> = vec![("type", format!("pdfcraft:{name}").into())];
@@ -884,10 +893,16 @@ mod host {
                     pairs.push((key, text.into()));
                 }
             }
-            // Numbers (`current`, `page`) and the page list of `page-info-done`.
-            for key in ["current", "page"] {
-                if let Some(n) = fields.get(key).and_then(|v| v.as_f64()) {
-                    pairs.push((key, n.into()));
+            // Numbers (`current`, `page`, `x`, `y`), a `page` of null (`pointer-moved` off every page) and the page list of `page-info-done`.
+            for key in ["current", "page", "x", "y"] {
+                match fields.get(key) {
+                    Some(serde_json::Value::Null) => pairs.push((key, JsValue::NULL)),
+                    Some(v) => {
+                        if let Some(n) = v.as_f64() {
+                            pairs.push((key, n.into()));
+                        }
+                    }
+                    None => {}
                 }
             }
             if let Some(list) = fields.get("pages").and_then(|v| v.as_array()) {

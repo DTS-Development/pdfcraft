@@ -58,6 +58,17 @@ pub enum ViewCommand {
     ClearHighlight,
     /// `pdfcraft:page-info`: the page count, every page's size and the page being read.
     PageInfo { id: String },
+    /// `pdfcraft:pointer-coords`: tell (or stop telling) where the pointer is on a page and where a page is clicked,
+    /// for every document until sent again; `show` also writes the place next to the pointer.
+    PointerCoords { enabled: bool, show: bool },
+}
+
+/// A place on a page: the page (from 0) and a point in points on the page as shown, the same as `stamp-place`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PagePoint {
+    pub page: usize,
+    pub x: f64,
+    pub y: f64,
 }
 
 /// One page's size in points as shown (turned by the page's `/Rotate`, upright), and that `/Rotate`.
@@ -101,10 +112,18 @@ pub enum ViewEvent {
     PageChanged {
         page: usize,
     },
+    /// While `pointer-coords` is on: where the pointer is now, `None` off every page. At most one a frame, only on a change.
+    PointerMoved {
+        at: Option<PagePoint>,
+    },
+    /// While `pointer-coords` is on: a click (no drag) of the primary button on a page.
+    PageClicked {
+        at: PagePoint,
+    },
 }
 
 impl ViewCommand {
-    /// Read a `pdfcraft:goto`, `pdfcraft:highlight` or `pdfcraft:highlight-clear` message (`kind` is the part after
+    /// Read a `pdfcraft:goto`, `pdfcraft:highlight`, `pdfcraft:highlight-clear`, `pdfcraft:page-info` or `pdfcraft:pointer-coords` message (`kind` is the part after
     /// `pdfcraft:`) from its JSON. A rect is `{ x, y, width, height }`. The error says what was wrong.
     pub fn from_json(kind: &str, v: &serde_json::Value) -> Result<Self, String> {
         let id = || v.get("id").and_then(|x| x.as_str()).map(str::to_string).ok_or_else(|| "id must be a string".to_string());
@@ -141,6 +160,14 @@ impl ViewCommand {
             }
             "highlight-clear" => Ok(Self::ClearHighlight),
             "page-info" => Ok(Self::PageInfo { id: id()? }),
+            "pointer-coords" => {
+                let enabled = v.get("enabled").and_then(|x| x.as_bool()).ok_or("enabled must be a boolean")?;
+                let show = match v.get("show") {
+                    None | Some(serde_json::Value::Null) => false,
+                    Some(x) => x.as_bool().ok_or("show must be a boolean")?,
+                };
+                Ok(Self::PointerCoords { enabled, show })
+            }
             other => Err(format!("unknown view message {other}")),
         }
     }
@@ -166,6 +193,9 @@ impl ViewEvent {
             ),
             Self::PageInfoFailed { id, error } => ("page-info-failed", json!({ "id": id, "error": error })),
             Self::PageChanged { page } => ("page-changed", json!({ "page": page })),
+            Self::PointerMoved { at: None } => ("pointer-moved", json!({ "page": null })),
+            Self::PointerMoved { at: Some(p) } => ("pointer-moved", json!({ "page": p.page, "x": p.x, "y": p.y })),
+            Self::PageClicked { at: p } => ("page-clicked", json!({ "page": p.page, "x": p.x, "y": p.y })),
         }
     }
 }
@@ -321,6 +351,11 @@ impl PdfCraftApp {
                         Err(error) => ViewEvent::PageInfoFailed { id, error },
                     });
                     false
+                }
+                ViewCommand::PointerCoords { enabled, .. } => {
+                    // Forget what was told, so turning it on again tells the place at once.
+                    self.pointer_coords = crate::host_pointer::PointerCoords { enabled, sent: None };
+                    true
                 }
             };
             if changed {

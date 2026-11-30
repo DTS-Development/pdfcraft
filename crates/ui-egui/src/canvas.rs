@@ -418,6 +418,10 @@ pub struct DocView {
     pub flash: Option<(usize, [f32; 4], f64)>,
     /// The host's transient highlight (`pdfcraft:highlight`): drawn over the page, never part of the file.
     pub host_highlight: Option<crate::host_view::HostHighlight>,
+    /// Where the pointer is on a page this frame (page, point as shown), when nothing lies over it; and the place of a
+    /// primary click (no drag) this frame. Left by the canvas for the host (`pointer-coords`), taken every frame.
+    pub(crate) pointer_at: Option<(usize, [f32; 2])>,
+    pub(crate) page_click: Option<(usize, [f32; 2])>,
     /// A page of this document has been drawn (or failed to be): the host's `opened` waits for it.
     pub(crate) first_painted: bool,
     /// Compare files: differences shaded on this document's pages (page, user-space box, colour).
@@ -757,6 +761,8 @@ impl DocView {
             single_edges: None,
             flash: None,
             host_highlight: None,
+            pointer_at: None,
+            page_click: None,
             first_painted: false,
             compare_marks: Vec::new(),
             compare_alpha: 0.28,
@@ -3815,6 +3821,14 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
         if let Some(p) = pressed_page {
             current = p;
         }
+        // For the host's `pointer-coords`: the page under the pointer, unless a dialog, menu or popup lies over it.
+        view.pointer_at = pointer.filter(|_| unobstructed && ui.rect_contains_pointer(avail)).and_then(|p| {
+            view.screen_xforms.iter().find(|(_, xf)| xf.rect.contains(p)).map(|(i, xf)| {
+                let (x, y) = xf.screen_to_view(p);
+                (*i, [x, y])
+            })
+        });
+        view.page_click = view.pointer_at.filter(|_| ui.input(|i| i.pointer.primary_clicked()));
         if view.continuous {
             view.current = current;
         }
