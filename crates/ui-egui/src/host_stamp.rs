@@ -1449,7 +1449,7 @@ mod flow_tests {
         assert_eq!(stamps_on(&h), vec![0, 1]);
     }
 
-    /// A single stamp the host withdrew is dropped the same way, and only a cancel that came after
+    /// A single stamp or a signing the host withdrew is dropped the same way, and only a cancel that came after
     /// a request withdraws it: the same request sent again after the cancel is stamped once.
     #[test]
     fn a_cancel_drops_only_what_came_before_it() {
@@ -1457,17 +1457,20 @@ mod flow_tests {
         {
             let mut q = h.state().stamp_inbox.lock().unwrap();
             q.push(place("one", 0, 10.0, 10.0, None, png()));
+            q.push(sign_in("sign", "vb"));
             q.push(batch("many", None, 0.0, 0.0, None, false, png()));
             q.push(StampCommand::Cancel { id: "one".into() });
+            q.push(StampCommand::Cancel { id: "sign".into() });
             q.push(StampCommand::Cancel { id: "many".into() });
             q.push(batch("many", Some(vec![1]), 0.0, 0.0, None, false, png()));
         }
         h.run_steps(2);
         let events = ev.borrow();
         assert!(matches!(&events[0], StampEvent::Failed { id, error } if id == "one" && error.contains("cancelled")), "{events:?}");
-        assert!(matches!(&events[1], StampEvent::Failed { id, error } if id == "many" && error.contains("cancelled")), "{events:?}");
-        assert!(matches!(&events[2], StampEvent::PlacedMany { id, stamps } if id == "many" && stamps.len() == 1), "{events:?}");
-        assert_eq!(events.len(), 3, "{events:?}");
+        assert!(matches!(&events[1], StampEvent::Failed { id, error } if id == "sign" && error.contains("cancelled")), "{events:?}");
+        assert!(matches!(&events[2], StampEvent::Failed { id, error } if id == "many" && error.contains("cancelled")), "{events:?}");
+        assert!(matches!(&events[3], StampEvent::PlacedMany { id, stamps } if id == "many" && stamps.len() == 1), "{events:?}");
+        assert_eq!(events.len(), 4, "{events:?}");
         drop(events);
         assert_eq!(stamps_on(&h), vec![1]);
     }

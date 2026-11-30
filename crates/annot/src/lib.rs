@@ -661,6 +661,9 @@ impl ReviewState {
 thread_local! {
     /// The pages [`with_page_refs`] holds while its edits run.
     static HELD_PAGES: std::cell::RefCell<Option<std::rc::Rc<[ObjRef]>>> = const { std::cell::RefCell::new(None) };
+    /// Debug builds: the document the held pages were last checked against (its address), so the walk is done once.
+    #[cfg(debug_assertions)]
+    static HELD_CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Runs `f` with the page lookups answered from `refs` instead of a walk of the page tree each.
@@ -668,28 +671,34 @@ thread_local! {
 /// otherwise walk every page several times, making the batch quadratic in its pages).
 ///
 /// The held pages answer every lookup on this thread, whatever the document: inside `f`, look up
-/// no other document's pages through this crate (debug builds check the page count).
+/// no other document's pages through this crate (debug builds check them against a walk of the page tree).
 pub fn with_page_refs<R>(refs: Vec<ObjRef>, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<std::rc::Rc<[ObjRef]>>);
     impl Drop for Restore {
         fn drop(&mut self) {
             HELD_PAGES.with(|h| *h.borrow_mut() = self.0.take());
+            #[cfg(debug_assertions)]
+            HELD_CHECKED.with(|c| c.set(0));
         }
     }
+    #[cfg(debug_assertions)]
+    HELD_CHECKED.with(|c| c.set(0));
     let _restore = Restore(HELD_PAGES.with(|h| h.borrow_mut().replace(refs.into())));
     f()
 }
 
-/// The held pages, if any. Debug builds check they are `doc`'s by its page count (`/Count`).
+/// The held pages, if any. Debug builds check they are `doc`'s against a walk of its page tree, once per document:
+/// not by `/Count`, which a damaged file can have wrong.
 fn held_pages(doc: &Document) -> Option<std::rc::Rc<[ObjRef]>> {
     let held = HELD_PAGES.with(|h| h.borrow().clone())?;
-    debug_assert!(
-        {
-            let count = doc.root().and_then(|r| doc.get(r).as_dict().and_then(|d| d.reference(b"Pages"))).and_then(|p| doc.get(p).as_dict().and_then(|d| d.get(b"Count")).and_then(|c| doc.resolve(c).as_int()));
-            count.is_none_or(|n| n == held.len() as i64)
-        },
-        "held pages belong to another document"
-    );
+    #[cfg(debug_assertions)]
+    {
+        let at = std::ptr::from_ref(doc) as usize;
+        if HELD_CHECKED.with(|c| c.get()) != at {
+            debug_assert!(walk_page_refs(doc).is_ok_and(|walked| *walked == *held), "held pages belong to another document");
+            HELD_CHECKED.with(|c| c.set(at));
+        }
+    }
     Some(held)
 }
 
@@ -698,6 +707,11 @@ pub fn page_refs(doc: &Document) -> Result<Vec<ObjRef>, AnnotError> {
     if let Some(held) = held_pages(doc) {
         return Ok(held.to_vec());
     }
+    walk_page_refs(doc)
+}
+
+/// The page object of each leaf page, in order, from the page tree.
+fn walk_page_refs(doc: &Document) -> Result<Vec<ObjRef>, AnnotError> {
     let root = doc.root().ok_or(AnnotError::NoPageTree)?;
     let pages = doc.get(root).as_dict().and_then(|d| d.reference(b"Pages")).ok_or(AnnotError::NoPageTree)?;
     let mut out = Vec::new();

@@ -1483,6 +1483,39 @@ mod tests {
         assert_eq!(selections_and_clicks(&heard.borrow()), vec![AnnotEvent::Selected(Some("over".into())), AnnotEvent::Clicked("over".into())]);
     }
 
+    /// With `pointer-coords` on, a click on an annotation is told as `annot-clicked` first and then
+    /// as `page-clicked`, in the same frame.
+    #[test]
+    fn a_click_on_an_annotation_is_told_before_the_page_click() {
+        use crate::host_view::ViewEvent;
+        let told: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+        let (annots, view) = (told.clone(), told.clone());
+        let mut app = PdfCraftApp::new();
+        app.ownership_inbox.lock().unwrap().push(pdfcraft_engine::Ownership { read_only: true, ..share() });
+        app.startup_inbox.lock().unwrap().push(("a.pdf".into(), pdf()));
+        app.host_annots = Some(Box::new(move |e| {
+            if let AnnotEvent::Clicked(name) = e {
+                annots.borrow_mut().push(format!("annot-clicked {name}"));
+            }
+        }));
+        app.host_view = Some(Box::new(move |e| {
+            if let ViewEvent::PageClicked { at } = e {
+                view.borrow_mut().push(format!("page-clicked {}", at.page));
+            }
+        }));
+        app.pointer_coords.enabled = true;
+        let inbox = app.annot_inbox.clone();
+        let mut h = egui_kittest::Harness::builder().build_eframe(move |_| app);
+        for _ in 0..20 {
+            h.run_steps(2);
+        }
+        inbox.lock().unwrap().push(AnnotCommand::Reset { seq: 0, items: vec![remote_square("big", "u-kim", "5,5,195,295")] });
+        h.run_steps(4);
+        let center = h.state().views[0].viewport_rect().center();
+        press_release(&mut h, center, center);
+        assert_eq!(*told.borrow(), vec!["annot-clicked big".to_string(), "page-clicked 0".to_string()]);
+    }
+
     /// Moving an annotation by dragging it is no click; the program selecting one is none either.
     #[test]
     fn a_drag_or_the_programs_choice_is_no_click() {
