@@ -1677,8 +1677,12 @@ fn a_sign_box_is_a_centred_dashed_text_box_with_its_role() {
     let bs = d.get(b"BS").unwrap().as_dict().unwrap();
     assert_eq!((bs.name(b"S"), appearance::nums(bs, b"D")), (Some(&b"D"[..]), Some(vec![4.0, 3.0])));
     let content = ap_content(&doc, &d);
-    // A new box is quiet: light gray (#9CA3AF) 1 pt dashes, mid gray (#6B7280) 10 pt text.
-    assert!(content.contains("0.612 0.639 0.686 RG\n1 w\n[4 3] 0 d") && content.contains("/Helv 10 Tf\n0.42 0.447 0.502 rg"), "gray dashed border, gray text: {content}");
+    // A new box is quiet: light gray (#9CA3AF) 1 pt dashes, mid gray (#6B7280) 10 pt text. Each
+    // part on its own, so neither the operator order nor the font's resource name matters.
+    for part in ["0.612 0.639 0.686 RG", "1 w", "[4 3] 0 d", " 10 Tf", "0.42 0.447 0.502 rg"] {
+        assert!(content.contains(part), "gray dashed border, gray text: no `{part}` in {content}");
+    }
+    assert!(!content.contains("1 0 0 rg") && !content.contains("0 0 0 RG"), "no red text, no black border: {content}");
     assert!(d.get(b"C").is_none(), "no fill");
     // The Korean face (when this build bundles one) draws the label, in the screen and in the file.
     if pdfcraft_fonts::subset::face().is_some() {
