@@ -876,7 +876,7 @@
     {
       "grades": {
         "builder": "on",
-        "viewer": "locked"
+        "viewer": "on"
       },
       "id": "comment.import",
       "label": "Import comments…",
@@ -895,8 +895,8 @@
     },
     {
       "grades": {
-        "builder": "off",
-        "viewer": "off"
+        "builder": "on",
+        "viewer": "on"
       },
       "id": "comment.export",
       "label": "Export all comments to data file…",
@@ -916,7 +916,7 @@
     {
       "grades": {
         "builder": "on",
-        "viewer": "off"
+        "viewer": "on"
       },
       "id": "comment.summarize",
       "label": "Summarize comments",

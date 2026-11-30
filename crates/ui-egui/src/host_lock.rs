@@ -90,6 +90,8 @@ pub(crate) const VIEWER: &[&str] = &[
     "comment.replace",
     "comment.eraser",
     "comment.hide_all",
+    // Makes a new tab from the comments; nothing leaves the page.
+    "comment.summarize",
     "form.fields",
     "form.clear",
     "sign.panel",
@@ -131,7 +133,6 @@ pub(crate) const BUILDER: &[&str] = &[
     "edit.column_select",
     "edit.snapshot",
     "comment.stamp",
-    "comment.summarize",
     "edit.text",
     "edit.edit_text",
     "edit.link",
@@ -404,6 +405,19 @@ impl Grade {
     }
 }
 
+/// Commands the admin screen (`ppm/commands.json`) lists as on for both screens while the editor
+/// keeps its own grade. The host runs them from a panel of its own (export to XFDF, import) and
+/// reads the policy key as that panel's switch, so "on" by default lets turning one off be saved
+/// as `false`. The editor's own menu item and its work stay as [`grade`] says: the export leaves
+/// the page only when the policy turns it on, and a viewer is never offered the import the engine
+/// refuses it.
+pub(crate) const LISTED_ON: &[&str] = &["comment.export", "comment.import"];
+
+/// The grade `ppm/commands.json` shows for `id`: [`grade`], except [`LISTED_ON`].
+pub(crate) fn listed_grade(id: &str, scope: EditScope) -> Grade {
+    if LISTED_ON.contains(&id) { Grade::On } else { grade(id, scope) }
+}
+
 /// The grade of `id` for documents of `scope`. A command in no list is locked.
 pub(crate) fn grade(id: &str, scope: EditScope) -> Grade {
     if VIEWER.contains(&id) {
@@ -517,8 +531,8 @@ pub fn commands_manifest() -> String {
                 "labelKo": crate::i18n::tr(ko, c.label),
                 "location": c.menu.map(|m| vec![m]).unwrap_or_default(),
                 "grades": {
-                    "viewer": grade(c.id, EditScope::Viewer).name(),
-                    "builder": grade(c.id, EditScope::All).name(),
+                    "viewer": listed_grade(c.id, EditScope::Viewer).name(),
+                    "builder": listed_grade(c.id, EditScope::All).name(),
                 },
             })
         })
@@ -528,7 +542,7 @@ pub fn commands_manifest() -> String {
                 "label": p.label,
                 "labelKo": p.label_ko,
                 "location": Vec::<&str>::new(),
-                "grades": { "viewer": grade(p.id, EditScope::Viewer).name(), "builder": grade(p.id, EditScope::All).name() },
+                "grades": { "viewer": listed_grade(p.id, EditScope::Viewer).name(), "builder": listed_grade(p.id, EditScope::All).name() },
             })
         }))
         .collect();
@@ -850,7 +864,6 @@ mod tests {
         const NEEDS_NO_KIND: &[&str] = &[
             "comment.attach",
             "comment.stamp",
-            "comment.summarize",
             "doc.compare",
             "file.properties",
             "edit.column_select",
@@ -961,6 +974,50 @@ mod tests {
         app.session.set_open_ownership(viewer(&[("sign.fill.text", true)]));
         app.open_bytes("q.pdf", None, pdf()).unwrap();
         assert!(app.host_allows("sign.fill.text") && !app.host_allows("page.rotate"));
+    }
+
+    /// The admin screen lists the comments export and import as on (the host's own panel follows
+    /// the key), but the editor keeps its grade: no export to disk by default, no import for a
+    /// viewer whatever the policy says. The summary is on for a viewer in both.
+    #[test]
+    fn listed_on_commands_keep_the_editors_own_grade() {
+        let manifest: serde_json::Value = serde_json::from_str(&commands_manifest()).unwrap();
+        let grades = |id: &str| {
+            let c = manifest["commands"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap();
+            (c["grades"]["builder"].as_str().unwrap().to_string(), c["grades"]["viewer"].as_str().unwrap().to_string())
+        };
+        for id in ["comment.export", "comment.import", "comment.summarize"] {
+            assert_eq!(grades(id), ("on".into(), "on".into()), "{id}");
+        }
+        // Listed on, and only these differ from the editor's grade.
+        for c in COMMANDS {
+            for scope in [EditScope::Viewer, EditScope::All] {
+                assert_eq!(listed_grade(c.id, scope) != grade(c.id, scope), LISTED_ON.contains(&c.id) && grade(c.id, scope) != Grade::On, "{}", c.id);
+            }
+        }
+        assert_eq!((grade("comment.export", EditScope::All), grade("comment.export", EditScope::Viewer)), (Grade::Off, Grade::Off));
+        assert_eq!((grade("comment.import", EditScope::All), grade("comment.import", EditScope::Viewer)), (Grade::On, Grade::Locked));
+        assert_eq!(grade("comment.summarize", EditScope::Viewer), Grade::On);
+
+        // In the editor: nothing named, as the host sends a default it didn't change.
+        let mut app = locked();
+        let own = |scope, o: &[(&str, bool)]| with_policy(Ownership { scope, ..Default::default() }, o.iter().map(|(k, v)| (k.to_string(), *v)).collect());
+        app.session.set_open_ownership(own(EditScope::Viewer, &[]));
+        app.open_bytes("v.pdf", None, pdf()).unwrap();
+        assert!(!app.host_allows("comment.export") && !app.host_any(&["comment.export"]), "no export to disk");
+        assert!(!app.host_allows("comment.import"), "no import a viewer could never finish");
+        assert!(app.host_allows("comment.summarize"));
+        // A viewer's import stays shut even when the policy names it.
+        app.session.set_open_ownership(own(EditScope::Viewer, &[("comment.import", true)]));
+        app.open_bytes("v2.pdf", None, pdf()).unwrap();
+        assert!(!app.host_allows("comment.import"));
+        // A builder imports as before, and turning it off still hides it.
+        app.session.set_open_ownership(own(EditScope::All, &[]));
+        app.open_bytes("b.pdf", None, pdf()).unwrap();
+        assert!(app.host_allows("comment.import") && !app.host_allows("comment.export"));
+        app.session.set_open_ownership(own(EditScope::All, &[("comment.import", false), ("comment.summarize", false)]));
+        app.open_bytes("b2.pdf", None, pdf()).unwrap();
+        assert!(!app.host_allows("comment.import") && !app.host_allows("comment.summarize"));
     }
 
     /// One tool's file may leave only when a command of its own is on.
