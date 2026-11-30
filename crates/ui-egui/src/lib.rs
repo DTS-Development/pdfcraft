@@ -59,6 +59,7 @@ mod host_annots;
 mod host_bytes;
 mod host_compare;
 mod host_lock;
+mod host_pointer;
 mod host_popup;
 mod host_stamp;
 mod host_view;
@@ -78,8 +79,8 @@ pub use host_compare::{
 };
 pub use host_popup::{PopupAction, parse_actions as parse_popup_actions};
 pub use host_lock::{HOST_LOCK, commands_manifest, open_scope, parse_mode, policy_overrides, with_policy};
-pub use host_stamp::{HostStampFn, MAX_PNG_BYTES, SIGN_BOX_SIZE, StampCommand, StampEvent, StampInbox};
-pub use host_view::{HostViewFn, MAX_HIGHLIGHT_RECTS, PageSize, ViewCommand, ViewEvent, ViewInbox};
+pub use host_stamp::{HostStampFn, MAX_BATCH_PAGES, MAX_PNG_BYTES, SIGN_BOX_SIZE, StampBatch, StampCommand, StampEvent, StampInbox, StampPlacement};
+pub use host_view::{HostViewFn, MAX_HIGHLIGHT_RECTS, PagePoint, PageSize, ViewCommand, ViewEvent, ViewInbox};
 pub use pdfcraft_engine::{AnnotChanges, RejectedAnnot, RemoteAnnot};
 pub use pdfcraft_engine::{EditClass, EditClasses, EditScope, Ownership, XFDF_LEN_MAX, XFDF_LEN_MIN};
 pub use watermark::WatermarkStyle;
@@ -725,6 +726,8 @@ pub struct PdfCraftApp {
     pub(crate) page_sent: Option<(pdfcraft_engine::DocId, usize)>,
     /// The newest `goto` heard so far (its [`host_view::Seq`]).
     pub(crate) goto_seq: u64,
+    /// `pdfcraft:pointer-coords`: whether the host hears where the pointer is and where a page is clicked.
+    pub(crate) pointer_coords: host_pointer::PointerCoords,
     /// What the host set with `pdfcraft:annots-visible`: (hidden, keep signatures, how many times it was set). Each
     /// document is brought to it once per setting (`comments_applied`), so the menu's own toggle still works after.
     pub(crate) comments_host: Option<(bool, bool, u64)>,
@@ -1141,6 +1144,7 @@ impl PdfCraftApp {
             opened_wait: None,
             page_sent: None,
             goto_seq: 0,
+            pointer_coords: Default::default(),
             comments_host: None,
             popup_actions: std::sync::Arc::new(Vec::new()),
             comments_applied: Default::default(),
@@ -3662,6 +3666,8 @@ impl eframe::App for PdfCraftApp {
         });
         self.process_pending_edits();
         self.host_annots_tick();
+        // After the annotations: a click on one is told as `annot-clicked`, then as `page-clicked`.
+        self.host_pointer_tick();
         palette::show(self, &ctx);
         dialogs::show(self, &ctx);
         self.show_progress(&ctx);

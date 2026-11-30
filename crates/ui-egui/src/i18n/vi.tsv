@@ -2724,3 +2724,4 @@ compare viewer	Red: words only in {a} or changed / Green: words only in {b} or c
 compare viewer	Only the first {n} pages were compared ({an} {a}, {bn} {b}).	Chỉ so sánh {n} trang đầu ({an} {a}, {bn} {b}).
 compare viewer	{name} + overlay	{name} + chồng lớp
 compare viewer	Couldn't build the overlay.	Không thể tạo bản chồng lớp.
+	Page {p} · x {x} · y {y} pt	Trang {p} · x {x} · y {y} pt

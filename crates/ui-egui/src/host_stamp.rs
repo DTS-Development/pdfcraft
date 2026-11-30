@@ -22,6 +22,16 @@ const MAX_PIXELS: u64 = 16 << 20;
 /// The most bytes a PNG may have; the bridge checks it before copying the bytes into memory.
 pub const MAX_PNG_BYTES: usize = MAX_STAMP_BYTES;
 
+/// The most pages one `pdfcraft:stamps-place` stamps (a list that long, or `all` on a longer document, is refused).
+pub const MAX_BATCH_PAGES: usize = 5000;
+
+/// The most bytes of picture and metadata one `pdfcraft:stamps-place` adds in all: pages x (PNG + meta).
+/// The file holds the picture once, but every stamp goes to the host's `annots-changed` with its own
+/// copy (base64, a third larger), all made in one frame: 64 MB keeps that near 90 MB of text, far
+/// from the wasm32 4 GB, and still lets a 12 KB signature with a metadata text under 1 KB go on all 5000 pages (13,421
+/// bytes a page).
+pub const MAX_BATCH_BYTES: usize = 64 << 20;
+
 /// What the host asks for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum StampCommand {
@@ -60,6 +70,8 @@ pub enum StampCommand {
         bytes: Vec<u8>,
         meta: String,
     },
+    /// The same stamp on many pages at once (`pdfcraft:stamps-place`), one undoable edit.
+    PlaceMany(StampBatch),
     /// Sign in a sign box (`pdfcraft:sign-in-box`): like `Place`, but the sign box named `annot_id`
     /// (its `/NM`) is removed in the same edit and the stamp is sealed, so it can't be changed.
     SignIn {
@@ -99,16 +111,58 @@ pub enum StampCommand {
     },
 }
 
+/// A `pdfcraft:stamps-place` request: one picture put on `pages` with the same corner and size.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StampBatch {
+    pub id: String,
+    /// 0-based pages, or `None` for every page of the document.
+    pub pages: Option<Vec<usize>>,
+    /// Top-left corner in PDF points on each page as shown, as in `Place`.
+    pub x: f64,
+    pub y: f64,
+    /// Width and height together, or `None` for the PNG's natural size.
+    pub size: Option<(f64, f64)>,
+    /// Move the stamp (and shrink it, ratio kept, when it is larger than the page) to lie inside
+    /// each page instead of refusing a page it doesn't start on.
+    pub fit: bool,
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub meta: String,
+}
+
 /// Width and height of a sign box on the page, in PDF points.
 pub const SIGN_BOX_SIZE: (f64, f64) = (180.0, 60.0);
+
+/// Where a stamp or sign box landed: its 0-based page and `[x, y, width, height]` in PDF points
+/// on the page as shown (top-left origin, the page's `/Rotate` applied), the space `Place` takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StampPlacement {
+    pub page: usize,
+    pub rect: [f64; 4],
+}
 
 /// What the host is told.
 #[derive(Clone, Debug, PartialEq)]
 pub enum StampEvent {
-    Armed { id: String },
-    Placed { id: String, page: usize },
-    Cancelled { id: String },
-    Failed { id: String, error: String },
+    Armed {
+        id: String,
+    },
+    Placed {
+        id: String,
+        at: StampPlacement,
+    },
+    /// Every stamp of a `PlaceMany`, in page order.
+    PlacedMany {
+        id: String,
+        stamps: Vec<StampPlacement>,
+    },
+    Cancelled {
+        id: String,
+    },
+    Failed {
+        id: String,
+        error: String,
+    },
 }
 
 /// Requests from the host, drained every frame.
@@ -210,6 +264,30 @@ pub(crate) fn natural_size(px_w: u32, px_h: u32) -> (f64, f64) {
     (w * scale, h * scale)
 }
 
+/// A rectangle in user space as `[x, y, width, height]` on the page as shown (the inverse of [`view_rect_to_user`]).
+pub(crate) fn user_rect_to_view(page: &pdfcraft_render::PageInfo, rect: [f32; 4]) -> [f64; 4] {
+    let [a, b] = [(rect[0], rect[1]), (rect[2], rect[3])].map(|(x, y)| page.user_to_view(x, y).map(f64::from));
+    let (x0, y0) = (a[0].min(b[0]), a[1].min(b[1]));
+    [x0, y0, a[0].max(b[0]) - x0, a[1].max(b[1]) - y0]
+}
+
+/// Where one stamp of a batch goes on `page`: as asked (its corner must lie on the page, as for
+/// `Place`), or with `fit` shrunk to the page if larger (ratio kept) and moved to lie inside it.
+pub(crate) fn batch_place(page: &pdfcraft_render::PageInfo, x: f64, y: f64, (w, h): (f64, f64), fit: bool) -> Result<[f64; 4], String> {
+    if !fit {
+        validate_place(page, x, y, Some((w, h)))?;
+        return Ok([x, y, w, h]);
+    }
+    if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
+        return Err("x, y, width and height must be finite numbers".into());
+    }
+    let (pw, ph) = (f64::from(page.width), f64::from(page.height));
+    let k = (pw / w).min(ph / h).min(1.0);
+    let (w, h) = (w * k, h * k);
+    // Not `clamp`: rounding may leave the far bound a hair below zero.
+    Ok([x.min(pw - w).max(0.0), y.min(ph - h).max(0.0), w, h])
+}
+
 /// Check where a `pdfcraft:stamp-place` puts the stamp: finite numbers, the top-left corner on the page.
 pub(crate) fn validate_place(page: &pdfcraft_render::PageInfo, x: f64, y: f64, size: Option<(f64, f64)>) -> Result<(), String> {
     let (w, h) = size.unwrap_or((1.0, 1.0));
@@ -275,7 +353,7 @@ impl PdfCraftApp {
         size: Option<(f64, f64)>,
         page: Option<usize>,
         at: Option<(f64, f64)>,
-    ) -> Result<usize, String> {
+    ) -> Result<StampPlacement, String> {
         validate_sign_box(id, &role, signer.as_deref(), &label)?;
         let (index, doc) = self.active_ids().ok_or("no document is open")?;
         let state = self.session.get(doc).ok_or("no document is open")?;
@@ -289,14 +367,56 @@ impl PdfCraftApp {
         };
         let rect = sign_box_rect_for(state.info.pages.get(page).ok_or("the document has no pages")?, size, at)?;
         let author = self.comment_prefs.author.clone();
-        if self.apply_edit(pdfcraft_engine::Edit::AddSignBox { page, rect, role, signer, label, author }) {
-            self.quick_tool = QuickTool::Select;
-            // The new box is selected by this program, not by the user: the page is told so.
-            self.api_selected = self.views[index].comments.selected.and_then(|(p, i)| self.annot_name(doc, p, i));
-            Ok(page)
-        } else {
-            Err(self.toast.as_ref().map(|(m, _)| m.clone()).unwrap_or_else(|| "the sign box could not be placed".to_string()))
+        let placed =
+            self.apply_placing_one(pdfcraft_engine::Edit::AddSignBox { page, rect, role, signer, label, author }, "the sign box could not be placed")?;
+        self.quick_tool = QuickTool::Select;
+        // The new box is selected by this program, not by the user: the page is told so.
+        self.api_selected = self.views[index].comments.selected.and_then(|(p, i)| self.annot_name(doc, p, i));
+        Ok(placed)
+    }
+
+    /// [`Self::apply_placing`] for an edit that adds one stamp or sign box. Accepted is placed: should
+    /// the new annotation not be found, the rectangle asked for is reported rather than a failure.
+    pub(crate) fn apply_placing_one(&mut self, edit: pdfcraft_engine::Edit, failed: &str) -> Result<StampPlacement, String> {
+        use pdfcraft_engine::Edit;
+        let asked = match &edit {
+            Edit::AddCustomStamp { page, rect, .. } | Edit::AddSignBox { page, rect, .. } | Edit::SignInBox { page, rect, .. } => Some((*page, *rect)),
+            _ => None,
+        };
+        let placed = self.apply_placing(edit, failed)?;
+        placed
+            .into_iter()
+            .next()
+            .or_else(|| {
+                let (page, rect) = asked?;
+                let info = self.active_ids().and_then(|(_, d)| self.session.get(d))?.info.pages.get(page)?;
+                Some(StampPlacement { page, rect: user_rect_to_view(info, rect.map(|v| v as f32)) })
+            })
+            .ok_or_else(|| "the placed annotation was not found".to_string())
+    }
+
+    /// Apply an edit that adds stamps or sign boxes and read where they landed, in page order, from
+    /// the document itself (natural sizes, turned pages and rounding included). `failed` is the
+    /// reason when the edit is refused without a message of its own.
+    pub(crate) fn apply_placing(&mut self, edit: pdfcraft_engine::Edit, failed: &str) -> Result<Vec<StampPlacement>, String> {
+        let names = |app: &Self| -> std::collections::HashSet<String> {
+            let doc = app.active_ids().and_then(|(_, d)| app.session.get(d));
+            doc.map(|d| d.info.annotations.iter().filter_map(|a| a.name.clone()).collect()).unwrap_or_default()
+        };
+        let before = names(self);
+        if !self.apply_edit(edit) {
+            return Err(self.toast.as_ref().map(|(m, _)| m.clone()).unwrap_or_else(|| failed.to_string()));
         }
+        let Some(doc) = self.active_ids().and_then(|(_, d)| self.session.get(d)) else { return Ok(Vec::new()) };
+        let mut placed: Vec<StampPlacement> = doc
+            .info
+            .annotations
+            .iter()
+            .filter(|a| !a.is_reply() && a.subtype != "Popup" && a.name.as_ref().is_some_and(|n| !before.contains(n)))
+            .filter_map(|a| Some(StampPlacement { page: a.page, rect: user_rect_to_view(doc.info.pages.get(a.page)?, a.rect) }))
+            .collect();
+        placed.sort_by_key(|p| p.page);
+        Ok(placed)
     }
 
     /// Stamp a PNG at the given place at once (the same edit as a click, so undo and saving are
@@ -313,7 +433,7 @@ impl PdfCraftApp {
         bytes: Vec<u8>,
         meta: &str,
         sign_box: Option<&str>,
-    ) -> Result<usize, String> {
+    ) -> Result<StampPlacement, String> {
         let (_, doc) = self.active_ids().ok_or("no document is open")?;
         let state = self.session.get(doc).ok_or("no document is open")?;
         if !state.allows_annotation() {
@@ -351,11 +471,63 @@ impl PdfCraftApp {
             Some(index) => pdfcraft_engine::Edit::SignInBox { page, index, rect, name: armed.name, file, author, meta: armed.meta },
             None => pdfcraft_engine::Edit::AddCustomStamp { page, rect, name: armed.name, file, author, extra: Some(("PpmStamp".into(), armed.meta)) },
         };
-        if self.apply_edit(edit) {
-            Ok(page)
-        } else {
-            Err(self.toast.as_ref().map(|(m, _)| m.clone()).unwrap_or_else(|| "the stamp could not be placed".to_string()))
+        self.apply_placing_one(edit, "the stamp could not be placed")
+    }
+
+    /// Stamp one PNG on many pages at once (`pdfcraft:stamps-place`): the checks of `Place` for
+    /// each page, then one edit, so one undo takes every stamp away and a page that fails stamps none.
+    fn place_stamps(&mut self, batch: StampBatch) -> Result<Vec<StampPlacement>, String> {
+        let StampBatch { id, pages, x, y, size, fit, name, bytes, meta } = batch;
+        let (_, doc) = self.active_ids().ok_or("no document is open")?;
+        let state = self.session.get(doc).ok_or("no document is open")?;
+        if !state.allows_annotation() {
+            return Err("the document doesn't allow comments".into());
         }
+        let count = state.info.pages.len();
+        let mut pages = match pages {
+            None if count > MAX_BATCH_PAGES => return Err(format!("the document has more than {MAX_BATCH_PAGES} pages")),
+            None => (0..count).collect(),
+            Some(p) if p.is_empty() => return Err("pages must not be empty".into()),
+            Some(p) if p.len() > MAX_BATCH_PAGES => return Err(format!("at most {MAX_BATCH_PAGES} pages at once")),
+            Some(p) => p,
+        };
+        // Pages are named from 1 in reasons, as the host gives them.
+        if let Some(p) = pages.iter().find(|&&p| p >= count) {
+            return Err(format!("page {} is out of range", p + 1));
+        }
+        pages.sort_unstable();
+        if pages.windows(2).any(|w| w[0] == w[1]) {
+            return Err("a page is given twice".into());
+        }
+        let (w, h) = match size {
+            Some(size) => size,
+            None => {
+                let reader = png::Decoder::new(std::io::Cursor::new(&bytes)).read_info().map_err(|e| format!("not a readable PNG: {e}"))?;
+                natural_size(reader.info().width, reader.info().height)
+            }
+        };
+        let armed = validate(&id, &name, bytes, w, h, &meta)?;
+        if pages.len().saturating_mul(armed.png.len() + armed.meta.len()) > MAX_BATCH_BYTES {
+            return Err(format!("the stamps are too large together (pages x (picture + meta) at most {} MB)", MAX_BATCH_BYTES >> 20));
+        }
+        let author = self.comment_prefs.author.clone();
+        let mut edits = Vec::with_capacity(pages.len());
+        for page in pages {
+            let info = &state.info.pages[page];
+            let [x, y, w, h] = batch_place(info, x, y, (w, h), fit).map_err(|e| format!("page {}: {e}", page + 1))?;
+            // Every stamp holds the same bytes (`Arc`): the engine embeds the picture once for all.
+            let file = pdfcraft_engine::MarkFile { name: "stamp.png".into(), bytes: armed.png.clone(), page: 0 };
+            let extra = Some(("PpmStamp".to_string(), armed.meta.clone()));
+            edits.push(pdfcraft_engine::Edit::AddCustomStamp {
+                page,
+                rect: view_rect_to_user(info, x, y, w, h),
+                name: armed.name.clone(),
+                file,
+                author: author.clone(),
+                extra,
+            });
+        }
+        self.apply_placing(pdfcraft_engine::Edit::Batch { label: "Add stamp".into(), edits }, "the stamps could not be placed")
     }
 
     /// Give every open document the watermark the host set (or none), redrawing those that differ.
@@ -403,13 +575,22 @@ impl PdfCraftApp {
             && let Some(armed) = self.armed_stamp.take()
         {
             match outcome {
-                Ok(page) => self.emit_stamp(StampEvent::Placed { id: armed.id, page }),
+                Ok(at) => self.emit_stamp(StampEvent::Placed { id: armed.id, at }),
                 Err(error) => self.emit_stamp(StampEvent::Failed { id: armed.id, error }),
             }
         }
         let commands: Vec<StampCommand> = self.stamp_inbox.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
-        for command in commands {
+        // A placement the host withdrew before it was taken (the bridge cancels one that timed out,
+        // as when the tab was hidden and no frame ran) is dropped, so a retry doesn't stamp twice.
+        // Only a cancel that came after it counts: a request sent again after the cancel stays.
+        let cancels: std::collections::HashMap<String, usize> =
+            commands.iter().enumerate().filter_map(|(at, c)| if let StampCommand::Cancel { id } = c { Some((id.clone(), at)) } else { None }).collect();
+        let withdrawn = |at: usize, id: &str| cancels.get(id).is_some_and(|&c| c > at);
+        for (at, command) in commands.into_iter().enumerate() {
             match command {
+                StampCommand::Place { id, .. } | StampCommand::SignIn { id, .. } if withdrawn(at, &id) => {
+                    self.emit_stamp(StampEvent::Failed { id, error: "the request was cancelled".into() });
+                }
                 StampCommand::Add { id, name, bytes, width, height, meta } => {
                     // A new request replaces the one still waiting.
                     self.disarm_stamp();
@@ -433,21 +614,32 @@ impl PdfCraftApp {
                 StampCommand::AddSignBox { id, role, signer, label, size, page, at } => {
                     self.disarm_stamp();
                     match self.place_sign_box(&id, role, signer, label, size, page, at) {
-                        Ok(page) => self.emit_stamp(StampEvent::Placed { id, page }),
+                        Ok(at) => self.emit_stamp(StampEvent::Placed { id, at }),
                         Err(error) => self.emit_stamp(StampEvent::Failed { id, error }),
                     }
                 }
                 StampCommand::Place { id, page, x, y, size, name, bytes, meta } => {
                     self.disarm_stamp();
                     match self.place_stamp(&id, page, x, y, size, &name, bytes, &meta, None) {
-                        Ok(page) => self.emit_stamp(StampEvent::Placed { id, page }),
+                        Ok(at) => self.emit_stamp(StampEvent::Placed { id, at }),
+                        Err(error) => self.emit_stamp(StampEvent::Failed { id, error }),
+                    }
+                }
+                StampCommand::PlaceMany(batch) if withdrawn(at, &batch.id) => {
+                    self.emit_stamp(StampEvent::Failed { id: batch.id, error: "the request was cancelled".into() });
+                }
+                StampCommand::PlaceMany(batch) => {
+                    self.disarm_stamp();
+                    let id = batch.id.clone();
+                    match self.place_stamps(batch) {
+                        Ok(stamps) => self.emit_stamp(StampEvent::PlacedMany { id, stamps }),
                         Err(error) => self.emit_stamp(StampEvent::Failed { id, error }),
                     }
                 }
                 StampCommand::SignIn { id, annot_id, page, x, y, size, name, bytes, meta } => {
                     self.disarm_stamp();
                     match self.place_stamp(&id, page, x, y, size, &name, bytes, &meta, Some(&annot_id)) {
-                        Ok(page) => self.emit_stamp(StampEvent::Placed { id, page }),
+                        Ok(at) => self.emit_stamp(StampEvent::Placed { id, at }),
                         Err(error) => self.emit_stamp(StampEvent::Failed { id, error }),
                     }
                 }
@@ -543,6 +735,37 @@ mod tests {
 
     fn page(width: f32, height: f32, rotation: u16, crop: [f32; 4]) -> pdfcraft_render::PageInfo {
         pdfcraft_render::PageInfo { width, height, label: "1".into(), crop, rotation }
+    }
+
+    #[test]
+    fn fit_moves_a_stamp_inside_the_page_and_shrinks_one_too_large() {
+        let p = page(200.0, 300.0, 0, [0.0, 0.0, 200.0, 300.0]);
+        assert_eq!(batch_place(&p, 190.0, 290.0, (50.0, 30.0), true), Ok([150.0, 270.0, 50.0, 30.0]), "pulled back in");
+        assert_eq!(batch_place(&p, -5.0, -1.0, (50.0, 30.0), true), Ok([0.0, 0.0, 50.0, 30.0]));
+        assert_eq!(batch_place(&p, 10.0, 10.0, (400.0, 100.0), true), Ok([0.0, 10.0, 200.0, 50.0]), "shrunk, ratio kept");
+        assert_eq!(batch_place(&p, 10.0, 20.0, (50.0, 30.0), true), Ok([10.0, 20.0, 50.0, 30.0]), "inside already: as asked");
+        // Without fit, a corner off the page is refused and a stamp past the far edge is left as asked (like `Place`).
+        assert!(batch_place(&p, 200.0, 0.0, (50.0, 30.0), false).is_err());
+        assert_eq!(batch_place(&p, 190.0, 290.0, (50.0, 30.0), false), Ok([190.0, 290.0, 50.0, 30.0]));
+        assert!(batch_place(&p, f64::INFINITY, 0.0, (50.0, 30.0), true).is_err());
+        // A turned page: the bounds are the page as shown.
+        let turned = page(200.0, 300.0, 90, [0.0, 0.0, 200.0, 300.0]);
+        let [x, y, w, h] = batch_place(&turned, 290.0, 190.0, (50.0, 30.0), true).unwrap();
+        assert!(
+            x + w <= f64::from(turned.width) + 1e-9 && y + h <= f64::from(turned.height) + 1e-9,
+            "{x} {y} {w} {h} in {}x{}",
+            turned.width,
+            turned.height
+        );
+    }
+
+    #[test]
+    fn a_user_rect_reads_back_as_shown() {
+        for rotation in [0, 90, 180, 270] {
+            let p = page(200.0, 300.0, rotation, [0.0, 0.0, 200.0, 300.0]);
+            let back = user_rect_to_view(&p, view_rect_to_user(&p, 10.0, 20.0, 50.0, 30.0).map(|v| v as f32));
+            assert!(back.iter().zip([10.0, 20.0, 50.0, 30.0]).all(|(g, w)| (g - w).abs() < 0.01), "{rotation}: {back:?}");
+        }
     }
 
     #[test]
@@ -657,9 +880,15 @@ mod flow_tests {
     }
 
     fn pdf_pages(n: usize) -> Vec<u8> {
+        pdf_sized(&vec![(200, 300); n])
+    }
+
+    /// A document whose pages have these sizes (width, height in points).
+    fn pdf_sized(sizes: &[(u32, u32)]) -> Vec<u8> {
+        let n = sizes.len();
         let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 3 + i)).collect();
-        let mut objects = vec!["<< /Type /Catalog /Pages 2 0 R >>".to_string(), format!("<< /Type /Pages /Kids [{}] /Count {n} /MediaBox [0 0 200 300] >>", kids.join(" "))];
-        objects.extend((0..n).map(|_| "<< /Type /Page /Parent 2 0 R >>".to_string()));
+        let mut objects = vec!["<< /Type /Catalog /Pages 2 0 R >>".to_string(), format!("<< /Type /Pages /Kids [{}] /Count {n} >>", kids.join(" "))];
+        objects.extend(sizes.iter().map(|(w, h)| format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] >>")));
         let mut out = b"%PDF-1.7\n".to_vec();
         let mut offsets = Vec::new();
         for (i, o) in objects.iter().enumerate() {
@@ -684,6 +913,30 @@ mod flow_tests {
         w.write_image_data(&[255u8; 16]).unwrap();
         drop(w);
         out
+    }
+
+    /// A placement whose rectangle is left out ([`kinds`]), or set by hand for a click's outcome.
+    fn at(page: usize) -> StampPlacement {
+        StampPlacement { page, rect: [0.0; 4] }
+    }
+
+    fn placed(id: &str, page: usize) -> StampEvent {
+        StampEvent::Placed { id: id.into(), at: at(page) }
+    }
+
+    /// The events with each placement's rectangle left out, for tests about their order.
+    fn kinds(ev: &Rc<RefCell<Vec<StampEvent>>>) -> Vec<StampEvent> {
+        ev.borrow()
+            .iter()
+            .map(|e| match e {
+                StampEvent::Placed { id, at: a } => placed(id, a.page),
+                e => e.clone(),
+            })
+            .collect()
+    }
+
+    fn near(got: [f64; 4], want: [f64; 4]) -> bool {
+        got.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.01)
     }
 
     fn add(id: &str, bytes: Vec<u8>) -> StampCommand {
@@ -721,7 +974,7 @@ mod flow_tests {
         send(&mut h, StampCommand::Cancel { id: "a".into() });
         assert_eq!(h.state().quick_tool, QuickTool::HostStamp, "cancelling a replaced id changes nothing");
         // The edit was accepted: the view notes the page, and the canvas went back to selecting.
-        h.state_mut().views[0].host_stamp_outcome = Some(Ok(0));
+        h.state_mut().views[0].host_stamp_outcome = Some(Ok(at(0)));
         h.state_mut().quick_tool = QuickTool::Select;
         h.run_steps(2);
         assert!(h.state().armed_stamp.is_none());
@@ -735,7 +988,7 @@ mod flow_tests {
             StampEvent::Armed { id: "a".into() },
             StampEvent::Cancelled { id: "a".into() },
             StampEvent::Armed { id: "b".into() },
-            StampEvent::Placed { id: "b".into(), page: 0 },
+            placed("b", 0),
             StampEvent::Armed { id: "c".into() },
             StampEvent::Cancelled { id: "c".into() },
             StampEvent::Armed { id: "d".into() },
@@ -781,11 +1034,8 @@ mod flow_tests {
         h.state_mut().views[0].pending_edit = Some(click_edit(broken));
         h.state_mut().quick_tool = QuickTool::Select;
         h.run_steps(3);
-        let events = ev.borrow();
-        assert_eq!(
-            events[..3],
-            [StampEvent::Armed { id: "ok".into() }, StampEvent::Placed { id: "ok".into(), page: 0 }, StampEvent::Armed { id: "broken".into() }]
-        );
+        let events = kinds(&ev);
+        assert_eq!(events[..3], [StampEvent::Armed { id: "ok".into() }, placed("ok", 0), StampEvent::Armed { id: "broken".into() }]);
         assert!(matches!(&events[3], StampEvent::Failed { id, .. } if id == "broken"), "{events:?}");
         assert_eq!(events.len(), 4, "no placed after a failure: {events:?}");
     }
@@ -806,7 +1056,7 @@ mod flow_tests {
             },
         );
         // No arming and no click: placed on the page being read, which is left on the Select tool.
-        assert_eq!(*ev.borrow(), vec![StampEvent::Placed { id: "sb".into(), page: 0 }]);
+        assert_eq!(kinds(&ev), vec![placed("sb", 0)]);
         assert_eq!(h.state().quick_tool, QuickTool::Select);
         assert!(h.state().armed_stamp.is_none());
         let (i, doc) = h.state().active_ids().unwrap();
@@ -928,7 +1178,7 @@ mod flow_tests {
                 at: Some((5.0, 10.0)),
             },
         );
-        assert_eq!(*ev.borrow(), vec![StampEvent::Placed { id: "a".into(), page: 0 }]);
+        assert_eq!(kinds(&ev), vec![placed("a", 0)]);
         let (_, doc) = h.state().active_ids().unwrap();
         let note = h.state().session.get(doc).unwrap().info.annotations.iter().find(|a| !a.is_reply()).cloned().expect("the sign box");
         let page = h.state().session.get(doc).unwrap().info.pages[0].clone();
@@ -971,7 +1221,7 @@ mod flow_tests {
                 at: None,
             },
         );
-        assert_eq!(*ev.borrow(), vec![StampEvent::Placed { id: "s1".into(), page: 0 }]);
+        assert_eq!(kinds(&ev), vec![placed("s1", 0)]);
         let (_, doc) = h.state().active_ids().unwrap();
         let saved = h.state().session.save_bytes(doc).unwrap();
         assert!(saved.windows(9).any(|w| w == b"PpmSigner"));
@@ -990,18 +1240,17 @@ mod flow_tests {
         send(&mut h, add("armed", png()));
         send(&mut h, place("p", 0, 10.0, 20.0, Some((50.0, 30.0)), png()));
         // The waiting armed stamp is cancelled first; then the stamp is placed with no click.
-        assert_eq!(
-            *ev.borrow(),
-            vec![
-                StampEvent::Armed { id: "armed".into() },
-                StampEvent::Cancelled { id: "armed".into() },
-                StampEvent::Placed { id: "p".into(), page: 0 }
-            ]
-        );
+        assert_eq!(kinds(&ev), vec![StampEvent::Armed { id: "armed".into() }, StampEvent::Cancelled { id: "armed".into() }, placed("p", 0)]);
         assert!(h.state().armed_stamp.is_none());
         let (_, doc) = h.state().active_ids().unwrap();
         let note = h.state().session.get(doc).unwrap().info.annotations.iter().find(|a| a.page == 0).cloned().expect("the stamp");
         assert_rect(note.rect.map(f64::from), [10.0, 250.0, 60.0, 280.0]);
+        // The host hears where it landed, in the space it asked in.
+        assert!(
+            matches!(ev.borrow().last(), Some(StampEvent::Placed { at, .. }) if at.page == 0 && near(at.rect, [10.0, 20.0, 50.0, 30.0])),
+            "{:?}",
+            ev.borrow()
+        );
         let saved = h.state().session.save_bytes(doc).unwrap();
         assert!(saved.windows(8).any(|w| w == b"PpmStamp"));
         assert!(h.state_mut().session.undo(doc).is_ok());
@@ -1012,7 +1261,7 @@ mod flow_tests {
     fn a_place_request_without_a_size_uses_the_natural_one() {
         let (mut h, ev) = app(true);
         send(&mut h, place("n", 0, 0.0, 0.0, None, png()));
-        assert_eq!(*ev.borrow(), vec![StampEvent::Placed { id: "n".into(), page: 0 }]);
+        assert_eq!(kinds(&ev), vec![placed("n", 0)]);
         let (_, doc) = h.state().active_ids().unwrap();
         let note = h.state().session.get(doc).unwrap().info.annotations.iter().find(|a| a.page == 0).cloned().expect("the stamp");
         // The 2 x 2 px PNG is 2 x 2 pt, top-left at the page's top-left.
@@ -1046,6 +1295,287 @@ mod flow_tests {
         broken.truncate(broken.len() - 25);
         send(&mut h, place("broken", 0, 5.0, 5.0, Some((20.0, 20.0)), broken));
         assert!(matches!(ev.borrow().as_slice(), [StampEvent::Failed { id, .. }] if id == "broken"), "{:?}", ev.borrow());
+    }
+
+    // ── many pages at once (`pdfcraft:stamps-place`) ────────────────────────────────────────────
+
+    /// An app showing a plain `n`-page document (200 x 300 pt pages).
+    fn app_pages(n: usize) -> (Harness<'static, PdfCraftApp>, Rc<RefCell<Vec<StampEvent>>>) {
+        let (mut h, ev) = app(false);
+        h.state_mut().open_bytes("many.pdf", None, pdf_pages(n)).unwrap();
+        h.run_steps(3);
+        (h, ev)
+    }
+
+    fn batch(id: &str, pages: Option<Vec<usize>>, x: f64, y: f64, size: Option<(f64, f64)>, fit: bool, bytes: Vec<u8>) -> StampCommand {
+        StampCommand::PlaceMany(StampBatch { id: id.into(), pages, x, y, size, fit, name: "Approved".into(), bytes, meta: "{\"sig\":1}".into() })
+    }
+
+    fn stamps_on(h: &Harness<'static, PdfCraftApp>) -> Vec<usize> {
+        let (_, doc) = h.state().active_ids().unwrap();
+        h.state().session.get(doc).unwrap().info.annotations.iter().filter(|a| a.subtype == "Stamp").map(|a| a.page).collect()
+    }
+
+    /// A stamp put by the host reports where it landed: a click in the space `Place` takes, a sign box too.
+    #[test]
+    fn a_click_and_a_sign_box_report_where_they_landed() {
+        let (mut h, ev) = app(true);
+        send(&mut h, add("ok", png()));
+        // The click's rectangle is [10, 10, 60, 40] in user space, y up, on a 200 x 300 pt page.
+        h.state_mut().views[0].pending_edit = Some(click_edit(png()));
+        h.state_mut().quick_tool = QuickTool::Select;
+        h.run_steps(3);
+        assert!(matches!(ev.borrow().last(), Some(StampEvent::Placed { at, .. }) if near(at.rect, [10.0, 260.0, 50.0, 30.0])), "{:?}", ev.borrow());
+        send(
+            &mut h,
+            StampCommand::AddSignBox { id: "sb".into(), role: "r".into(), signer: None, label: "x".into(), size: None, page: None, at: None },
+        );
+        assert!(matches!(ev.borrow().last(), Some(StampEvent::Placed { at, .. }) if near(at.rect, [10.0, 120.0, 180.0, 60.0])), "{:?}", ev.borrow());
+    }
+
+    /// A stamp on a turned page is reported upright as shown, as it was asked for.
+    #[test]
+    fn a_placement_on_a_turned_page_is_reported_as_shown() {
+        let (mut h, ev) = app(true);
+        let (_, doc) = h.state().active_ids().unwrap();
+        h.state_mut().session.apply(doc, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
+        h.run_steps(3);
+        send(&mut h, place("t", 0, 10.0, 20.0, Some((50.0, 30.0)), png()));
+        assert!(matches!(ev.borrow().last(), Some(StampEvent::Placed { at, .. }) if near(at.rect, [10.0, 20.0, 50.0, 30.0])), "{:?}", ev.borrow());
+    }
+
+    #[test]
+    fn a_batch_stamps_its_pages_in_one_undo_and_reports_each() {
+        let (mut h, ev) = app_pages(3);
+        // Given out of order: placed and reported in page order.
+        send(&mut h, batch("b", Some(vec![2, 0]), 10.0, 20.0, Some((50.0, 30.0)), false, png()));
+        let StampEvent::PlacedMany { id, stamps } = ev.borrow().last().cloned().expect("reported") else { panic!("{:?}", ev.borrow()) };
+        assert_eq!(id, "b");
+        assert_eq!(stamps.iter().map(|s| s.page).collect::<Vec<_>>(), vec![0, 2]);
+        assert!(stamps.iter().all(|s| near(s.rect, [10.0, 20.0, 50.0, 30.0])), "{stamps:?}");
+        assert_eq!(stamps_on(&h), vec![0, 2]);
+        // One undo takes both away.
+        let (_, doc) = h.state().active_ids().unwrap();
+        h.state_mut().session.undo(doc).unwrap();
+        assert!(stamps_on(&h).is_empty());
+        assert!(h.state_mut().session.undo(doc).is_err(), "nothing else to undo");
+        // `all` is every page; without a size the PNG's natural one.
+        send(&mut h, batch("all", None, 0.0, 0.0, None, false, png()));
+        assert!(
+            matches!(ev.borrow().last(), Some(StampEvent::PlacedMany { stamps, .. }) if stamps.len() == 3 && near(stamps[1].rect, [0.0, 0.0, 2.0, 2.0])),
+            "{:?}",
+            ev.borrow()
+        );
+        assert_eq!(stamps_on(&h), vec![0, 1, 2]);
+    }
+
+    /// Anything wrong refuses the whole batch with one `Failed`, and nothing is stamped.
+    #[test]
+    fn a_bad_batch_fails_and_stamps_nothing() {
+        let (mut h, ev) = app_pages(3);
+        let size = Some((50.0, 30.0));
+        let bad = [
+            batch("empty", Some(vec![]), 0.0, 0.0, size, false, png()),
+            batch("range", Some(vec![0, 3]), 0.0, 0.0, size, false, png()),
+            batch("twice", Some(vec![1, 1]), 0.0, 0.0, size, false, png()),
+            batch("long", Some((0..=MAX_BATCH_PAGES).map(|p| p % 3).collect()), 0.0, 0.0, size, false, png()),
+            batch("outside", Some(vec![0, 1]), 200.0, 0.0, size, false, png()),
+            batch("nan", None, f64::NAN, 0.0, size, true, png()),
+            batch("png", None, 0.0, 0.0, size, false, b"nope".to_vec()),
+            batch("size", None, 0.0, 0.0, Some((0.0, 10.0)), false, png()),
+            batch("", None, 0.0, 0.0, size, false, png()),
+        ];
+        let n = bad.len();
+        for c in bad {
+            send(&mut h, c);
+        }
+        let events = ev.borrow();
+        assert_eq!(events.len(), n, "{events:?}");
+        assert!(events.iter().all(|e| matches!(e, StampEvent::Failed { .. })), "{events:?}");
+        // Pages are named from 1, as the host counts them.
+        assert!(matches!(&events[1], StampEvent::Failed { error, .. } if error.contains("page 4 ")), "the page is named: {events:?}");
+        assert!(matches!(&events[4], StampEvent::Failed { error, .. } if error.contains("page 1:")), "the page is named: {events:?}");
+        drop(events);
+        assert!(stamps_on(&h).is_empty());
+        let (mut h, ev) = app(false);
+        send(&mut h, batch("x", None, 0.0, 0.0, None, false, png()));
+        assert!(matches!(ev.borrow().as_slice(), [StampEvent::Failed { error, .. }] if error.contains("no document")));
+    }
+
+    /// With `fit`, each page of a mixed document gets the stamp moved and shrunk to its own size.
+    #[test]
+    fn fit_suits_each_page_of_a_mixed_document() {
+        let (mut h, ev) = app(false);
+        h.state_mut().open_bytes("mixed.pdf", None, pdf_sized(&[(200, 300), (600, 400), (100, 50)])).unwrap();
+        h.run_steps(3);
+        send(&mut h, batch("mixed", None, 180.0, 10.0, Some((150.0, 60.0)), true, png()));
+        let StampEvent::PlacedMany { stamps, .. } = ev.borrow().last().cloned().expect("reported") else { panic!("{:?}", ev.borrow()) };
+        assert!(near(stamps[0].rect, [50.0, 10.0, 150.0, 60.0]), "moved in: {stamps:?}");
+        assert!(near(stamps[1].rect, [180.0, 10.0, 150.0, 60.0]), "fits as asked: {stamps:?}");
+        // 150 x 60 on a 100 x 50 page: shrunk by 2/3 to 100 x 40, then moved in.
+        assert!(near(stamps[2].rect, [0.0, 10.0, 100.0, 40.0]), "shrunk and moved in: {stamps:?}");
+    }
+
+    /// Pages x (picture + meta) over the budget is refused before anything is stamped.
+    #[test]
+    fn a_batch_over_the_byte_budget_is_refused() {
+        // Metadata within the per-stamp limit, on just enough pages to pass the budget.
+        let meta = "x".repeat(MAX_META_BYTES);
+        let need = MAX_BATCH_BYTES / (MAX_META_BYTES + png().len()) + 1;
+        let (mut h, ev) = app_pages(need);
+        h.state().stamp_inbox.lock().unwrap().push(StampCommand::PlaceMany(StampBatch {
+            id: "big".into(), pages: None, x: 0.0, y: 0.0, size: None, fit: false, name: "n".into(), bytes: png(), meta
+        }));
+        h.run_steps(2);
+        assert!(matches!(ev.borrow().as_slice(), [StampEvent::Failed { error, .. }] if error.contains("too large together")), "{:?}", ev.borrow());
+        assert!(stamps_on(&h).is_empty());
+    }
+
+    /// The bridge cancels a batch that timed out: one still waiting (no frame ran, as in a hidden tab)
+    /// is dropped instead of stamped late; one already placed stays.
+    #[test]
+    fn a_cancel_drops_a_batch_still_waiting() {
+        let (mut h, ev) = app_pages(2);
+        {
+            let mut q = h.state().stamp_inbox.lock().unwrap();
+            q.push(batch("late", None, 0.0, 0.0, None, false, png()));
+            q.push(StampCommand::Cancel { id: "late".into() });
+        }
+        h.run_steps(2);
+        assert!(matches!(ev.borrow().as_slice(), [StampEvent::Failed { id, error }] if id == "late" && error.contains("cancelled")), "{:?}", ev.borrow());
+        assert!(stamps_on(&h).is_empty());
+        send(&mut h, batch("done", None, 0.0, 0.0, None, false, png()));
+        send(&mut h, StampCommand::Cancel { id: "done".into() });
+        assert_eq!(stamps_on(&h), vec![0, 1]);
+    }
+
+    /// A single stamp the host withdrew is dropped the same way, and only a cancel that came after
+    /// a request withdraws it: the same request sent again after the cancel is stamped once.
+    #[test]
+    fn a_cancel_drops_only_what_came_before_it() {
+        let (mut h, ev) = app_pages(2);
+        {
+            let mut q = h.state().stamp_inbox.lock().unwrap();
+            q.push(place("one", 0, 10.0, 10.0, None, png()));
+            q.push(batch("many", None, 0.0, 0.0, None, false, png()));
+            q.push(StampCommand::Cancel { id: "one".into() });
+            q.push(StampCommand::Cancel { id: "many".into() });
+            q.push(batch("many", Some(vec![1]), 0.0, 0.0, None, false, png()));
+        }
+        h.run_steps(2);
+        let events = ev.borrow();
+        assert!(matches!(&events[0], StampEvent::Failed { id, error } if id == "one" && error.contains("cancelled")), "{events:?}");
+        assert!(matches!(&events[1], StampEvent::Failed { id, error } if id == "many" && error.contains("cancelled")), "{events:?}");
+        assert!(matches!(&events[2], StampEvent::PlacedMany { id, stamps } if id == "many" && stamps.len() == 1), "{events:?}");
+        assert_eq!(events.len(), 3, "{events:?}");
+        drop(events);
+        assert_eq!(stamps_on(&h), vec![1]);
+    }
+
+    /// A viewer (comments only) stamps a batch as it stamps one: stamps are comments, and the
+    /// engine judges each edit inside the batch (its own test refuses a page edit hidden in one).
+    #[test]
+    fn a_viewer_stamps_a_batch_as_it_stamps_one() {
+        let (mut h, ev) = app(false);
+        h.state()
+            .ownership_inbox
+            .lock()
+            .unwrap()
+            .push(pdfcraft_engine::Ownership { scope: pdfcraft_engine::EditScope::Viewer, ..Default::default() });
+        h.state().startup_inbox.lock().unwrap().push(("v.pdf".into(), pdf_pages(2)));
+        h.run_steps(4);
+        send(&mut h, place("one", 0, 0.0, 0.0, None, png()));
+        send(&mut h, batch("many", None, 0.0, 0.0, None, false, png()));
+        assert!(
+            matches!(ev.borrow().as_slice(), [StampEvent::Placed { .. }, StampEvent::PlacedMany { stamps, .. }] if stamps.len() == 2),
+            "{:?}",
+            ev.borrow()
+        );
+    }
+
+    #[test]
+    fn fit_moves_each_stamp_of_a_batch_inside_its_page() {
+        // In a batch: a page the corner misses is moved in instead of refused.
+        let (mut h, ev) = app_pages(2);
+        send(&mut h, batch("fit", None, 250.0, 290.0, Some((50.0, 30.0)), true, png()));
+        assert!(
+            matches!(ev.borrow().last(), Some(StampEvent::PlacedMany { stamps, .. }) if stamps.iter().all(|s| near(s.rect, [150.0, 270.0, 50.0, 30.0]))),
+            "{:?}",
+            ev.borrow()
+        );
+    }
+
+    /// The batch follows `Place`'s limits: a read-only document (a viewer, or the edit right held by
+    /// someone else) and one whose permissions forbid comments are refused.
+    #[test]
+    fn a_batch_is_refused_where_a_single_stamp_is() {
+        let (mut h, ev) = app(false);
+        h.state().ownership_inbox.lock().unwrap().push(pdfcraft_engine::Ownership { read_only: true, ..Default::default() });
+        h.state().startup_inbox.lock().unwrap().push(("ro.pdf".into(), pdf_pages(2)));
+        h.run_steps(4);
+        send(&mut h, place("one", 0, 0.0, 0.0, None, png()));
+        send(&mut h, batch("many", None, 0.0, 0.0, None, false, png()));
+        let events = ev.borrow();
+        assert!(
+            matches!(events.as_slice(), [StampEvent::Failed { id: a, error: e1 }, StampEvent::Failed { id: b, error: e2 }] if a == "one" && b == "many" && e1 == e2),
+            "{events:?}"
+        );
+        drop(events);
+        assert!(stamps_on(&h).is_empty());
+    }
+
+    /// The menu lock judges a batch stamp by stamp, as it judges one (it doesn't bar host stamps).
+    #[test]
+    fn under_the_menu_lock_a_batch_goes_as_a_single_stamp_does() {
+        let (mut h, ev) = app_pages(2);
+        h.state_mut().host_lock = true;
+        send(&mut h, place("one", 0, 0.0, 0.0, None, png()));
+        send(&mut h, batch("many", None, 0.0, 0.0, None, false, png()));
+        let events = ev.borrow();
+        assert!(matches!(events.as_slice(), [StampEvent::Placed { .. }, StampEvent::PlacedMany { stamps, .. }] if stamps.len() == 2), "{events:?}");
+        drop(events);
+        assert_eq!(stamps_on(&h), vec![0, 0, 1]);
+    }
+
+    /// 300 pages of a shared document: the picture and its kept file are written once for all,
+    /// every stamp is the actor's and goes to the page as its own upsert, and one undo removes all.
+    #[test]
+    fn a_batch_on_300_shared_pages_embeds_the_picture_once() {
+        // A picture that doesn't compress, so a copy per page would show in the file size.
+        let mut picture = Vec::new();
+        let mut enc = png::Encoder::new(&mut picture, 64, 64);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().unwrap();
+        let mut seed = 0x2545_f491u32;
+        let data: Vec<u8> = (0..64 * 64 * 4)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as u8
+            })
+            .collect();
+        w.write_image_data(&data).unwrap();
+        drop(w);
+        assert!(picture.len() > 15_000, "{}", picture.len());
+        let (mut h, ev, heard) = shared_app_pages(300);
+        let (_, doc) = h.state().active_ids().unwrap();
+        let before = h.state().session.save_bytes(doc).unwrap().len();
+        heard.borrow_mut().clear();
+        let started = std::time::Instant::now();
+        send(&mut h, batch("all", None, 20.0, 40.0, Some((90.0, 30.0)), false, picture.clone()));
+        let took = started.elapsed();
+        eprintln!("300 pages stamped in {took:?}");
+        assert!(matches!(ev.borrow().last(), Some(StampEvent::PlacedMany { stamps, .. }) if stamps.len() == 300), "{:?}", ev.borrow().last());
+        let saved = h.state().session.save_bytes(doc).unwrap();
+        let grown = saved.len() - before;
+        assert!(grown < 2 * picture.len() + 300 * 2_000, "the picture is written once: {grown} bytes for {} byte PNG", picture.len());
+        let upserts: usize =
+            heard.borrow().iter().filter_map(|e| if let AnnotEvent::Changed { changes, .. } = e { Some(changes.upserts.len()) } else { None }).sum();
+        assert_eq!(upserts, 300, "each stamp is the actor's and goes to the page");
+        h.state_mut().session.undo(doc).unwrap();
+        assert!(stamps_on(&h).is_empty());
     }
 
     #[test]
@@ -1094,14 +1624,11 @@ mod flow_tests {
         let (mut h, ev) = app(true);
         send(&mut h, add("a", png()));
         // The click's outcome and the next request are both waiting when the tick runs.
-        h.state_mut().views[0].host_stamp_outcome = Some(Ok(0));
+        h.state_mut().views[0].host_stamp_outcome = Some(Ok(at(0)));
         h.state_mut().quick_tool = QuickTool::Select;
         h.state().stamp_inbox.lock().unwrap().push(add("b", png()));
         h.run_steps(2);
-        assert_eq!(
-            *ev.borrow(),
-            vec![StampEvent::Armed { id: "a".into() }, StampEvent::Placed { id: "a".into(), page: 0 }, StampEvent::Armed { id: "b".into() }]
-        );
+        assert_eq!(*ev.borrow(), vec![StampEvent::Armed { id: "a".into() }, placed("a", 0), StampEvent::Armed { id: "b".into() }]);
         assert_eq!(h.state().armed_stamp.as_ref().map(|a| a.id.as_str()), Some("b"));
     }
 
@@ -1124,8 +1651,10 @@ mod flow_tests {
         h.run_steps(3);
         send(&mut h, add("z", png()));
         assert!(h.state().armed_stamp.is_none());
+        send(&mut h, batch("zz", None, 0.0, 0.0, None, false, png()));
         assert!(
-            matches!(events.borrow().as_slice(), [StampEvent::Failed { id, error }] if id == "z" && error.contains("comments")),
+            matches!(events.borrow().as_slice(), [StampEvent::Failed { id, error }, StampEvent::Failed { id: id2, error: e2 }]
+                if id == "z" && error.contains("comments") && id2 == "zz" && e2 == error),
             "{:?}",
             events.borrow()
         );
@@ -1371,7 +1900,7 @@ mod flow_tests {
         heard.borrow_mut().clear();
         send(&mut h, sign_in("s1", "vb"));
         h.run_steps(3);
-        assert_eq!(*ev.borrow(), vec![StampEvent::Placed { id: "s1".into(), page: 0 }]);
+        assert_eq!(kinds(&ev), vec![placed("s1", 0)]);
         assert_eq!(page_notes(&h), vec![("Stamp".to_string(), true)], "the box is gone and the stamp is locked");
         let changes: Vec<_> = heard.borrow().iter().filter_map(|e| if let AnnotEvent::Changed { changes, .. } = e { Some(changes.clone()) } else { None }).collect();
         assert!(changes.iter().any(|c| c.deletes.contains(&"vb".to_string())), "the box's delete is sent: {changes:?}");
@@ -1529,7 +2058,7 @@ mod flow_tests {
         heard.borrow_mut().clear();
         send(&mut h, sign_in("s1", "vb"));
         h.run_steps(3);
-        assert_eq!(*ev.borrow(), vec![StampEvent::Placed { id: "s1".into(), page: 0 }], "signing is not blocked");
+        assert_eq!(kinds(&ev), vec![placed("s1", 0)], "signing is not blocked");
         // The box is gone, the reply stays untouched next to the sealed stamp.
         let notes = page_notes(&h);
         assert!(notes.iter().any(|(t, l)| t == "Stamp" && *l), "{notes:?}");
@@ -1554,7 +2083,7 @@ mod flow_tests {
         let index = h.state().session.get(doc).unwrap().info.annotations[0].index;
         let nm = h.state().session.get(doc).unwrap().annot_name_at(0, index).expect("the box has a name");
         send(&mut h, sign_in("s1", &nm));
-        assert_eq!(ev.borrow().last(), Some(&StampEvent::Placed { id: "s1".into(), page: 0 }), "{:?}", ev.borrow());
+        assert_eq!(kinds(&ev).last(), Some(&placed("s1", 0)), "{:?}", ev.borrow());
         let saved = h.state().session.save_bytes(doc).unwrap().as_ref().clone();
         assert!(saved.windows(8).any(|w| w == b"PpmStamp"), "stamp key");
         // The server reads the signature from this dictionary: /PpmStamp carries the meta JSON
@@ -1610,4 +2139,5 @@ mod flow_tests {
         h.run_steps(3);
         assert_eq!(sources(&heard), vec![true, false, true]);
     }
+
 }

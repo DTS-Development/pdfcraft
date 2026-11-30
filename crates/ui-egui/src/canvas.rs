@@ -449,6 +449,10 @@ pub struct DocView {
     pub flash: Option<(usize, [f32; 4], f64)>,
     /// The host's transient highlight (`pdfcraft:highlight`): drawn over the page, never part of the file.
     pub host_highlight: Option<crate::host_view::HostHighlight>,
+    /// Where the pointer is on a page this frame (page, point as shown), when nothing lies over it; and the place of a
+    /// primary click (no drag) this frame. Left by the canvas for the host (`pointer-coords`), taken every frame.
+    pub(crate) pointer_at: Option<(usize, [f32; 2])>,
+    pub(crate) page_click: Option<(usize, [f32; 2])>,
     /// A page of this document has been drawn (or failed to be): the host's `opened` waits for it.
     pub(crate) first_painted: bool,
     /// Compare files: differences shaded on this document's pages (page, user-space box, colour).
@@ -539,9 +543,9 @@ pub struct DocView {
     select_anchor: Option<usize>,
     /// An edit requested by the view (organize toolbar, keys), applied by the app this frame.
     pub pending_edit: Option<Edit>,
-    /// How placing a host-armed stamp ended: its page, or why the edit failed. Set when the edit
+    /// How placing a host-armed stamp ended: where it landed, or why the edit failed. Set when the edit
     /// is applied; the app reports it to the host.
-    pub host_stamp_outcome: Option<Result<usize, String>>,
+    pub host_stamp_outcome: Option<Result<crate::host_stamp::StampPlacement, String>>,
     /// Edit text: the lines per page (with the document generation they were read at), and the
     /// line being edited.
     pub(crate) edit_lines: HashMap<usize, (u64, Vec<pdfcraft_engine::TextBlock>)>,
@@ -792,6 +796,8 @@ impl DocView {
             single_edges: None,
             flash: None,
             host_highlight: None,
+            pointer_at: None,
+            page_click: None,
             first_painted: false,
             compare_marks: Vec::new(),
             compare_alpha: 0.28,
@@ -2272,6 +2278,30 @@ pub struct PageXform {
     pub ph: f32,
 }
 
+/// The place under the pointer (`page` from 0, points on the page as shown) written in a small label beside it, over
+/// everything, kept inside the screen.
+fn paint_pointer_place(ui: &egui::Ui, at: Pos2, page: usize, x: f32, y: f32) {
+    let text = crate::i18n::fmt(
+        tl!("Page {p} · x {x} · y {y} pt"),
+        &[("p", &(page + 1).to_string()), ("x", &format!("{x:.1}")), ("y", &format!("{y:.1}"))],
+    );
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("pdfcraft-pointer-place")));
+    let galley = painter.layout_no_wrap(text, theme::regular(11.5), Color32::WHITE);
+    let screen = ui.ctx().content_rect();
+    let size = galley.size() + vec2(12.0, 6.0);
+    // Below and right of the pointer, flipped to the other side near the screen's edge.
+    let mut min = at + vec2(14.0, 18.0);
+    if min.x + size.x > screen.right() {
+        min.x = at.x - 14.0 - size.x;
+    }
+    if min.y + size.y > screen.bottom() {
+        min.y = at.y - 10.0 - size.y;
+    }
+    let rect = Rect::from_min_size(min, size);
+    painter.rect_filled(rect, CornerRadius::same(4), Color32::from_black_alpha(200));
+    painter.galley(rect.min + vec2(6.0, 3.0), galley, Color32::WHITE);
+}
+
 impl PageXform {
     /// Draw an image in the PDF user-space `rect` as a custom stamp's appearance draws it: turned
     /// back by `turn` (the page /Rotate it was placed for), so with the page's own rotation it
@@ -2587,6 +2617,8 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     }
     // No dialog, close prompt or palette over the page: only then does page input count.
     let unobstructed = !app.modal_open() && !app.palette_open;
+    // The host asked (`pointer-coords` with `show`) to see the place under the pointer written next to it.
+    let show_pointer = app.pointer_coords.enabled && app.pointer_coords.show;
     let view = &mut app.views[index];
     if view.organize {
         organize_grid(view, info, doc.allows_assembly(), doc.dirty, unobstructed, ui, &t);
@@ -3855,6 +3887,17 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
         }
         if let Some(p) = pressed_page {
             current = p;
+        }
+        // For the host's `pointer-coords`: the page under the pointer, unless a dialog, menu or popup lies over it.
+        view.pointer_at = pointer.filter(|_| unobstructed && ui.rect_contains_pointer(avail)).and_then(|p| {
+            view.screen_xforms.iter().find(|(_, xf)| xf.rect.contains(p)).map(|(i, xf)| {
+                let (x, y) = xf.screen_to_view(p);
+                (*i, [x, y])
+            })
+        });
+        view.page_click = view.pointer_at.filter(|_| ui.input(|i| i.pointer.primary_clicked()));
+        if show_pointer && let (Some((page, [x, y])), Some(p)) = (view.pointer_at, pointer) {
+            paint_pointer_place(ui, p, page, x, y);
         }
         if view.continuous {
             view.current = current;

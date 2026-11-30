@@ -2718,3 +2718,4 @@ compare viewer	Red: words only in {a} or changed / Green: words only in {b} or c
 compare viewer	Only the first {n} pages were compared ({an} {a}, {bn} {b}).	앞 {n}쪽만 비교했습니다({an} {a}쪽, {bn} {b}쪽).
 compare viewer	{name} + overlay	{name} + 겹침
 compare viewer	Couldn't build the overlay.	비교하지 못했습니다.
+	Page {p} · x {x} · y {y} pt	{p}페이지 · x {x} · y {y} pt

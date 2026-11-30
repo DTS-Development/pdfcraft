@@ -658,8 +658,46 @@ impl ReviewState {
 
 // ── pages and /Annots ───────────────────────────────────────────────────────────────────────
 
+thread_local! {
+    /// The pages [`with_page_refs`] holds while its edits run.
+    static HELD_PAGES: std::cell::RefCell<Option<std::rc::Rc<[ObjRef]>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with the page lookups answered from `refs` instead of a walk of the page tree each.
+/// Only for edits that cannot add, remove or reorder pages (a batch of stamps: each stamp would
+/// otherwise walk every page several times, making the batch quadratic in its pages).
+///
+/// The held pages answer every lookup on this thread, whatever the document: inside `f`, look up
+/// no other document's pages through this crate (debug builds check the page count).
+pub fn with_page_refs<R>(refs: Vec<ObjRef>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<std::rc::Rc<[ObjRef]>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HELD_PAGES.with(|h| *h.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(HELD_PAGES.with(|h| h.borrow_mut().replace(refs.into())));
+    f()
+}
+
+/// The held pages, if any. Debug builds check they are `doc`'s by its page count (`/Count`).
+fn held_pages(doc: &Document) -> Option<std::rc::Rc<[ObjRef]>> {
+    let held = HELD_PAGES.with(|h| h.borrow().clone())?;
+    debug_assert!(
+        {
+            let count = doc.root().and_then(|r| doc.get(r).as_dict().and_then(|d| d.reference(b"Pages"))).and_then(|p| doc.get(p).as_dict().and_then(|d| d.get(b"Count")).and_then(|c| doc.resolve(c).as_int()));
+            count.is_none_or(|n| n == held.len() as i64)
+        },
+        "held pages belong to another document"
+    );
+    Some(held)
+}
+
 /// The page object of each leaf page, in order.
 pub fn page_refs(doc: &Document) -> Result<Vec<ObjRef>, AnnotError> {
+    if let Some(held) = held_pages(doc) {
+        return Ok(held.to_vec());
+    }
     let root = doc.root().ok_or(AnnotError::NoPageTree)?;
     let pages = doc.get(root).as_dict().and_then(|d| d.reference(b"Pages")).ok_or(AnnotError::NoPageTree)?;
     let mut out = Vec::new();
@@ -684,6 +722,9 @@ pub fn page_refs(doc: &Document) -> Result<Vec<ObjRef>, AnnotError> {
 }
 
 fn page_ref(doc: &Document, page: usize) -> Result<ObjRef, AnnotError> {
+    if let Some(held) = held_pages(doc) {
+        return held.get(page).copied().ok_or(AnnotError::NoSuchPage(page));
+    }
     page_refs(doc)?.get(page).copied().ok_or(AnnotError::NoSuchPage(page))
 }
 
@@ -2003,8 +2044,19 @@ pub const PICTURE_SOURCE_KEY: &str = "PpmImageSrc";
 
 /// Keep `bytes`, the image file behind the picture stamp at `(page, index)`, with the annotation.
 pub fn set_picture_source(doc: &mut Document, page: usize, index: usize, bytes: &[u8]) -> Result<(), AnnotError> {
+    annot_ref(doc, page, index)?;
+    let src = add_picture_source(doc, bytes);
+    link_picture_source(doc, page, index, src)
+}
+
+/// A picture file kept as it came, for [`link_picture_source`]; several stamps may share one.
+pub fn add_picture_source(doc: &mut Document, bytes: &[u8]) -> ObjRef {
+    doc.add(Object::Stream(pdfcraft_cos::Stream::from_raw(Dict::new(), bytes.to_vec())))
+}
+
+/// Point a stamp at a picture file [`add_picture_source`] kept (`/PpmImageSrc`).
+pub fn link_picture_source(doc: &mut Document, page: usize, index: usize, src: ObjRef) -> Result<(), AnnotError> {
     let (_, r) = annot_ref(doc, page, index)?;
-    let src = doc.add(Object::Stream(pdfcraft_cos::Stream::from_raw(Dict::new(), bytes.to_vec())));
     doc.update_dict(r, |d| d.set(PICTURE_SOURCE_KEY.as_bytes().to_vec(), Object::Ref(src)))?;
     Ok(())
 }
