@@ -1907,3 +1907,19 @@ fn a_thread_under_a_signature_takes_no_reply_status_or_mark_and_a_cycle_ends() {
     assert!(!takes_no_reply(&doc, 0, c1));
     add_reply(&mut doc, 0, c1, "b", "Bob", &meta("c2")).unwrap();
 }
+
+/// Held pages answer for a file whose `/Count` is wrong (a common damage) without the debug check
+/// taking them for another document's: it checks them against a walk of the page tree.
+#[test]
+fn held_pages_answer_for_a_file_with_a_wrong_page_count() {
+    let doc = document_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 5 /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Page /Parent 2 0 R >>",
+        b"<< /Type /Page /Parent 2 0 R >>",
+    ]);
+    let refs = page_refs(&doc).unwrap();
+    assert_eq!(refs.len(), 2);
+    let held = with_page_refs(refs.clone(), || (page_refs(&doc).unwrap(), page_ref(&doc, 1).unwrap()));
+    assert_eq!(held, (refs.clone(), refs[1]));
+}
