@@ -16,6 +16,9 @@ pub const HOST_LOCK: bool = cfg!(feature = "host-lock");
 
 /// The lock a new app starts with: the build's, except in this crate's unit tests. Those start
 /// unlocked in either build, as the upstream suite expects, and set `host_lock` to try the lock.
+/// Only the start differs: blocked downloads (`editing.rs`), the JavaScript dialogs (`js_ui.rs`)
+/// and the system language (`i18n`) still follow [`HOST_LOCK`], the same value in a real build. No
+/// unit test depends on them following `host_lock`. `tests/host_lock_build.rs` checks the start.
 pub(crate) const STARTS_LOCKED: bool = HOST_LOCK && !cfg!(test);
 
 /// `pdfcraft:open` `mode`: `"builder"` lets everything not locked for every host through, and
