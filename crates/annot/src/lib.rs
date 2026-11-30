@@ -1960,16 +1960,16 @@ fn no_sign_box_reply(doc: &Document, r: ObjRef) -> Result<(), AnnotError> {
 }
 
 /// A new sign box's text colour: mid gray (#6B7280). Whole 255ths, so the hex round-trips.
-pub const SIGN_BOX_TEXT: [f64; 3] = [107.0 / 255.0, 114.0 / 255.0, 128.0 / 255.0];
+const SIGN_BOX_TEXT: [f64; 3] = [107.0 / 255.0, 114.0 / 255.0, 128.0 / 255.0];
 /// A new sign box's dashed border colour (the `/DA` colour): light gray (#9CA3AF).
-pub const SIGN_BOX_BORDER: [f64; 3] = [156.0 / 255.0, 163.0 / 255.0, 175.0 / 255.0];
+const SIGN_BOX_BORDER: [f64; 3] = [156.0 / 255.0, 163.0 / 255.0, 175.0 / 255.0];
 /// A new sign box's text size in points (a little smaller than a plain text box's 12).
-pub const SIGN_BOX_FONT_SIZE: f64 = 10.0;
+const SIGN_BOX_FONT_SIZE: f64 = 10.0;
 
 /// A sign box in the PPM web viewer's form (FreeText, centred, 1 pt dashed (4,3) border, no fill)
 /// whose text and subject are `label`, with `role` kept in `/PpmSignRole` and, when given, the
 /// assigned `signer` in `/PpmSigner`. `rect` is in user space. A new box gets a quiet look: gray
-/// [`SIGN_BOX_TEXT`] text at [`SIGN_BOX_FONT_SIZE`] pt in a light gray [`SIGN_BOX_BORDER`] border.
+/// (#6B7280) 10 pt text in a light gray (#9CA3AF) border.
 /// Boxes already saved keep the colours they carry (often the web viewer's red text).
 #[allow(clippy::too_many_arguments)]
 pub fn add_sign_box(doc: &mut Document, page: usize, rect: [f64; 4], role: &str, signer: Option<&str>, label: &str, author: &str, meta: &Meta) -> Result<usize, AnnotError> {
