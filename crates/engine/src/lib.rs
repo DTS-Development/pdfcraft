@@ -2172,7 +2172,7 @@ pub const EDIT_LABELS: &[&str] = &[
 /// The names of the batches built below L7, which an interface shows in the same places as
 /// [`EDIT_LABELS`] and so translates the same way. A batch built in the interface itself arrives
 /// already worded in the interface's language.
-pub const BATCH_LABELS: &[&str] = &["Set document title", "Mark differences", "Detect form fields", "Run JavaScript", "Recognize text"];
+pub const BATCH_LABELS: &[&str] = &["Set document title", "Mark differences", "Detect form fields", "Run JavaScript", "Recognize text", "Add stamp"];
 
 impl Edit {
     /// Label for the Edit menu and history ("Undo Rotate pages").
@@ -2500,6 +2500,18 @@ struct EditCtx {
     ownership: Ownership,
     /// The host's values for the comments this edit creates ([`Session::set_annotation_custom_data`]).
     custom_data: Vec<(String, String)>,
+    /// Pictures this edit already embedded for custom stamps, keyed by the file's bytes (the same
+    /// `Arc`) and page: a batch stamping one picture on many pages embeds it, and keeps its file, once.
+    marks: Vec<StampPicture>,
+}
+
+/// A custom stamp's picture embedded during one edit ([`EditCtx::marks`]).
+struct StampPicture {
+    bytes: Arc<Vec<u8>>,
+    page: usize,
+    source: pdfcraft_edit::MarkSource,
+    /// The kept picture file (`/PpmImageSrc`), once one was written.
+    kept: Option<pdfcraft_cos::ObjRef>,
 }
 
 impl EditCtx {
@@ -2528,6 +2540,7 @@ impl EditCtx {
             renamed_fields: Vec::new(),
             ownership: Ownership::default(),
             custom_data: Vec::new(),
+            marks: Vec::new(),
         }
     }
 
@@ -2626,7 +2639,16 @@ fn add_custom_stamp(
     author: &str,
     extra: Option<&(String, String)>,
 ) -> Result<usize, EditError> {
-    let src = mark_source(doc, file)?;
+    let cached = cx.marks.iter().position(|m| Arc::ptr_eq(&m.bytes, &file.bytes) && m.page == file.page);
+    let src = match cached {
+        Some(i) => cx.marks[i].source,
+        None => {
+            let source = mark_source(doc, file)?;
+            cx.marks.push(StampPicture { bytes: file.bytes.clone(), page: file.page, source, kept: None });
+            source
+        }
+    };
+    let mark = cached.unwrap_or(cx.marks.len() - 1);
     let (sw, sh) = (src.size.0.max(1.0), src.size.1.max(1.0));
     let natural = rect[2] == rect[0] && rect[3] == rect[1];
     let rotation = pdfcraft_organize::page_rotation(doc, page)?;
@@ -2650,7 +2672,15 @@ fn add_custom_stamp(
     // The picture file as it came, so the annotation database gets it without re-encoding;
     // a document that is not shared keeps no second copy of it.
     if src.image && cx.ownership.annot_sync {
-        pdfcraft_annot::set_picture_source(doc, page, index, &file.bytes)?;
+        let kept = match cx.marks[mark].kept {
+            Some(kept) => kept,
+            None => {
+                let kept = pdfcraft_annot::add_picture_source(doc, &file.bytes);
+                cx.marks[mark].kept = Some(kept);
+                kept
+            }
+        };
+        pdfcraft_annot::link_picture_source(doc, page, index, kept)?;
     }
     Ok(index)
 }

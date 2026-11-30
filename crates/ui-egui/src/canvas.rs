@@ -508,9 +508,9 @@ pub struct DocView {
     select_anchor: Option<usize>,
     /// An edit requested by the view (organize toolbar, keys), applied by the app this frame.
     pub pending_edit: Option<Edit>,
-    /// How placing a host-armed stamp ended: its page, or why the edit failed. Set when the edit
+    /// How placing a host-armed stamp ended: where it landed, or why the edit failed. Set when the edit
     /// is applied; the app reports it to the host.
-    pub host_stamp_outcome: Option<Result<usize, String>>,
+    pub host_stamp_outcome: Option<Result<crate::host_stamp::StampPlacement, String>>,
     /// Edit text: the lines per page (with the document generation they were read at), and the
     /// line being edited.
     pub(crate) edit_lines: HashMap<usize, (u64, Vec<pdfcraft_engine::TextBlock>)>,

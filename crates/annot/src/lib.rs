@@ -1996,8 +1996,19 @@ pub const PICTURE_SOURCE_KEY: &str = "PpmImageSrc";
 
 /// Keep `bytes`, the image file behind the picture stamp at `(page, index)`, with the annotation.
 pub fn set_picture_source(doc: &mut Document, page: usize, index: usize, bytes: &[u8]) -> Result<(), AnnotError> {
+    annot_ref(doc, page, index)?;
+    let src = add_picture_source(doc, bytes);
+    link_picture_source(doc, page, index, src)
+}
+
+/// A picture file kept as it came, for [`link_picture_source`]; several stamps may share one.
+pub fn add_picture_source(doc: &mut Document, bytes: &[u8]) -> ObjRef {
+    doc.add(Object::Stream(pdfcraft_cos::Stream::from_raw(Dict::new(), bytes.to_vec())))
+}
+
+/// Point a stamp at a picture file [`add_picture_source`] kept (`/PpmImageSrc`).
+pub fn link_picture_source(doc: &mut Document, page: usize, index: usize, src: ObjRef) -> Result<(), AnnotError> {
     let (_, r) = annot_ref(doc, page, index)?;
-    let src = doc.add(Object::Stream(pdfcraft_cos::Stream::from_raw(Dict::new(), bytes.to_vec())));
     doc.update_dict(r, |d| d.set(PICTURE_SOURCE_KEY.as_bytes().to_vec(), Object::Ref(src)))?;
     Ok(())
 }

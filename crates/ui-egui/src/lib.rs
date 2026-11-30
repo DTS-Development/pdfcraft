@@ -77,7 +77,7 @@ pub use host_compare::{
 };
 pub use host_popup::{PopupAction, parse_actions as parse_popup_actions};
 pub use host_lock::{HOST_LOCK, commands_manifest, open_scope, parse_mode, policy_overrides, with_policy};
-pub use host_stamp::{HostStampFn, MAX_PNG_BYTES, SIGN_BOX_SIZE, StampCommand, StampEvent, StampInbox};
+pub use host_stamp::{HostStampFn, MAX_BATCH_PAGES, MAX_PNG_BYTES, SIGN_BOX_SIZE, StampBatch, StampCommand, StampEvent, StampInbox, StampPlacement};
 pub use host_view::{HostViewFn, MAX_HIGHLIGHT_RECTS, PageSize, ViewCommand, ViewEvent, ViewInbox};
 pub use pdfcraft_engine::{AnnotChanges, RejectedAnnot, RemoteAnnot};
 pub use pdfcraft_engine::{EditClass, EditClasses, EditScope, Ownership, XFDF_LEN_MAX, XFDF_LEN_MIN};
