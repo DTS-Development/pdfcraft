@@ -28,7 +28,8 @@ pub const MAX_BATCH_PAGES: usize = 5000;
 /// The most bytes of picture and metadata one `pdfcraft:stamps-place` adds in all: pages x (PNG + meta).
 /// The file holds the picture once, but every stamp goes to the host's `annots-changed` with its own
 /// copy (base64, a third larger), all made in one frame: 64 MB keeps that near 90 MB of text, far
-/// from the wasm32 4 GB, and still lets a 12 KB signature go on all 5000 pages.
+/// from the wasm32 4 GB, and still lets a 12 KB signature with a metadata text under 1 KB go on all 5000 pages (13,421
+/// bytes a page).
 pub const MAX_BATCH_BYTES: usize = 64 << 20;
 
 /// What the host asks for.
@@ -578,12 +579,17 @@ impl PdfCraftApp {
             }
         }
         let commands: Vec<StampCommand> = self.stamp_inbox.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
-        // A batch the host withdrew before it was taken (the bridge cancels one that timed out, as
-        // when the tab was hidden and no frame ran) is dropped, so a retry doesn't stamp twice.
-        let withdrawn: std::collections::HashSet<String> =
-            commands.iter().filter_map(|c| if let StampCommand::Cancel { id } = c { Some(id.clone()) } else { None }).collect();
-        for command in commands {
+        // A placement the host withdrew before it was taken (the bridge cancels one that timed out,
+        // as when the tab was hidden and no frame ran) is dropped, so a retry doesn't stamp twice.
+        // Only a cancel that came after it counts: a request sent again after the cancel stays.
+        let cancels: std::collections::HashMap<String, usize> =
+            commands.iter().enumerate().filter_map(|(at, c)| if let StampCommand::Cancel { id } = c { Some((id.clone(), at)) } else { None }).collect();
+        let withdrawn = |at: usize, id: &str| cancels.get(id).is_some_and(|&c| c > at);
+        for (at, command) in commands.into_iter().enumerate() {
             match command {
+                StampCommand::Place { id, .. } | StampCommand::SignIn { id, .. } if withdrawn(at, &id) => {
+                    self.emit_stamp(StampEvent::Failed { id, error: "the request was cancelled".into() });
+                }
                 StampCommand::Add { id, name, bytes, width, height, meta } => {
                     // A new request replaces the one still waiting.
                     self.disarm_stamp();
@@ -618,7 +624,7 @@ impl PdfCraftApp {
                         Err(error) => self.emit_stamp(StampEvent::Failed { id, error }),
                     }
                 }
-                StampCommand::PlaceMany(batch) if withdrawn.contains(&batch.id) => {
+                StampCommand::PlaceMany(batch) if withdrawn(at, &batch.id) => {
                     self.emit_stamp(StampEvent::Failed { id: batch.id, error: "the request was cancelled".into() });
                 }
                 StampCommand::PlaceMany(batch) => {
@@ -1440,6 +1446,29 @@ mod flow_tests {
         send(&mut h, batch("done", None, 0.0, 0.0, None, false, png()));
         send(&mut h, StampCommand::Cancel { id: "done".into() });
         assert_eq!(stamps_on(&h), vec![0, 1]);
+    }
+
+    /// A single stamp the host withdrew is dropped the same way, and only a cancel that came after
+    /// a request withdraws it: the same request sent again after the cancel is stamped once.
+    #[test]
+    fn a_cancel_drops_only_what_came_before_it() {
+        let (mut h, ev) = app_pages(2);
+        {
+            let mut q = h.state().stamp_inbox.lock().unwrap();
+            q.push(place("one", 0, 10.0, 10.0, None, png()));
+            q.push(batch("many", None, 0.0, 0.0, None, false, png()));
+            q.push(StampCommand::Cancel { id: "one".into() });
+            q.push(StampCommand::Cancel { id: "many".into() });
+            q.push(batch("many", Some(vec![1]), 0.0, 0.0, None, false, png()));
+        }
+        h.run_steps(2);
+        let events = ev.borrow();
+        assert!(matches!(&events[0], StampEvent::Failed { id, error } if id == "one" && error.contains("cancelled")), "{events:?}");
+        assert!(matches!(&events[1], StampEvent::Failed { id, error } if id == "many" && error.contains("cancelled")), "{events:?}");
+        assert!(matches!(&events[2], StampEvent::PlacedMany { id, stamps } if id == "many" && stamps.len() == 1), "{events:?}");
+        assert_eq!(events.len(), 3, "{events:?}");
+        drop(events);
+        assert_eq!(stamps_on(&h), vec![1]);
     }
 
     /// A viewer (comments only) stamps a batch as it stamps one: stamps are comments, and the

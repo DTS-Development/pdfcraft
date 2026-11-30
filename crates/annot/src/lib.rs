@@ -666,6 +666,9 @@ thread_local! {
 /// Runs `f` with the page lookups answered from `refs` instead of a walk of the page tree each.
 /// Only for edits that cannot add, remove or reorder pages (a batch of stamps: each stamp would
 /// otherwise walk every page several times, making the batch quadratic in its pages).
+///
+/// The held pages answer every lookup on this thread, whatever the document: inside `f`, look up
+/// no other document's pages through this crate (debug builds check the page count).
 pub fn with_page_refs<R>(refs: Vec<ObjRef>, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<std::rc::Rc<[ObjRef]>>);
     impl Drop for Restore {
@@ -677,13 +680,22 @@ pub fn with_page_refs<R>(refs: Vec<ObjRef>, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-fn held_pages() -> Option<std::rc::Rc<[ObjRef]>> {
-    HELD_PAGES.with(|h| h.borrow().clone())
+/// The held pages, if any. Debug builds check they are `doc`'s by its page count (`/Count`).
+fn held_pages(doc: &Document) -> Option<std::rc::Rc<[ObjRef]>> {
+    let held = HELD_PAGES.with(|h| h.borrow().clone())?;
+    debug_assert!(
+        {
+            let count = doc.root().and_then(|r| doc.get(r).as_dict().and_then(|d| d.reference(b"Pages"))).and_then(|p| doc.get(p).as_dict().and_then(|d| d.get(b"Count")).and_then(|c| doc.resolve(c).as_int()));
+            count.is_none_or(|n| n == held.len() as i64)
+        },
+        "held pages belong to another document"
+    );
+    Some(held)
 }
 
 /// The page object of each leaf page, in order.
 pub fn page_refs(doc: &Document) -> Result<Vec<ObjRef>, AnnotError> {
-    if let Some(held) = held_pages() {
+    if let Some(held) = held_pages(doc) {
         return Ok(held.to_vec());
     }
     let root = doc.root().ok_or(AnnotError::NoPageTree)?;
@@ -710,7 +722,7 @@ pub fn page_refs(doc: &Document) -> Result<Vec<ObjRef>, AnnotError> {
 }
 
 fn page_ref(doc: &Document, page: usize) -> Result<ObjRef, AnnotError> {
-    if let Some(held) = held_pages() {
+    if let Some(held) = held_pages(doc) {
         return held.get(page).copied().ok_or(AnnotError::NoSuchPage(page));
     }
     page_refs(doc)?.get(page).copied().ok_or(AnnotError::NoSuchPage(page))
