@@ -535,9 +535,10 @@ pub fn right_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     let hosted = app.host_save.is_some();
     let mut bm_rename = app.bookmark_rename.clone();
     let doc_editable = app.session.get(id).is_some_and(|d| d.allows_assembly() && d.read_only_reason.is_none());
-    // Bookmark and page controls follow the commands they stand for: a host build that has the
+    // Bookmark, page and comment-menu controls follow the commands they stand for: a host build that has the
     // command off (a viewer, by default) shows no button for it.
     let bm_editable = doc_editable && app.host_allows("bookmark.add");
+    let comment_menu: Vec<&str> = crate::comments_panel::MENU_COMMANDS.into_iter().filter(|id| app.host_allows(id)).collect();
     let pages_editable = doc_editable && app.host_allows("page.organize");
     let page_menu = PageMenu {
         editable: pages_editable,
@@ -598,7 +599,7 @@ pub fn right_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                         }
                         // Right to left: close, "…", filter, search (Acrobat's order left to right).
                         if panel == RightPanel::Comments {
-                            panel_command = crate::comments_panel::header_controls(ui, info, view, doc.comments_hidden());
+                            panel_command = crate::comments_panel::header_controls(ui, info, view, doc.comments_hidden(), &comment_menu);
                         }
                         if panel == RightPanel::Comments
                             && icons::button(ui, "search", 26.0, view.comments.search.is_some(), tl!("Search comments")).clicked()
