@@ -1923,3 +1923,22 @@ fn held_pages_answer_for_a_file_with_a_wrong_page_count() {
     let held = with_page_refs(refs.clone(), || (page_refs(&doc).unwrap(), page_ref(&doc, 1).unwrap()));
     assert_eq!(held, (refs.clone(), refs[1]));
 }
+
+/// Another document's pages held by mistake stop a debug build at the first lookup.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "held pages belong to another document")]
+fn held_pages_of_another_document_stop_a_debug_build() {
+    // Same page count as `fixture`, other page objects (5 and 6, not 3 and 4).
+    let other = document_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [5 0 R 6 0 R] /Count 2 /MediaBox [0 0 612 792] >>",
+        b"null",
+        b"null",
+        b"<< /Type /Page /Parent 2 0 R >>",
+        b"<< /Type /Page /Parent 2 0 R >>",
+    ]);
+    let doc = fixture();
+    let held = page_refs(&other).unwrap();
+    with_page_refs(held, || page_ref(&doc, 0).ok());
+}
