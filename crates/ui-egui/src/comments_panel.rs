@@ -600,9 +600,8 @@ fn legible(c: Color32, t: &Tokens) -> Color32 {
 /// The commands of the header's "…" menu, after its sort choices.
 pub(crate) const MENU_COMMANDS: [&str; 4] = ["comment.hide_all", "comment.summarize", "comment.export", "comment.import"];
 
-/// The Comments panel header's filter and sort controls (Acrobat: filter funnel and "…").
-/// The header's "…" (sort, hide all, summary, data exchange) and filter menus; returns a
-/// command to run. `shown` holds the [`MENU_COMMANDS`] the host lock and policy let run: the
+/// The Comments panel header's "…" (sort, hide all, summary, data exchange) and filter funnel
+/// menus, as in Acrobat; returns a command to run. `shown` holds the [`MENU_COMMANDS`] the host lock and policy let run: the
 /// others have no button, as in the other menus.
 pub(crate) fn header_controls(ui: &mut egui::Ui, info: &DocInfo, view: &mut DocView, hidden: bool, shown: &[&str]) -> Option<&'static str> {
     let mut command = None;

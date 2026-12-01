@@ -1743,6 +1743,7 @@ mod tests {
     #[test]
     fn the_comments_menu_shows_only_the_commands_the_policy_lets_run() {
         use egui_kittest::kittest::Queryable;
+        const HIDE: &str = "Hide all comments";
         const SUMMARY: &str = "Create PDF comment summary…";
         const EXPORT: &str = "Export all to data file…";
         const IMPORT: &str = "Import comments…";
@@ -1759,16 +1760,17 @@ mod tests {
             h.run_steps(3);
             h.get_by_label("More options").click();
             h.run_steps(2);
-            [SUMMARY, EXPORT, IMPORT].into_iter().filter(|l| h.query_by_label(l).is_some()).collect::<Vec<_>>()
+            [HIDE, SUMMARY, EXPORT, IMPORT].into_iter().filter(|l| h.query_by_label(l).is_some()).collect::<Vec<_>>()
         };
-        assert_eq!(menu(true, EditScope::Viewer, &[]), [SUMMARY], "a viewer: summary only");
-        assert_eq!(menu(true, EditScope::Viewer, &[("comment.import", true)]), [SUMMARY], "a viewer's import stays shut");
-        assert_eq!(menu(true, EditScope::Viewer, &[("comment.summarize", false)]), Vec::<&str>::new());
-        assert_eq!(menu(true, EditScope::All, &[]), [SUMMARY, IMPORT], "a builder imports, export stays off");
-        assert_eq!(menu(true, EditScope::All, &[("comment.import", false), ("comment.summarize", false)]), Vec::<&str>::new());
-        assert_eq!(menu(true, EditScope::All, &[("comment.export", true)]), [SUMMARY, EXPORT, IMPORT], "an explicit true turns export on");
-        let off = [("comment.summarize", false), ("comment.export", false), ("comment.import", false)];
-        assert_eq!(menu(false, EditScope::Viewer, &off), [SUMMARY, EXPORT, IMPORT], "no lock: no policy");
+        assert_eq!(menu(true, EditScope::Viewer, &[]), [HIDE, SUMMARY], "a viewer: hide all and summary");
+        assert_eq!(menu(true, EditScope::Viewer, &[("comment.import", true)]), [HIDE, SUMMARY], "a viewer's import stays shut");
+        assert_eq!(menu(true, EditScope::Viewer, &[("comment.summarize", false)]), [HIDE]);
+        assert_eq!(menu(true, EditScope::Viewer, &[("comment.hide_all", false)]), [SUMMARY], "hide all goes too");
+        assert_eq!(menu(true, EditScope::All, &[]), [HIDE, SUMMARY, IMPORT], "a builder imports, export stays off");
+        assert_eq!(menu(true, EditScope::All, &[("comment.import", false), ("comment.summarize", false)]), [HIDE]);
+        assert_eq!(menu(true, EditScope::All, &[("comment.export", true)]), [HIDE, SUMMARY, EXPORT, IMPORT], "an explicit true turns export on");
+        let off = [("comment.hide_all", false), ("comment.summarize", false), ("comment.export", false), ("comment.import", false)];
+        assert_eq!(menu(false, EditScope::Viewer, &off), [HIDE, SUMMARY, EXPORT, IMPORT], "no lock: no policy");
     }
 
     /// With the policy untouched (and without the lock at all) the panels open as they did.
