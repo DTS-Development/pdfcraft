@@ -237,10 +237,17 @@ impl<'a> Stream<'a> {
             return Err(DecodeFailure::StreamDecode);
         }
         let max = left.map_or(max, |l| max.min(l));
+        let cap = crate::budget::stream_cap();
+        let max = cap.map_or(max, |c| max.min(c));
         let raw_len = data.len();
         match self.decode_filters(data, image_params, max) {
             Ok(result) => {
                 crate::budget::spend_content_bytes(result.data.len());
+                // A decode that filled the cap was cut there (or is exactly that long; either way
+                // it is as big as the caller allows).
+                if cap.is_some_and(|c| result.data.len() >= c) {
+                    crate::budget::note_stream_cap_hit();
+                }
                 Ok(result)
             }
             Err(e) => {

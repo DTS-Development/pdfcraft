@@ -390,6 +390,9 @@ pub struct Document {
     cache: Arc<Mutex<HashMap<u32, Arc<Object>>>>,
     objstms: Arc<Mutex<HashMap<u32, Arc<ObjStm>>>>,
     stream_limit: usize,
+    /// Object streams refused for decoding past `stream_limit` (see [`Self::stream_limit_hit`]).
+    /// Kept so a refused stream is not decoded again for each object it holds.
+    limit_refused: Arc<Mutex<HashSet<u32>>>,
     overlay: BTreeMap<u32, Slot>,
     next_num: u32,
     /// Position of the `%PDF-` header (some files have junk before it).
@@ -512,6 +515,7 @@ impl Document {
             cache: Arc::default(),
             objstms: Arc::default(),
             stream_limit: crate::object::MAX_DECODED,
+            limit_refused: Arc::default(),
             overlay: BTreeMap::new(),
             next_num: 1,
             header_offset: 0,
@@ -593,6 +597,7 @@ impl Document {
             cache: Arc::default(),
             objstms: Arc::default(),
             stream_limit: stream_limit.min(crate::object::MAX_DECODED),
+            limit_refused: Arc::default(),
             overlay: BTreeMap::new(),
             next_num: 1,
             header_offset,
@@ -1121,6 +1126,14 @@ impl Document {
         self.stream_limit < crate::object::MAX_DECODED
     }
 
+    /// Whether an object stream was refused for decoding past the limit given to
+    /// [`Document::open_with_stream_limit`]: its objects then read as missing, so an inspection
+    /// that must not silently skip objects (a comparison, a listing) reports the document as too
+    /// large instead of trusting what it read.
+    pub fn stream_limit_hit(&self) -> bool {
+        self.limit_refused.lock().is_ok_and(|s| !s.is_empty())
+    }
+
     pub(crate) fn object_reader(&self) -> ObjectReader {
         let mut document = self.clone();
         document.cache = Arc::default();
@@ -1173,6 +1186,9 @@ impl Document {
         if let Some(s) = self.objstms.lock().map_err(|_| CosError::Poisoned)?.get(&num) {
             return Ok(s.clone());
         }
+        if self.limit_refused.lock().map_err(|_| CosError::Poisoned)?.contains(&num) {
+            return Err(CosError::Filter(pdfcraft_filters::FilterError::LimitExceeded(self.stream_limit).to_string()));
+        }
         // A file entry that cannot place the stream (one that says it is itself compressed
         // inside another stream, as in #2367, or points nowhere) is tried by the stream's own
         // header, as a plain object with a wrong offset is. An edited or freed stream, in the
@@ -1188,7 +1204,15 @@ impl Document {
         let Object::Stream(s) = &*loaded else { return Err(CosError::MissingObject(num)) };
         let n = s.dict.int(b"N").unwrap_or(0).clamp(0, 1_000_000) as usize;
         let first = s.dict.int(b"First").unwrap_or(0).max(0) as usize;
-        let data = s.decoded_within(self.stream_limit)?;
+        let data = match s.decoded_within(self.stream_limit) {
+            Ok(d) => d,
+            Err(e) => {
+                if self.stream_limited() && e.is_decode_limit() {
+                    self.limit_refused.lock().map_err(|_| CosError::Poisoned)?.insert(num);
+                }
+                return Err(e);
+            }
+        };
         let mut lx = Lexer::new(&data, 0);
         let mut index = Vec::with_capacity(n);
         for _ in 0..n {
@@ -2675,6 +2699,50 @@ endobj
         let bytes = Arc::new(crate::write_full(&doc, &crate::SaveOptions::default()).unwrap());
         assert!(Document::open(bytes.clone()).is_ok());
         assert!(Document::open_with_stream_limit(bytes, None, 512).is_err());
+    }
+
+    /// An object stream that decodes past an inspection limit is refused once and recorded: its
+    /// objects read as missing, and the document says so instead of passing for a smaller one.
+    #[test]
+    fn an_object_stream_past_the_inspection_limit_is_recorded() {
+        // Object 4 lives in object stream 3, whose data is 1 MiB of blanks behind two Flates.
+        let mut data = b"4 0 << /Note (inside) >>".to_vec();
+        data.resize(1 << 20, b' ');
+        let packed = pdfcraft_filters::encode_flate(&pdfcraft_filters::encode_flate(&data));
+        let mut bytes = b"%PDF-1.7\n".to_vec();
+        let o1 = bytes.len();
+        bytes.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Extra 4 0 R >>\nendobj\n");
+        let o2 = bytes.len();
+        bytes.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+        let o3 = bytes.len();
+        bytes.extend_from_slice(
+            format!("3 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Filter [/FlateDecode /FlateDecode] /Length {} >>\nstream\n", packed.len()).as_bytes(),
+        );
+        bytes.extend_from_slice(&packed);
+        bytes.extend_from_slice(b"\nendstream\nendobj\n");
+        let x = bytes.len();
+        let mut rows = Vec::new();
+        for (t, a, b) in [(0u8, 0u32, 255u8), (1, o1 as u32, 0), (1, o2 as u32, 0), (1, o3 as u32, 0), (2, 3, 0), (1, x as u32, 0)] {
+            rows.push(t);
+            rows.extend_from_slice(&a.to_be_bytes());
+            rows.push(b);
+        }
+        bytes.extend_from_slice(format!("5 0 obj\n<< /Type /XRef /Size 6 /W [1 4 1] /Root 1 0 R /Length {} >>\nstream\n", rows.len()).as_bytes());
+        bytes.extend_from_slice(&rows);
+        bytes.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{x}\n%%EOF\n").as_bytes());
+        let bytes = Arc::new(bytes);
+
+        let full = Document::open(bytes.clone()).unwrap();
+        assert!(full.try_get(4).is_ok());
+        assert!(!full.stream_limit_hit());
+
+        let limited = Document::open_with_stream_limit(bytes, None, 64 << 10).unwrap();
+        assert!(!limited.stream_limit_hit(), "nothing is decoded before it is asked for");
+        assert!(limited.try_get(4).is_err());
+        assert!(limited.stream_limit_hit());
+        // Asked again, the refused stream is not decoded again (and still refused).
+        assert!(limited.try_get(4).is_err());
+        assert!(limited.object_reader().document.stream_limit_hit(), "a reader shares what was refused");
     }
 
     /// A /Prev chain that loops back on itself stops at the loop (and says so).
