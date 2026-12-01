@@ -127,6 +127,11 @@ fn run_of(s: &Shown, ops: &[Op]) -> Option<Run> {
     let state = TextState::of(&s.state);
     let mut v = s.state.gfx.clone();
     v.extend(state.ops());
+    // A run says its fill even when it is the default (black, never set): put among lines that set one, it
+    // would otherwise take theirs.
+    if state.fill.is_empty() {
+        v.push(Op::new("g", vec![Object::Int(0)]));
+    }
     if state.render_mode != 0 {
         v.push(Op::new("Tr", vec![Object::Int(state.render_mode)]));
     }
@@ -661,10 +666,13 @@ fn content_streams(doc: &Document, page: &Dict) -> Vec<(Object, Vec<u8>)> {
 /// image, form) with its path and the matrix it is drawn under. What only sets state (colours, `gs`, clips, `q`/`Q`, the
 /// text state a text edit leaves between its text objects) is not in it, so two contents that differ in this differ in
 /// more than their text: something was added, removed, replaced or moved. `contents` is a page's `/Contents` entry.
+///
+/// Added items' streams are left out: shared editing follows them as items of their own.
 pub fn contents_shape(doc: &Document, contents: &Object) -> Vec<u8> {
     let mut page = Dict::new();
     page.set(b"Contents".to_vec(), contents.clone());
-    let streams = content_streams(doc, &page);
+    let mut streams = content_streams(doc, &page);
+    streams.retain(|(o, _)| !crate::added::is_item_stream(doc, o));
     let pieces = Pieces::join(&streams.iter().map(|(_, d)| d.as_slice()).collect::<Vec<_>>());
     let (mut ctm, mut stack) = (Matrix::IDENTITY, Vec::<Matrix>::new());
     let (mut path, mut kept) = (Vec::<Op>::new(), Vec::<u8>::new());
@@ -1199,6 +1207,19 @@ fn interpret(
     carry.stack = stack;
     carry.marked = marked;
     out
+}
+
+/// Which of `lines` (as [`text_lines`] read them from `page`) an added item draws.
+pub fn item_lines(doc: &Document, page: usize, lines: &[TextLine]) -> Vec<bool> {
+    let entries: Vec<Object> = match page_dict(doc, page).ok().and_then(|p| p.dict.get(b"Contents").cloned()) {
+        None => Vec::new(),
+        Some(c) => match &*doc.resolve(&c) {
+            Object::Array(a) => a.clone(),
+            _ => vec![c],
+        },
+    };
+    let item: Vec<bool> = entries.iter().map(|o| crate::added::is_item_stream(doc, o)).collect();
+    lines.iter().map(|l| item.get(l.stream).copied().unwrap_or(false)).collect()
 }
 
 /// The lines of text on a page (0-based), in content order.

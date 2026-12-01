@@ -859,13 +859,13 @@ pub mod indic;
 mod linebreak;
 pub mod text;
 pub use text::{
-    BlockStyle, CaptureRuns, ExactText, contents_shape, Run, take_dropped_copies, LineEdit, RangeStyle, TextBlock, TextLine, clear_block, reading_blocks, replace_block, replace_line, rewrite_block,
+    BlockStyle, CaptureRuns, ExactText, contents_shape, item_lines, Run, take_dropped_copies, LineEdit, RangeStyle, TextBlock, TextLine, clear_block, reading_blocks, replace_block, replace_line, rewrite_block,
     rewrite_lines, place_lines, text_blocks, text_lines,
 };
 pub mod added;
 pub use added::{
-    Added, AddedImage, AddedText, Align, Content, Family, MarkerScan, add_content, delete_content, first_undrawable, list_added, scan_markers,
-    update_content,
+    Added, AddedImage, AddedText, Align, Content, Family, MarkerScan, add_content, delete_content, first_undrawable, is_item_stream, item_keys, list_added,
+    order_items, scan_markers, set_item_keys, update_content,
 };
 
 #[cfg(test)]

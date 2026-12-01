@@ -36,6 +36,7 @@ mod scan_colours;
 mod scan_fields;
 mod sync_annots;
 mod sync_fonts;
+mod sync_items;
 mod sync_lines;
 mod sync_keys;
 pub mod signature_image;
@@ -4097,6 +4098,7 @@ impl Session {
         let entropy = self.entropy;
         let custom_data = self.annotation_custom_data.clone();
         let doc = self.doc_mut(id)?;
+        sync_lines::refuse_item_text(doc, &edit)?;
         sync_lines::before_edit(doc, &edit);
         doc.edit_notices.clear();
         let name = doc.name.clone();

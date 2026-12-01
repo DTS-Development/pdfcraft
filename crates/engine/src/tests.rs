@@ -8004,7 +8004,11 @@ impl Rig {
         let p = &self.peers[who];
         let d = p.s.docs.iter().find(|d| d.id == p.id).unwrap();
         if let Some(t) = d.keysync.as_ref().unwrap().lines.values().next() {
-            let now = page_text(p);
+            // The lines followed: the page's own, without the text of added items.
+            let cos = &d.editor.as_ref().unwrap().cos;
+            let lines = pdfcraft_edit::text_lines(cos, 0).unwrap();
+            let item = pdfcraft_edit::item_lines(cos, 0, &lines);
+            let now: Vec<String> = lines.into_iter().zip(item).filter(|(_, i)| !i).map(|(l, _)| l.text).collect();
             assert!(t.texts == now && t.ids.len() == now.len(), "{what} at {who}: table {t:?} text {now:?}");
         }
     }
@@ -9143,9 +9147,18 @@ fn a_change_of_what_a_page_draws_besides_its_text_is_a_gap_and_a_text_edit_is_no
         let mut w = enc.write_header().unwrap();
         w.write_image_data(&[0u8; 600]).unwrap();
     }
-    s.apply(id, Edit::AddImage { page: 0, rect: None, name: "dot.png".into(), bytes: Arc::new(png) }).unwrap();
+    s.apply(id, Edit::AddImage { page: 0, rect: None, name: "dot.png".into(), bytes: Arc::new(png.clone()) }).unwrap();
+    let ops = s.take_sync_ops(id);
+    assert!(s.sync_take_gap(id).is_none(), "an added picture is an item of its own: {ops:?}");
+    assert!(ops.iter().any(|o| matches!(o, SyncOp::Reg(r) if r.key.starts_with("item:"))), "{ops:?}");
+    // A picture the page itself draws, moved: not a text line, not an item.
+    let pic = s.create_from_images(&[("p.png".into(), png)]).unwrap();
+    let id = s.open("q.pdf", None, pic, None).unwrap();
+    s.sync_keys_start_at(id, FIRST_LEASED_ID).unwrap();
+    let r = s.get(id).unwrap().page_images(0)[0].rect;
+    s.apply(id, Edit::EditPageImage { page: 0, index: 0, change: ImageEdit::Move([r[0] - 5.0, r[1] - 5.0, r[2] - 5.0, r[3] - 5.0]) }).unwrap();
     let _ = s.take_sync_ops(id);
-    let why = s.sync_take_gap(id).expect("an added image is no text line: it cannot be told as steps");
+    let why = s.sync_take_gap(id).expect("a moved picture of the page cannot be told as steps");
     assert!(why.contains("page 1"), "{why}");
     assert!(s.sync_take_gap(id).is_none(), "once");
 }
@@ -9393,4 +9406,300 @@ fn time_the_request_time_shadow_copy_on_a_large_document() {
         let save = t.elapsed();
         eprintln!("TIMING {pages} pages x {lines} lines ({} KB): open+sync-start x2 {open:?}, one edit {edit:?}, delivered {settle:?}, save_bytes {save:?}", saved.len() / 1024);
     }
+}
+
+/// The added items of page 1 as a reader sees them: kind, place and look, and for a picture its pixels (by hash).
+fn items_of(p: &Peer) -> Vec<String> {
+    let d = p.s.docs.iter().find(|d| d.id == p.id).unwrap();
+    let cos = &d.editor.as_ref().unwrap().cos;
+    pdfcraft_edit::list_added(cos)
+        .into_iter()
+        .filter(|a| a.page == 0)
+        .map(|a| match a.content {
+            AddedContent::Text(t) => format!("{t:?}"),
+            AddedContent::Image(i) => {
+                let pixels = match &*cos.get(i.image) {
+                    pdfcraft_cos::Object::Stream(s) => crate::sync_keys::blob_hash(&s.decoded().unwrap_or_default()),
+                    _ => String::new(),
+                };
+                format!("image {:?} {} {} {} {:?} {pixels}", i.rect, i.rotation, i.flip_h, i.flip_v, i.crop)
+            }
+        })
+        .collect()
+}
+
+/// Text boxes and pictures added to a page go to everyone: added, moved, retyped, deleted and undone, also at
+/// the same time, and two added at once stack the same way everywhere; nobody opens the room again.
+#[test]
+fn added_text_and_pictures_reach_everyone() {
+    let mut rig = Rig::new(3, &text_fixture());
+    let ids: Vec<DocId> = rig.peers.iter().map(|p| p.id).collect();
+    let same = |rig: &Rig, what: &str| {
+        assert!(!rig.broken, "{what}: {}", rig.why);
+        let first = items_of(&rig.peers[0]);
+        for p in 1..rig.peers.len() {
+            assert_eq!(first, items_of(&rig.peers[p]), "{what}: editor {p}'s items differ");
+            assert_eq!(page_look(&rig.peers[0]), page_look(&rig.peers[p]), "{what}: editor {p}'s page differs");
+        }
+        first
+    };
+    let note = AddedText { rect: [20.0, 250.0, 180.0, 280.0], text: "Added note".into(), ..Default::default() };
+    rig.peers[0].s.apply(ids[0], Edit::AddText { page: 0, text: note }).unwrap();
+    rig.peers[0].s.apply(ids[0], Edit::AddImage { page: 0, rect: Some([50.0, 50.0, 100.0, 100.0]), name: "q.png".into(), bytes: quadrant_png() }).unwrap();
+    rig.settle();
+    assert_eq!(same(&rig, "added").len(), 2);
+    // One moves and retypes the note while another deletes the picture.
+    let moved = AddedContent::Text(AddedText { rect: [40.0, 200.0, 200.0, 230.0], text: "Moved note".into(), size: 14.0, ..Default::default() });
+    rig.peers[1].s.apply(ids[1], Edit::UpdateContent { page: 0, index: 0, content: moved }).unwrap();
+    rig.peers[2].s.apply(ids[2], Edit::DeleteContent { page: 0, index: 1 }).unwrap();
+    rig.settle();
+    let now = same(&rig, "moved and deleted");
+    assert_eq!(now.len(), 1);
+    assert!(now[0].contains("Moved note"), "{now:?}");
+    // Two added at the same time, over each other.
+    let a = AddedText { rect: [30.0, 30.0, 150.0, 60.0], text: "from A".into(), ..Default::default() };
+    let b = AddedText { rect: [30.0, 30.0, 150.0, 60.0], text: "from B".into(), ..Default::default() };
+    rig.peers[0].s.apply(ids[0], Edit::AddText { page: 0, text: a }).unwrap();
+    rig.peers[1].s.apply(ids[1], Edit::AddText { page: 0, text: b }).unwrap();
+    rig.settle();
+    assert_eq!(same(&rig, "added at once").len(), 3);
+    // A later one goes on top for everyone.
+    let c = AddedText { rect: [30.0, 30.0, 150.0, 60.0], text: "later".into(), ..Default::default() };
+    rig.peers[2].s.apply(ids[2], Edit::AddText { page: 0, text: c }).unwrap();
+    rig.settle();
+    let now = same(&rig, "added later");
+    assert!(now.last().unwrap().contains("later"), "{now:?}");
+    // Undo of an add takes it away everywhere.
+    rig.peers[2].s.undo(ids[2]).unwrap();
+    rig.settle();
+    assert_eq!(same(&rig, "undone").len(), 3);
+}
+
+/// Lines of the page are edited while it has added text boxes (whose lines the page also reads): the steps name
+/// only the page's own lines, the boxes stay as they are, and a box added from a file that came with one goes on
+/// top of it everywhere.
+#[test]
+fn line_edits_on_a_page_with_added_text_leave_the_boxes_alone() {
+    // A file that came with a box: it is named by its place, the same on every side.
+    let mut s = Session::new();
+    let id = s.open("f.pdf", None, Arc::new(text_fixture()), None).unwrap();
+    let boxed = AddedText { rect: [20.0, 180.0, 180.0, 200.0], text: "Old box".into(), ..Default::default() };
+    s.apply(id, Edit::AddText { page: 0, text: boxed }).unwrap();
+    let bytes = s.save_bytes(id).unwrap();
+    let mut rig = Rig::new(3, bytes.as_slice());
+    let ids: Vec<DocId> = rig.peers.iter().map(|p| p.id).collect();
+    let note = AddedText { rect: [20.0, 60.0, 180.0, 90.0], text: "New box".into(), ..Default::default() };
+    rig.peers[0].s.apply(ids[0], Edit::AddText { page: 0, text: note }).unwrap();
+    rig.peers[1].s.apply(ids[1], Edit::EditTextLine { page: 0, line: 3, text: "line by B".into() }).unwrap();
+    rig.peers[2].s.apply(ids[2], Edit::EditTextBlock { page: 0, block: 0, text: LONG_PARA.into(), style: Default::default() }).unwrap();
+    rig.settle();
+    assert!(!rig.broken, "{}", rig.why);
+    let items = items_of(&rig.peers[0]);
+    assert_eq!(items.len(), 2, "{items:?}");
+    assert!(items[0].contains("Old box") && items[1].contains("New box"), "{items:?}");
+    let look = page_look(&rig.peers[0]);
+    assert!(look.iter().any(|l| l.starts_with("line by B")), "{look:?}");
+    for p in 1..3 {
+        assert_eq!(items, items_of(&rig.peers[p]), "editor {p}'s items differ");
+        assert_eq!(look, page_look(&rig.peers[p]), "editor {p}'s page differs");
+    }
+    // The old box is changed by one side and its text reaches the others; the page's lines are still followed.
+    let moved = AddedContent::Text(AddedText { rect: [20.0, 170.0, 180.0, 200.0], text: "Old box, moved".into(), ..Default::default() });
+    rig.peers[2].s.apply(ids[2], Edit::UpdateContent { page: 0, index: 0, content: moved }).unwrap();
+    rig.peers[0].s.apply(ids[0], Edit::EditTextLine { page: 0, line: 0, text: "first by A".into() }).unwrap();
+    rig.settle();
+    assert!(!rig.broken, "{}", rig.why);
+    let items = items_of(&rig.peers[0]);
+    assert!(items[0].contains("Old box, moved"), "{items:?}");
+    for p in 1..3 {
+        assert_eq!(items, items_of(&rig.peers[p]), "editor {p}'s items differ");
+        assert_eq!(page_look(&rig.peers[0]), page_look(&rig.peers[p]), "editor {p}'s page differs");
+    }
+}
+
+/// One step of a fuzz round, as it was taken (so a failing round can be replayed and cut down).
+#[derive(Clone, Debug)]
+enum Step {
+    Apply(usize, Edit),
+    Undo(usize),
+    Redo(usize),
+    Send(usize),
+    Deliver(usize),
+}
+
+/// Take `step` on the rig; whether an edit was refused does not matter (the fuzz picks some that are).
+fn take(rig: &mut Rig, step: &Step) {
+    match step {
+        Step::Apply(w, e) => {
+            let id = rig.peers[*w].id;
+            let _ = rig.peers[*w].s.apply(id, e.clone());
+        }
+        Step::Undo(w) => {
+            let id = rig.peers[*w].id;
+            let _ = rig.peers[*w].s.undo(id);
+        }
+        Step::Redo(w) => {
+            let id = rig.peers[*w].id;
+            let _ = rig.peers[*w].s.redo(id);
+        }
+        Step::Send(w) => rig.send(*w),
+        Step::Deliver(w) => rig.deliver(*w),
+    }
+}
+
+/// What is wrong after `steps` and a settle, if anything: a reset, or a side whose items or page differ.
+fn items_round(steps: &[Step]) -> Option<String> {
+    let mut rig = Rig::new(3, &text_fixture());
+    for st in steps {
+        take(&mut rig, st);
+    }
+    rig.settle();
+    if rig.broken {
+        return Some(format!("reset: {}", rig.why.chars().take(700).collect::<String>()));
+    }
+    let (items, look) = (items_of(&rig.peers[0]), page_look(&rig.peers[0]));
+    (1..3).find_map(|k| {
+        let (i, l) = (items_of(&rig.peers[k]), page_look(&rig.peers[k]));
+        (i != items || !same_looks(&l, &look)).then(|| format!("editor {k} differs:\n items {items:?}\n vs    {i:?}\n page {look:?}\n vs   {l:?}"))
+    })
+}
+
+/// Two pages' lines look the same: the same text, font and colour, and boxes within a hundredth of a point
+/// (a line's matrix is written with a few decimals; a centred line's place may round the other way).
+fn same_looks(a: &[String], b: &[String]) -> bool {
+    let split = |l: &String| -> (String, Vec<f64>) {
+        let (head, rect) = l.rsplit_once(" | ").unwrap_or((l, ""));
+        (head.to_string(), rect.trim_matches(['[', ']']).split(", ").filter_map(|v| v.parse().ok()).collect())
+    };
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            let ((hx, rx), (hy, ry)) = (split(x), split(y));
+            hx == hy && rx.len() == ry.len() && rx.iter().zip(&ry).all(|(p, q)| (p - q).abs() <= 0.011)
+        })
+}
+
+/// Added text boxes and pictures (added, moved, retyped, deleted), restyled paragraphs, line edits, undos and redos
+/// from three editors: every side ends with the same items stacked the same way and the same page, with no reset.
+/// `ONLY=<round>` runs one round; `MIN=1` cuts a failing round down to the steps that still fail.
+#[test]
+fn sync_items_and_styles_converge_under_random_concurrent_edits() {
+    use crate::{BlockStyle, FontFamily, TextAlign};
+    let rounds = std::env::var("ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(120);
+    let only: Option<u64> = std::env::var("ONLY").ok().and_then(|r| r.parse().ok());
+    for round in 0..rounds {
+        if only.is_some_and(|o| o != round) {
+            continue;
+        }
+        // Each round has its own seed, so one can be run alone.
+        let mut rnd = rnd_with(0x9e37_79b9_7f4a_7c15 ^ (round + 1).wrapping_mul(0x0100_0000_01b3));
+        let mut rig = Rig::new(3, &text_fixture());
+        let mut steps: Vec<Step> = Vec::new();
+        for _ in 0..40 {
+            let who = rnd(3) as usize;
+            let id = rig.peers[who].id;
+            let s = &rig.peers[who].s;
+            let cos = &s.get(id).unwrap().editor.as_ref().unwrap().cos;
+            let n = (pdfcraft_edit::text_lines(cos, 0).map(|l| l.len()).unwrap_or(0) as u64).max(1);
+            let items: Vec<AddedContent> = pdfcraft_edit::list_added(cos).into_iter().filter(|a| a.page == 0).map(|a| a.content).collect();
+            let rect = |r: &mut dyn FnMut(u64) -> u64| {
+                let (x, y) = (r(120) as f64, r(260) as f64);
+                [x, y, x + 60.0 + r(40) as f64, y + 20.0]
+            };
+            let step = match rnd(12) {
+                // The page's own lines and paragraphs (an added box is edited as a box; a line edit of one is refused).
+                0 => Step::Apply(who, Edit::EditTextLine { page: 0, line: rnd(n) as usize, text: format!("l{}", rnd(50)) }),
+                1 => {
+                    let own = own_blocks(s, id);
+                    if own.is_empty() {
+                        continue;
+                    }
+                    let block = own[rnd(own.len() as u64) as usize];
+                    let style = match rnd(3) {
+                        0 => BlockStyle { family: Some((FontFamily::Times, rnd(2) == 0, false)), size: Some(10.0 + rnd(8) as f64), ..Default::default() },
+                        1 => BlockStyle { color: Some([0.1 * rnd(10) as f64, 0.2, 0.3]), align: Some(TextAlign::Center), ..Default::default() },
+                        _ => BlockStyle { char_spacing: Some(rnd(3) as f64), ..Default::default() },
+                    };
+                    let text = (0..1 + rnd(8)).map(|k| format!("s{}x{k}", rnd(9))).collect::<Vec<_>>().join(" ");
+                    Step::Apply(who, Edit::EditTextBlock { page: 0, block, text, style })
+                }
+                2 => Step::Apply(
+                    who,
+                    Edit::AddText { page: 0, text: AddedText { rect: rect(&mut rnd), text: format!("box{}", rnd(50)), size: 8.0 + rnd(6) as f64, ..Default::default() } },
+                ),
+                3 => Step::Apply(who, Edit::AddImage { page: 0, rect: Some(rect(&mut rnd)), name: "q.png".into(), bytes: quadrant_png() }),
+                4 if !items.is_empty() => {
+                    let index = rnd(items.len() as u64) as usize;
+                    let content = match &items[index] {
+                        AddedContent::Text(t) => AddedContent::Text(AddedText { text: format!("moved{}", rnd(50)), ..t.clone() }).with_rect(rect(&mut rnd)),
+                        image => image.with_rect(rect(&mut rnd)),
+                    };
+                    Step::Apply(who, Edit::UpdateContent { page: 0, index, content })
+                }
+                5 if !items.is_empty() => Step::Apply(who, Edit::DeleteContent { page: 0, index: rnd(items.len() as u64) as usize }),
+                6 => Step::Undo(who),
+                7 => Step::Redo(who),
+                8 | 9 => Step::Send(who),
+                _ => Step::Deliver(who),
+            };
+            take(&mut rig, &step);
+            steps.push(step);
+        }
+        let Some(why) = items_round(&steps) else { continue };
+        if std::env::var("MIN").is_ok() {
+            // Drop steps one at a time while the round still fails.
+            let mut k = 0;
+            while k < steps.len() {
+                let mut fewer = steps.clone();
+                fewer.remove(k);
+                if items_round(&fewer).is_some() {
+                    steps = fewer;
+                } else {
+                    k += 1;
+                }
+            }
+            panic!("round {round}, cut down to {} steps: {}\n{steps:#?}", steps.len(), items_round(&steps).unwrap_or_default());
+        }
+        panic!("round {round}: {why}");
+    }
+}
+
+/// The lines of page 1 that are the page's own (not an added box's), by index among all of its lines.
+fn own_lines(s: &Session, id: DocId) -> Vec<usize> {
+    let cos = &s.get(id).unwrap().editor.as_ref().unwrap().cos;
+    let lines = pdfcraft_edit::text_lines(cos, 0).unwrap();
+    pdfcraft_edit::item_lines(cos, 0, &lines).iter().enumerate().filter(|(_, i)| !**i).map(|(k, _)| k).collect()
+}
+
+/// The paragraphs of page 1 that hold none of an added box's lines.
+fn own_blocks(s: &Session, id: DocId) -> Vec<usize> {
+    let own = own_lines(s, id);
+    let cos = &s.get(id).unwrap().editor.as_ref().unwrap().cos;
+    pdfcraft_edit::text_blocks(cos, 0).unwrap().iter().enumerate().filter(|(_, b)| b.lines.iter().all(|l| own.contains(l))).map(|(k, _)| k).collect()
+}
+
+/// An added item keeps its name through an undo and a redo: the others see it go and come back, not a new one.
+#[test]
+fn an_added_item_keeps_its_name_through_undo_and_redo() {
+    let mut rig = Rig::new(2, &text_fixture());
+    let id = rig.peers[0].id;
+    let keys = |rig: &Rig, p: usize| -> Vec<String> {
+        let d = rig.peers[p].s.get(rig.peers[p].id).unwrap();
+        d.keysync.as_ref().unwrap().last.keys().filter(|k| k.starts_with("item:")).cloned().collect()
+    };
+    rig.peers[0].s.apply(id, Edit::AddText { page: 0, text: AddedText { rect: [20.0, 60.0, 180.0, 90.0], text: "Note".into(), ..Default::default() } }).unwrap();
+    rig.settle();
+    let first = keys(&rig, 0);
+    assert_eq!(first.len(), 1, "{first:?}");
+    rig.peers[0].s.undo(id).unwrap();
+    rig.settle();
+    assert!(keys(&rig, 1).is_empty());
+    rig.peers[0].s.redo(id).unwrap();
+    rig.settle();
+    assert!(!rig.broken, "{}", rig.why);
+    assert_eq!(keys(&rig, 0), first);
+    assert_eq!(keys(&rig, 1), first);
+    // A sentence of the box is refused as a line edit of the page.
+    let lines = pdfcraft_edit::text_lines(&rig.peers[0].s.get(id).unwrap().editor.as_ref().unwrap().cos, 0).unwrap();
+    let boxed = lines.iter().position(|l| l.text == "Note").unwrap();
+    assert!(rig.peers[0].s.apply(id, Edit::EditTextLine { page: 0, line: boxed, text: "x".into() }).is_err());
 }

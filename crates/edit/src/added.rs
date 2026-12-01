@@ -1056,6 +1056,15 @@ fn write(doc: &mut Document, page: usize, c: &Content, obj: Option<ObjRef>) -> R
     if user_unit != 1.0 {
         added.set(b"UserUnit".to_vec(), Object::Real(user_unit));
     }
+    // A changed item keeps the keys shared editing named it with (see [`item_keys`]).
+    if let Some(r) = obj {
+        let old = stream_params(doc, r);
+        for k in [SYNC_ID, SYNC_Z] {
+            if let Some(v) = old.as_ref().and_then(|d| d.get(k)) {
+                added.set(k.to_vec(), v.clone());
+            }
+        }
+    }
     sd.set(b"PCAdded".to_vec(), Object::Dict(added));
     let stream = Stream::flate(sd, &content);
     match obj {
@@ -1073,6 +1082,61 @@ fn write(doc: &mut Document, page: usize, c: &Content, obj: Option<ObjRef>) -> R
             Ok(r)
         }
     }
+}
+
+const SYNC_ID: &[u8] = b"SyncId";
+const SYNC_Z: &[u8] = b"SyncZ";
+
+/// The `/PCAdded` parameters of the item stream `obj`.
+fn stream_params(doc: &Document, obj: ObjRef) -> Option<Dict> {
+    let o = doc.get(obj);
+    let p = o.as_dict()?.get(b"PCAdded")?;
+    doc.resolve(p).as_dict().cloned()
+}
+
+/// Whether `entry` (one of a page's `/Contents`) is an added item's stream.
+pub fn is_item_stream(doc: &Document, entry: &Object) -> bool {
+    with_resolved(doc, entry, |o| o.as_dict().is_some_and(|d| d.name(b"PCMark") == Some(TAG.as_bytes()) && d.get(b"PCAdded").is_some()))
+}
+
+/// The keys shared editing gives the item stream `obj`: its id and its place in the page's stack. `None` for an
+/// item made outside it (or before it named the item). They live in the item's own parameters, so they go
+/// with it through saving, undo and redo; [`update_content`] keeps them.
+pub fn item_keys(doc: &Document, obj: ObjRef) -> (Option<u64>, Option<u64>) {
+    let d = stream_params(doc, obj);
+    let key = |k: &[u8]| d.as_ref().and_then(|d| d.int(k)).and_then(|v| u64::try_from(v).ok());
+    (key(SYNC_ID), key(SYNC_Z))
+}
+
+/// Name the item stream `obj` (see [`item_keys`]).
+pub fn set_item_keys(doc: &mut Document, obj: ObjRef, id: u64, z: u64) -> Result<(), EditError> {
+    let (Ok(id), Ok(z)) = (i64::try_from(id), i64::try_from(z)) else { return Err(EditError::Invalid("the item key is out of range".into())) };
+    let mut params = stream_params(doc, obj).ok_or_else(|| EditError::Invalid("that is not an added item".into()))?;
+    params.set(SYNC_ID.to_vec(), Object::Int(id));
+    params.set(SYNC_Z.to_vec(), Object::Int(z));
+    doc.update_dict(obj, |d| d.set(b"PCAdded".to_vec(), Object::Dict(params)))?;
+    Ok(())
+}
+
+/// Put the added items of `page` in the order of `key` (lowest drawn first), each in one of the places in
+/// `/Contents` the items had; everything else stays where it is. Returns whether anything moved.
+pub fn order_items<K: Ord>(doc: &mut Document, page: usize, key: impl Fn(&Document, ObjRef) -> K) -> Result<bool, EditError> {
+    let all = page_list(doc);
+    check(&[page], all.len())?;
+    let p = &all[page];
+    let list = contents(doc, p)?;
+    let slots: Vec<usize> = (0..list.len()).filter(|i| is_item_stream(doc, &list[*i])).collect();
+    let mut items: Vec<Object> = slots.iter().map(|i| list[*i].clone()).collect();
+    items.sort_by_cached_key(|o| o.as_ref().map(|r| key(doc, r)));
+    if slots.iter().zip(&items).all(|(i, o)| list[*i] == *o) {
+        return Ok(false);
+    }
+    let mut next = list;
+    for (i, o) in slots.into_iter().zip(items) {
+        next[i] = o;
+    }
+    doc.update_dict(p.obj, |d| d.set(b"Contents".to_vec(), Object::Array(next)))?;
+    Ok(true)
 }
 
 /// Every added item, page by page, in drawing order.

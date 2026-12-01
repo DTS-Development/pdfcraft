@@ -32,7 +32,7 @@ pub enum SyncOp {
 /// What the document handed out so far, per key, and the generation it was compared at.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct KeySync {
-    last: BTreeMap<String, String>,
+    pub(crate) last: BTreeMap<String, String>,
     pub(crate) seen: u64,
     /// Ids of the pages the file came with, by page object; they never change and are never reused.
     pub(crate) base_ids: BTreeMap<pdfcraft_cos::ObjRef, u64>,
@@ -74,6 +74,12 @@ pub(crate) struct KeySync {
     pub(crate) blobs: BTreeMap<String, std::sync::Arc<Vec<u8>>>,
     /// Hashes made here and not yet taken by the host for upload.
     pub(crate) outgoing: Vec<String>,
+    /// The keys of the added items the file came with (see [`crate::sync_items`]).
+    pub(crate) items: crate::sync_items::Keys,
+    /// Which blob holds a picture of an added item, by the picture's content hash.
+    pub(crate) item_blobs: BTreeMap<String, String>,
+    /// The pictures' blobs already handed to the host for upload.
+    pub(crate) sent: std::collections::BTreeSet<String>,
 }
 
 /// Ids below this belong to the pages the file came with (position + 1); the rest are leased.
@@ -258,6 +264,9 @@ pub fn blob_refs(ops: &[SyncOp]) -> Vec<String> {
         .map(|o| match o {
             SyncOp::Pages(craft_collab_ot::seq::SeqOp::Ins { v, .. }) => v.as_str().map(str::to_string).into_iter().collect::<Vec<_>>(),
             SyncOp::Text(t) => crate::sync_lines::blobs_of(t),
+            SyncOp::Reg(r) if r.key.starts_with(crate::sync_items::PREFIX) => {
+                r.value.as_ref().and_then(|v| v.as_str()).and_then(crate::sync_items::blob_of).into_iter().collect()
+            }
             _ => Vec::new(),
         })
         .flatten()
@@ -338,8 +347,16 @@ impl Session {
         let last_order: Vec<u64> = pages.iter().map(|p| base_ids[&p.obj]).collect();
         // The entry and what it draws besides text, kept because the streams the entry names can be freed (and their numbers reused) by later edits.
         let contents: BTreeMap<u64, (pdfcraft_cos::Object, Vec<u8>)> = pages.iter().filter_map(|p| { let c = p.dict.get(b"Contents")?.clone(); let shape = pdfcraft_edit::contents_shape(&editor.cos, &c); Some((base_ids[&p.obj], (c, shape))) }).collect();
-        let last = read_keys(&editor.cos, &base_ids, doc.sync.is_none());
-        let blobs = doc.keysync.take().map(|k| k.blobs).unwrap_or_default();
+        let mut last = read_keys(&editor.cos, &base_ids, doc.sync.is_none());
+        let mut blobs = doc.keysync.take().map(|k| k.blobs).unwrap_or_default();
+        let items = crate::sync_items::base_keys(&editor.cos);
+        let mut item_blobs = BTreeMap::new();
+        last.extend(crate::sync_items::read(
+            &editor.cos,
+            &base_ids,
+            &items,
+            &mut crate::sync_items::Pictures { blobs: &mut blobs, made: &mut item_blobs },
+        ));
         doc.keysync = Some(KeySync {
             last,
             seen: doc.generation,
@@ -360,6 +377,9 @@ impl Session {
             known_pages: pages.iter().map(|p| p.obj).collect(),
             blobs,
             outgoing: Vec::new(),
+            items,
+            item_blobs,
+            sent: Default::default(),
         });
         Ok(())
     }
@@ -477,7 +497,15 @@ impl Session {
             }
         }
         st.last_order = order;
-        let now = read_keys(&editor.cos, &st.base_ids, annots);
+        // An added item made here is named first (its keys go into it).
+        crate::sync_items::name_new(&mut editor.cos, &st.items, &mut st.next_id);
+        let mut now = read_keys(&editor.cos, &st.base_ids, annots);
+        now.extend(crate::sync_items::read(
+            &editor.cos,
+            &st.base_ids,
+            &st.items,
+            &mut crate::sync_items::Pictures { blobs: &mut st.blobs, made: &mut st.item_blobs },
+        ));
         let mut out: Vec<SyncReg> = now
             .iter()
             .filter(|(k, v)| st.last.get(*k) != Some(v))
@@ -485,6 +513,14 @@ impl Session {
             .collect();
         // A page's turn is kept for the id even when the page is gone: it comes back with undo, with its turn.
         out.extend(st.last.keys().filter(|k| !now.contains_key(*k) && !k.starts_with("page:")).map(|k| SyncReg::del(k.clone())));
+        // The picture a step points at goes up once, before the step.
+        for v in out.iter().filter(|r| r.key.starts_with(crate::sync_items::PREFIX)).filter_map(|r| r.value.as_ref()?.as_str()) {
+            if let Some(b) = crate::sync_items::blob_of(v)
+                && st.sent.insert(b.clone())
+            {
+                st.outgoing.push(b);
+            }
+        }
         let text_ops = crate::sync_lines::diff_text(st, &editor.cos);
         let out: Vec<SyncOp> =
             page_ops.into_iter().map(SyncOp::Pages).chain(text_ops.into_iter().map(SyncOp::Text)).chain(out.into_iter().map(SyncOp::Reg)).collect();
@@ -568,7 +604,7 @@ impl Session {
                 }
                 continue;
             }
-            if op.key.starts_with(crate::sync_annots::PREFIX) {
+            if op.key.starts_with(crate::sync_annots::PREFIX) || op.key.starts_with(crate::sync_items::PREFIX) {
                 continue; // applied below, together
             }
             let Some(name) = op.key.strip_prefix(FIELD) else { continue };
@@ -597,11 +633,35 @@ impl Session {
             }
             applied += notes.len();
         }
+        // Added items, in every state (a state without the page or the item skips what it has no place for).
+        let items: Vec<(&str, Option<&str>)> = ops
+            .iter()
+            .filter(|o| o.key.starts_with(crate::sync_items::PREFIX))
+            .map(|o| (o.key.as_str(), o.value.as_ref().and_then(|v| v.as_str())))
+            .collect();
+        let items_done = !items.is_empty();
+        if items_done && let Some(st) = doc.keysync.as_mut() {
+            match crate::sync_items::apply(&mut editor.cos, &base, &st.items, &st.blobs, &items) {
+                Ok(n) => applied += n,
+                Err(e) => {
+                    st.desync.get_or_insert(e);
+                }
+            }
+            for cos in editor.undo.iter_mut().map(|s| &mut s.1).chain(editor.redo.iter_mut().map(|s| &mut s.1)) {
+                let _ = crate::sync_items::apply(cos, &base, &st.items, &st.blobs, &items);
+            }
+        }
         // What the document now holds for these keys is the baseline: a value that does not round-trip
         // exactly, or a key the document has no place for, must not come back as the user's own change.
         if !own {
-            let after = read_keys(&editor.cos, &base, annots);
+            let mut after = read_keys(&editor.cos, &base, annots);
             if let Some(st) = doc.keysync.as_mut() {
+                after.extend(crate::sync_items::read(
+                    &editor.cos,
+                    &base,
+                    &st.items,
+                    &mut crate::sync_items::Pictures { blobs: &mut st.blobs, made: &mut st.item_blobs },
+                ));
                 for op in &ops {
                     match (after.get(&op.key), &op.value) {
                         (Some(v), _) => st.last.insert(op.key.clone(), v.clone()),
@@ -623,7 +683,7 @@ impl Session {
         {
             st.seen = doc.generation;
         }
-        if let Err(e) = Session::refresh_scoped(doc, if notes_done { Scope::Full } else { Scope::Form }) {
+        if let Err(e) = Session::refresh_scoped(doc, if notes_done || items_done { Scope::Full } else { Scope::Form }) {
             Session::show_released(doc);
             return Err(e);
         }
