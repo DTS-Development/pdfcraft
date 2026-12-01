@@ -795,6 +795,80 @@ pub(crate) fn before_edit(doc: &mut crate::Document, edit: &crate::Edit) {
             st.stash.extend(told);
         }
         ensure_lines(doc, *page);
+    } else if crate::sync_keys::rewrites_document(edit) {
+        // The lines' ids are carried over the rewrite from what was told last (see `carry_over`).
+        let told = crate::Session::diff_sync(doc);
+        if let Some(st) = doc.keysync.as_mut() {
+            st.stash.extend(told);
+        }
+    }
+}
+
+/// Whether two pages' `/Contents` are the same streams with the same bytes (then their text is too).
+fn same_contents(a: &pdfcraft_cos::Document, pa: &pdfcraft_cos::Dict, b: &pdfcraft_cos::Document, pb: &pdfcraft_cos::Dict) -> bool {
+    use pdfcraft_cos::Object;
+    let (Some(x), Some(y)) = (pa.get(b"Contents"), pb.get(b"Contents")) else { return pa.get(b"Contents").is_none() && pb.get(b"Contents").is_none() };
+    let parts = |d: &pdfcraft_cos::Document, o: &Object| -> Vec<std::sync::Arc<Object>> {
+        match &*d.resolve(o) {
+            Object::Array(v) => v.iter().map(|e| d.resolve(e)).collect(),
+            _ => vec![d.resolve(o)],
+        }
+    };
+    pa.get(b"Resources") == pb.get(b"Resources") && parts(a, x) == parts(b, y)
+}
+
+/// Which line of `old` each line of `new` is, by the longest run of texts the two share in order (`None`: a line the
+/// change made).
+fn matched(old: &[String], new: &[String]) -> Vec<Option<usize>> {
+    let (n, m) = (old.len(), new.len());
+    let mut len = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            len[i][j] = if old[i] == new[j] { len[i + 1][j + 1] + 1 } else { len[i + 1][j].max(len[i][j + 1]) };
+        }
+    }
+    let (mut i, mut j, mut out) = (0, 0, vec![None; m]);
+    while i < n && j < m {
+        if old[i] == new[j] {
+            out[j] = Some(i);
+            i += 1;
+            j += 1;
+        } else if len[i + 1][j] >= len[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
+/// An edit rewrote the whole document (or such an edit was undone or redone): `old` is the document before it. A
+/// page whose text it changed (a header, a watermark, flattened comments) is followed from now with its lines named
+/// anew: a line that is still there keeps its id, a line the rewrite made gets a new one. The meta of the copy the
+/// room opens next names them, so a step someone made before the rewrite still finds its line on the copy.
+pub(crate) fn carry_over(st: &mut KeySync, old: &pdfcraft_cos::Document, new: &pdfcraft_cos::Document) {
+    let (old_pages, new_pages) = (pdfcraft_model::pages(old), pdfcraft_model::pages(new));
+    let (old_ids, new_ids) = (page_ids(old, &st.base_ids), page_ids(new, &st.base_ids));
+    for (ni, pid) in new_ids.iter().enumerate().filter_map(|(i, p)| p.map(|p| (i, p))) {
+        let Some(oi) = old_ids.iter().position(|x| *x == Some(pid)) else { continue };
+        if same_contents(old, &old_pages[oi].dict, new, &new_pages[ni].dict) {
+            continue;
+        }
+        let Some(now) = read_page(new, ni) else { continue };
+        let (ids, texts) = match st.lines.get(&pid) {
+            Some(t) => (t.ids.clone(), t.texts.clone()),
+            None => match read_page(old, oi) {
+                Some(r) => ((1..=r.texts.len() as u64).collect(), r.texts),
+                None => continue,
+            },
+        };
+        if texts == now.texts {
+            continue;
+        }
+        let seed = st.next_id;
+        st.next_id += 1;
+        let ids = matched(&texts, &now.texts).iter().enumerate().map(|(k, at)| at.map_or_else(|| line_id(seed, k), |i| ids[i])).collect();
+        st.lines.insert(pid, PageLines { ids, texts: now.texts, blocks: now.blocks, pos: now.pos });
     }
 }
 

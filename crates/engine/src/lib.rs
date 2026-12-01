@@ -4290,6 +4290,11 @@ impl Session {
         if rewrote_all && let Some(st) = doc.keysync.as_mut() {
             st.rewrite.get_or_insert_with(|| format!("{label_text} rewrote the document"));
             st.rewrite_labels.insert(label_text);
+            if let Some(editor) = doc.editor.as_ref()
+                && let Some((_, before, _, _)) = editor.undo.last()
+            {
+                sync_lines::carry_over(st, before, &editor.cos);
+            }
         }
         sync_lines::note_dropped(doc, &edit);
         doc.generation += 1;
@@ -4333,7 +4338,8 @@ impl Session {
         if doc.sync.is_none() {
             Self::sync_dirty(doc);
         }
-        sync_keys::note_history_rewrite(doc, &label);
+        let before = doc.keysync.as_ref().and(doc.editor.as_ref()).and_then(|e| e.redo.last()).map(|(_, c, _, _)| c.clone());
+        sync_keys::note_history_rewrite(doc, &label, before.as_ref());
         doc.generation += 1;
         Ok(label)
     }
@@ -4356,7 +4362,8 @@ impl Session {
         if doc.sync.is_none() {
             Self::sync_dirty(doc);
         }
-        sync_keys::note_history_rewrite(doc, &label);
+        let before = doc.keysync.as_ref().and(doc.editor.as_ref()).and_then(|e| e.undo.last()).map(|(_, c, _, _)| c.clone());
+        sync_keys::note_history_rewrite(doc, &label, before.as_ref());
         doc.generation += 1;
         Ok(label)
     }

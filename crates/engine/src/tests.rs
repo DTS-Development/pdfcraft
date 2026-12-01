@@ -8846,6 +8846,59 @@ fn an_edit_not_yet_confirmed_survives_the_reset_that_a_document_rewrite_causes()
     assert_eq!(look_at(&a, ai), look_at(&b, bi));
 }
 
+/// A rewrite that adds lines to a page (a header) keeps the ids of the lines that were there: the copy's meta names
+/// them, so an edit someone made before the rewrite (confirmed after it, or not confirmed yet) lands on the line it
+/// was made on, not on the header that now stands in its place.
+#[test]
+fn a_rewrite_that_adds_lines_keeps_the_ids_of_the_lines_that_were_there() {
+    let open = |k: u64| {
+        let mut s = Session::new().with_clock(|| 1_700_000_000);
+        let i = s.open("p.pdf", None, Arc::new(text_fixture()), None).unwrap();
+        s.sync_keys_start_at(i, FIRST_LEASED_ID + k * 1000).unwrap();
+        (s, i)
+    };
+    let ((mut a, ai), (mut b, bi), (mut c, ci)) = (open(0), open(1), open(2));
+    let before = look_at(&a, ai);
+    // B's edit is out but not confirmed; C's is confirmed after the rewrite's copy (A had not seen it).
+    b.apply(bi, Edit::EditTextLine { page: 0, line: 3, text: "BMINE".into() }).unwrap();
+    let pending = b.take_sync_ops(bi);
+    c.apply(ci, Edit::EditTextLine { page: 0, line: 0, text: "CFIRST".into() }).unwrap();
+    let later = c.take_sync_ops(ci);
+    let header = pdfcraft_edit::HeaderFooter { text: ["".into(), "HEAD".into(), "".into(), "".into(), "FOOT".into(), "".into()], ..Default::default() };
+    a.apply(ai, Edit::AddHeaderFooter { pages: vec![0], settings: header, replace: false }).unwrap();
+    // A mark behind the page comes first in its content: every line after it moves down one place.
+    let mark = pdfcraft_edit::Watermark { text: "WMARK".into(), font_size: 20.0, rotation: 0.0, behind: true, ..Default::default() };
+    a.apply(ai, Edit::AddWatermark { pages: vec![0], settings: mark, replace: false, file: None }).unwrap();
+    assert!(a.sync_take_rewrite(ai).is_some());
+    let copy = a.save_bytes(ai).unwrap();
+    let meta = a.sync_meta(ai);
+    a.sync_keys_start_meta(ai, FIRST_LEASED_ID + 100, meta.as_deref()).unwrap();
+    assert!(look_at(&a, ai).len() > before.len(), "the header and footer are lines: {:?}", look_at(&a, ai));
+    for (s, i, k) in [(&mut b, bi, 1100), (&mut c, ci, 2100)] {
+        s.reload(i, copy.clone()).unwrap();
+        s.sync_keys_start_meta(i, FIRST_LEASED_ID + k, meta.as_deref()).unwrap();
+        assert!(s.sync_take_gap(i).is_none(), "the copy's meta fits it");
+    }
+    assert!(a.sync_take_gap(ai).is_none());
+    // C's confirmed edit reaches everyone (C too: its unconfirmed copy of it was dropped by the reset).
+    for (s, i) in [(&mut a, ai), (&mut b, bi), (&mut c, ci)] {
+        s.sync_apply(i, &later).unwrap();
+    }
+    assert_eq!(b.sync_reapply(bi, &pending).unwrap(), pending.len());
+    let again = b.take_sync_ops(bi);
+    a.sync_apply(ai, &again).unwrap();
+    c.sync_apply(ci, &again).unwrap();
+    let now = look_at(&a, ai);
+    assert_eq!(now, look_at(&b, bi));
+    assert_eq!(now, look_at(&c, ci));
+    for t in ["WMARK", "HEAD", "FOOT", "CFIRST", "BMINE", "three four five", "beta six"] {
+        assert!(now.iter().any(|l| l == t), "{t} missing from {now:?}");
+    }
+    for t in ["alpha one two", "seven eight"] {
+        assert!(!now.iter().any(|l| l == t), "{t} should be written over: {now:?}");
+    }
+}
+
 /// A paragraph that grows into the next one (the page then reads them as one) is still told as a write of
 /// lines, and an edit in the other paragraph at the same time is kept; nobody has to open the room again.
 #[test]

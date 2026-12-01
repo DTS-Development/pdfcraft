@@ -105,12 +105,16 @@ fn drop_stand_in(editor: &mut crate::Editor, base: &BTreeMap<pdfcraft_cos::ObjRe
     }
 }
 
-/// An undo or redo of `label`: a step that rewrote the document is a rewrite again.
-pub(crate) fn note_history_rewrite(doc: &mut Document, label: &crate::Label) {
+/// An undo or redo of `label`: a step that rewrote the document is a rewrite again. `before` is the document
+/// the step left (the lines' ids are carried over to the one it brought back).
+pub(crate) fn note_history_rewrite(doc: &mut Document, label: &crate::Label, before: Option<&pdfcraft_cos::Document>) {
     if let Some(st) = doc.keysync.as_mut() {
         let text = label.to_string();
         if st.rewrite_labels.contains(&text) {
             st.rewrite.get_or_insert_with(|| format!("{text} was undone or redone"));
+            if let (Some(before), Some(editor)) = (before, doc.editor.as_ref()) {
+                crate::sync_lines::carry_over(st, before, &editor.cos);
+            }
         }
     }
 }
