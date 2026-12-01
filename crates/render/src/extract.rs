@@ -523,28 +523,36 @@ mod tests {
     }
 
     /// A page that paints a 1 MB blank form 50,000 times is a few operators but 50 GB of bytes
-    /// to decode and scan: the byte limit stops it within a second (42 s before).
+    /// to decode and scan: the byte limit stops it (42 s before). Checked by counting, not by the
+    /// clock: under a 4.5 MB page limit four paints (4 MB) are read and five are stopped, so each
+    /// paint is charged the form's full size.
     #[test]
     fn a_form_painted_again_and_again_is_stopped_by_the_byte_limit() {
-        let mut doc = Document::with_version("1.7");
-        let mut blank = vec![b' '; 1 << 20];
-        blank.push(b'n');
-        let form = doc.add_object(Stream::new(dictionary! {"Type" => "XObject", "Subtype" => "Form", "BBox" => ints([0, 0, 10, 10])}, blank));
-        let content = doc.add_object(Stream::new(dictionary! {}, "/X Do\n".repeat(50_000).into_bytes()));
-        let pages = doc.new_object_id();
-        let page = doc.add_object(dictionary! {
-            "Type" => "Page", "Parent" => pages, "MediaBox" => ints([0, 0, 100, 100]), "Contents" => content,
-            "Resources" => dictionary! {"XObject" => dictionary! {"X" => form}}
-        });
-        doc.objects.insert(pages, dictionary! {"Type" => "Pages", "Kids" => vec![Object::Reference(page)], "Count" => 1}.into());
-        let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages});
-        doc.trailer.set("Root", catalog);
-        let mut bytes = Vec::new();
-        doc.save_to(&mut bytes).unwrap();
-        let t = std::time::Instant::now();
-        let r = extract_pages(Arc::new(bytes), None, None, usize::MAX);
+        let build = |paints: usize| {
+            let mut doc = Document::with_version("1.7");
+            let mut blank = vec![b' '; 1 << 20];
+            blank.push(b'n');
+            let form = doc.add_object(Stream::new(dictionary! {"Type" => "XObject", "Subtype" => "Form", "BBox" => ints([0, 0, 10, 10])}, blank));
+            let content = doc.add_object(Stream::new(dictionary! {}, "/X Do\n".repeat(paints).into_bytes()));
+            let pages = doc.new_object_id();
+            let page = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages, "MediaBox" => ints([0, 0, 100, 100]), "Contents" => content,
+                "Resources" => dictionary! {"XObject" => dictionary! {"X" => form}}
+            });
+            doc.objects.insert(pages, dictionary! {"Type" => "Pages", "Kids" => vec![Object::Reference(page)], "Count" => 1}.into());
+            let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages});
+            doc.trailer.set("Root", catalog);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+            Arc::new(bytes)
+        };
+        let small = Limits { page_bytes: (9 << 20) / 2, ..LIMITS };
+        let read = |bytes: Arc<Vec<u8>>| extract_pages_limited(bytes, None, None, usize::MAX, small, None, |_| Ok(()));
+        assert!(read(build(4)).is_ok(), "four paints fit in 4.5 MB");
+        let r = read(build(5));
+        assert!(matches!(r, Err(ExtractError::TooMuchWork(1))), "five paints: {r:?}");
+        let r = extract_pages(build(50_000), None, None, usize::MAX);
         assert!(matches!(r, Err(ExtractError::TooMuchWork(1))), "{r:?}");
-        assert!(t.elapsed().as_secs_f32() < 1.0, "took {:?}", t.elapsed());
         // The limit is lifted afterwards: the thread reads without one again.
         assert_eq!(hayro::hayro_interpret::content_byte_budget_left(), None);
     }
