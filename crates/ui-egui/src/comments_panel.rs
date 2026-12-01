@@ -597,10 +597,14 @@ fn legible(c: Color32, t: &Tokens) -> Color32 {
     }
 }
 
+/// The commands of the header's "…" menu, after its sort choices.
+pub(crate) const MENU_COMMANDS: [&str; 4] = ["comment.hide_all", "comment.summarize", "comment.export", "comment.import"];
+
 /// The Comments panel header's filter and sort controls (Acrobat: filter funnel and "…").
 /// The header's "…" (sort, hide all, summary, data exchange) and filter menus; returns a
-/// command to run.
-pub(crate) fn header_controls(ui: &mut egui::Ui, info: &DocInfo, view: &mut DocView, hidden: bool) -> Option<&'static str> {
+/// command to run. `shown` holds the [`MENU_COMMANDS`] the host lock and policy let run: the
+/// others have no button, as in the other menus.
+pub(crate) fn header_controls(ui: &mut egui::Ui, info: &DocInfo, view: &mut DocView, hidden: bool, shown: &[&str]) -> Option<&'static str> {
     let mut command = None;
     let cv = &mut view.comments;
     let mut types: Vec<String> = info.annotations.iter().filter(|a| !a.is_reply()).map(|a| kind_label(a).to_string()).collect();
@@ -645,13 +649,17 @@ pub(crate) fn header_controls(ui: &mut egui::Ui, info: &DocInfo, view: &mut DocV
                 ui.close();
             }
         }
-        ui.separator();
-        for (id, label) in [
+        let items = [
             ("comment.hide_all", if hidden { tl!("Show all comments") } else { tl!("Hide all comments") }),
             ("comment.summarize", tl!("Create PDF comment summary…")),
             ("comment.export", tl!("Export all to data file…")),
             ("comment.import", tl!("Import comments…")),
-        ] {
+        ];
+        let items: Vec<_> = items.into_iter().filter(|(id, _)| shown.contains(id)).collect();
+        if !items.is_empty() {
+            ui.separator();
+        }
+        for (id, label) in items {
             if ui.button(tl!(label)).clicked() {
                 command = Some(id);
                 ui.close();
