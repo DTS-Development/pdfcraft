@@ -8899,6 +8899,32 @@ fn a_rewrite_that_adds_lines_keeps_the_ids_of_the_lines_that_were_there() {
     }
 }
 
+/// A paragraph written in another style (family, weight, size, colour, alignment, spacing) looks the same on every
+/// side, while someone edits the other paragraph; nobody opens the room again. (An underline is drawn as a path
+/// beside the text, which the steps do not carry yet.)
+#[test]
+fn a_restyled_paragraph_looks_the_same_everywhere() {
+    use crate::{BlockStyle, FontFamily, TextAlign};
+    let styles = [
+        BlockStyle { family: Some((FontFamily::Times, true, false)), size: Some(16.0), ..Default::default() },
+        BlockStyle { color: Some([0.8, 0.1, 0.1]), align: Some(TextAlign::Center), ..Default::default() },
+        BlockStyle { line_spacing: Some(1.8), char_spacing: Some(1.5), scale: Some(90.0), ..Default::default() },
+    ];
+    for (k, style) in styles.into_iter().enumerate() {
+        let mut rig = Rig::new(3, &text_fixture());
+        let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+        rig.peers[0].s.apply(i0, Edit::EditTextBlock { page: 0, block: 0, text: LONG_PARA.into(), style }).unwrap();
+        rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 3, text: "other side".into() }).unwrap();
+        rig.settle();
+        assert!(!rig.broken, "style {k}: {}", rig.why);
+        let first = page_look(&rig.peers[0]);
+        assert!(first.iter().any(|l| l.starts_with("other side")), "style {k}: {first:?}");
+        for p in 1..3 {
+            assert_eq!(first, page_look(&rig.peers[p]), "style {k}: editor {p} differs");
+        }
+    }
+}
+
 /// A paragraph that grows into the next one (the page then reads them as one) is still told as a write of
 /// lines, and an edit in the other paragraph at the same time is kept; nobody has to open the room again.
 #[test]
