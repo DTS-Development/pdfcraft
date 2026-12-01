@@ -551,7 +551,9 @@ mod tests {
 
     /// A page that paints one shading 10,000 times (`sh`), whose data is a 1 MB stream, is a 2 KB
     /// file and 10 GB of decoding: the byte limit sits where every stream is decoded, so shading
-    /// and function streams are stopped like forms (30 s before).
+    /// and function streams are stopped like forms (30 s before). Checked by counting, not by the
+    /// clock: under a 4.5 MB page limit four uses (4 MB) are read and five are stopped, so each use
+    /// is charged its full size and the work stops after the uses the limit pays for.
     #[test]
     fn shading_and_function_streams_count_against_the_byte_limit() {
         let nums = |v: &[i64]| Object::Array(v.iter().map(|n| Object::Integer(*n)).collect());
@@ -560,7 +562,7 @@ mod tests {
             s.compress().unwrap();
             s
         };
-        for kind in ["mesh", "sampled", "postscript", "transfer"] {
+        let build = |kind: &str, uses: usize| {
             let mut doc = Document::with_version("1.7");
             let shading = match kind {
                 "mesh" => doc.add_object(flate(
@@ -588,7 +590,7 @@ mod tests {
                     }
                 }
             };
-            let content = doc.add_object(Stream::new(dictionary! {}, (if kind == "transfer" { "/S gs\n" } else { "/S sh\n" }).repeat(10_000).into_bytes()));
+            let content = doc.add_object(Stream::new(dictionary! {}, (if kind == "transfer" { "/S gs\n" } else { "/S sh\n" }).repeat(uses).into_bytes()));
             let pages = doc.new_object_id();
             let page = doc.add_object(dictionary! {
                 "Type" => "Page", "Parent" => pages, "MediaBox" => ints([0, 0, 100, 100]), "Contents" => content,
@@ -603,12 +605,17 @@ mod tests {
             doc.trailer.set("Root", catalog);
             let mut bytes = Vec::new();
             doc.save_to(&mut bytes).unwrap();
-            let t = std::time::Instant::now();
-            let r = extract_pages(Arc::new(bytes), None, None, usize::MAX);
+            Arc::new(bytes)
+        };
+        let small = Limits { page_bytes: (9 << 20) / 2, ..LIMITS };
+        let read = |bytes: Arc<Vec<u8>>, limits: Limits| extract_pages_limited(bytes, None, None, usize::MAX, limits, None, |_| Ok(()));
+        for kind in ["mesh", "sampled", "postscript", "transfer"] {
+            assert!(read(build(kind, 4), small).is_ok(), "{kind}: four uses fit in 4.5 MB");
+            let r = read(build(kind, 5), small);
+            assert!(matches!(r, Err(ExtractError::TooMuchWork(1))), "{kind}, five uses: {r:?}");
+            // The real limits stop the 10 GB page too, and are lifted afterwards.
+            let r = extract_pages(build(kind, 10_000), None, None, usize::MAX);
             assert!(matches!(r, Err(ExtractError::TooMuchWork(1))), "{kind}: {r:?}");
-            // The mesh costs more than its bytes (it is also turned into triangles): 0.8 s alone,
-            // about 1.3 s with the other tests running; 30 s before.
-            assert!(t.elapsed().as_secs_f32() < 3.0, "{kind} took {:?}", t.elapsed());
             assert_eq!(hayro::hayro_interpret::content_byte_budget_left(), None);
         }
     }
