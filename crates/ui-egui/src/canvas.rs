@@ -453,8 +453,6 @@ pub struct DocView {
     /// primary click (no drag) this frame. Left by the canvas for the host (`pointer-coords`), taken every frame.
     pub(crate) pointer_at: Option<(usize, [f32; 2])>,
     pub(crate) page_click: Option<(usize, [f32; 2])>,
-    /// The `show` label last laid out and what it was for, drawn again while the pointer stays put.
-    pointer_label: Option<(PointerLabelKey, Arc<egui::Galley>)>,
     /// A page of this document has been drawn (or failed to be): the host's `opened` waits for it.
     pub(crate) first_painted: bool,
     /// Compare files: differences shaded on this document's pages (page, user-space box, colour).
@@ -800,7 +798,6 @@ impl DocView {
             host_highlight: None,
             pointer_at: None,
             page_click: None,
-            pointer_label: None,
             first_painted: false,
             compare_marks: Vec::new(),
             compare_alpha: 0.28,
@@ -2281,26 +2278,15 @@ pub struct PageXform {
     pub ph: f32,
 }
 
-/// What a `show` label says and how it is drawn: the page, the place (exact bits), the language and the pixel scale.
-type PointerLabelKey = (usize, [u32; 2], &'static str, u32);
-
 /// The place under the pointer (`page` from 0, points on the page as shown) written in a small label beside it, over
-/// everything, kept inside the screen. The text laid out last is kept in `cache` and used again for the same place.
-fn paint_pointer_place(ui: &egui::Ui, cache: &mut Option<(PointerLabelKey, Arc<egui::Galley>)>, at: Pos2, page: usize, x: f32, y: f32) {
+/// everything, kept inside the screen.
+fn paint_pointer_place(ui: &egui::Ui, at: Pos2, page: usize, x: f32, y: f32) {
+    let text = crate::i18n::fmt(
+        tl!("Page {p} · x {x} · y {y} pt"),
+        &[("p", &(page + 1).to_string()), ("x", &format!("{x:.1}")), ("y", &format!("{y:.1}"))],
+    );
     let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("pdfcraft-pointer-place")));
-    let key = (page, [x.to_bits(), y.to_bits()], crate::i18n::current().code(), ui.ctx().pixels_per_point().to_bits());
-    let galley = match cache {
-        Some((k, g)) if *k == key => g.clone(),
-        _ => {
-            let text = crate::i18n::fmt(
-                tl!("Page {p} · x {x} · y {y} pt"),
-                &[("p", &(page + 1).to_string()), ("x", &format!("{x:.1}")), ("y", &format!("{y:.1}"))],
-            );
-            let g = painter.layout_no_wrap(text, theme::regular(11.5), Color32::WHITE);
-            *cache = Some((key, g.clone()));
-            g
-        }
-    };
+    let galley = painter.layout_no_wrap(text, theme::regular(11.5), Color32::WHITE);
     let screen = ui.ctx().content_rect();
     let size = galley.size() + vec2(12.0, 6.0);
     // Below and right of the pointer, flipped to the other side near the screen's edge.
@@ -3912,7 +3898,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
         });
         view.page_click = view.pointer_at.filter(|_| ui.input(|i| i.pointer.primary_clicked()));
         if show_pointer && let (Some((page, [x, y])), Some(p)) = (view.pointer_at, pointer) {
-            paint_pointer_place(ui, &mut view.pointer_label, p, page, x, y);
+            paint_pointer_place(ui, p, page, x, y);
         }
         if view.continuous {
             view.current = current;
