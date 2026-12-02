@@ -44,7 +44,7 @@ fn keys_of(cos: &Cos, obj: ObjRef, base: &Keys) -> Option<(u64, u64)> {
 
 /// Name the items made here since the last look (they have no keys): the next leased ids, each on top of its
 /// page's stack. The keys are written into the items, so they go with them.
-pub(crate) fn name_new(cos: &mut Cos, base: &Keys, next_id: &mut u64) {
+pub(crate) fn name_new(cos: &mut Cos, base: &Keys, ids: &mut crate::sync_keys::Ids) {
     let all = pdfcraft_edit::list_added(cos);
     let mut top: BTreeMap<usize, u64> = BTreeMap::new();
     let mut new = Vec::new();
@@ -61,8 +61,8 @@ pub(crate) fn name_new(cos: &mut Cos, base: &Keys, next_id: &mut u64) {
     for (page, obj) in new {
         let z = top.entry(page).or_insert(0);
         *z += 1;
-        if pdfcraft_edit::set_item_keys(cos, obj, *next_id, *z).is_ok() {
-            *next_id += 1;
+        let id = ids.take();
+        if pdfcraft_edit::set_item_keys(cos, obj, id, *z).is_ok() {
             pages.insert(page);
         }
     }

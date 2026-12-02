@@ -48,7 +48,7 @@ mod text_preview;
 pub mod word_count;
 pub mod xfa;
 
-pub use sync_keys::{FIRST_LEASED_ID, SyncOp, SyncReg, blob_hash, blob_refs, order_ops};
+pub use sync_keys::{FIRST_LEASED_ID, SyncHold, SyncOp, SyncReg, blob_hash, blob_refs, order_ops};
 pub use annot_sync::{AnnotChanges, AnnotOp, AnnotUpsert, RejectedAnnot, RemoteAnnot, RemoteReport};
 pub use signature_image::{ImageSignaturePreview, SignatureImage};
 pub use signature_scan::{PhotoRect, ScanError, SignaturePhoto, Turn};
@@ -4160,6 +4160,7 @@ impl Session {
         let custom_data = self.annotation_custom_data.clone();
         let doc = self.doc_mut(id)?;
         sync_lines::refuse_item_text(doc, &edit)?;
+        sync_keys::check_hold(doc, sync_keys::rewrites_document(&edit))?;
         sync_lines::before_edit(doc, &edit);
         doc.edit_notices.clear();
         let name = doc.name.clone();
@@ -4390,6 +4391,8 @@ impl Session {
         }
         doc.edit_notices.clear();
         Self::check_history_step(doc, true)?;
+        let step = doc.editor.as_ref().and_then(|e| e.undo.last()).map(|(l, ..)| l.clone());
+        sync_keys::check_hold(doc, sync_keys::step_rewrites(doc, step.as_ref()))?;
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToUndo)?;
         let (label, prev, keys, scope) = editor.undo.pop().ok_or(EditError::NothingToUndo)?;
         let current = std::mem::replace(&mut editor.cos, prev);
@@ -4414,6 +4417,8 @@ impl Session {
         }
         doc.edit_notices.clear();
         Self::check_history_step(doc, false)?;
+        let step = doc.editor.as_ref().and_then(|e| e.redo.last()).map(|(l, ..)| l.clone());
+        sync_keys::check_hold(doc, sync_keys::step_rewrites(doc, step.as_ref()))?;
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToRedo)?;
         let (label, next, keys, scope) = editor.redo.pop().ok_or(EditError::NothingToRedo)?;
         let current = std::mem::replace(&mut editor.cos, next);
@@ -4676,7 +4681,14 @@ impl Session {
     /// user was told about reaches the disk (#1937). Not a signed one: a full rewrite would
     /// break its signatures, so with no edits it keeps its bytes, damage and all.
     pub fn save_bytes(&self, id: DocId) -> Result<Arc<Vec<u8>>, EditError> {
-        self.save_bytes_inner(id, false)
+        self.save_bytes_inner(id, false, false)
+    }
+
+    /// [`Self::save_bytes`] for the room's saved copy in shared editing (a snapshot or a rewrite): a document that
+    /// shares its annotations leaves them out, since the host's database keeps them and puts them back on every open
+    /// (left in the file they would stay there as the file's own, also once deleted in the database).
+    pub fn sync_save_bytes(&self, id: DocId) -> Result<Arc<Vec<u8>>, EditError> {
+        self.save_bytes_inner(id, false, true)
     }
 
     /// [`Self::save_bytes`] for a host that keeps comments by `/NM`: every comment without one
@@ -4685,15 +4697,17 @@ impl Session {
     /// delivered leaves no trace. Once stored ([`Self::mark_saved`]) the names are the file's own
     /// and the next save keeps them. Replies point at their comment by object, so they need nothing.
     pub fn save_bytes_named(&self, id: DocId) -> Result<Arc<Vec<u8>>, EditError> {
-        self.save_bytes_inner(id, true)
+        self.save_bytes_inner(id, true, false)
     }
 
-    fn save_bytes_inner(&self, id: DocId, name_annots: bool) -> Result<Arc<Vec<u8>>, EditError> {
+    fn save_bytes_inner(&self, id: DocId, name_annots: bool, unshared: bool) -> Result<Arc<Vec<u8>>, EditError> {
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
         let Some(editor) = doc.editor.as_ref() else { return Ok(doc.bytes.clone()) };
         let named = if name_annots {
             let mut cx = EditCtx::new(self.now(), doc.generation ^ (id.0 << 48) ^ self.entropy.map_or(0, |f| f().rotate_left(7)));
             name_unnamed_annots(&editor.cos, &mut cx)
+        } else if unshared {
+            doc.sync.as_ref().and_then(|st| annot_sync::without_shared(&editor.cos, &st.shared_names()))
         } else {
             None
         };
@@ -5520,6 +5534,8 @@ impl Session {
         if d.ownership.scope == EditScope::Viewer {
             return Err(EditError::HostViewerOnly);
         }
+        // A signature rewrites the whole document.
+        sync_keys::check_hold(d, true)?;
         // Encrypted documents are signed under their permissions (the signer checks them).
         let editor = d.editor.as_ref().ok_or_else(|| EditError::ReadOnly(d.read_only_reason.clone().unwrap_or_default()))?;
         if opts.date.is_empty() {

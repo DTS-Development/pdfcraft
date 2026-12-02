@@ -585,8 +585,7 @@ pub(crate) fn diff_text(st: &mut KeySync, cos: &pdfcraft_cos::Document) -> Vec<T
                 } else if obk.len() == nbk.len() {
                     ids.extend(obk.iter().map(|l| old.ids[*l]));
                     for (k, l) in nbk.iter().enumerate().filter(|(k, l)| old.texts[obk[*k]] != now.texts[**l] || old.looks[obk[*k]] != now.looks[**l]).map(|(k, l)| (k, *l)) {
-                        let seed = st.next_id;
-                        st.next_id += 1;
+                        let seed = st.ids.take();
                         let runs = wire_rows(st, cos, pi, &now, &[l]).into_iter().next().unwrap_or_default();
                         let ctx_runs = if runs.is_empty() { Vec::new() } else { wire_rows(st, cos, pi, &now, nbk) };
                         made.push(TextOp::Line {
@@ -601,8 +600,7 @@ pub(crate) fn diff_text(st: &mut KeySync, cos: &pdfcraft_cos::Document) -> Vec<T
                         });
                     }
                 } else {
-                    let seed = st.next_id;
-                    st.next_id += 1;
+                    let seed = st.ids.take();
                     made.push(TextOp::Para {
                         page: pid,
                         old: obk.iter().map(|l| old.ids[*l]).collect(),
@@ -622,13 +620,13 @@ pub(crate) fn diff_text(st: &mut KeySync, cos: &pdfcraft_cos::Document) -> Vec<T
             // Not told line by line (paragraphs were made, merged or moved): the changed run of lines, found from
             // both ends, goes as one paragraph write.
             if !old.ids.is_empty() {
-                let (a, b, d, ids2, run) = splice(&old, &now, st.next_id);
+                let seed = st.ids.take();
+                let (a, b, d, ids2, run) = splice(&old, &now, seed);
                 #[cfg(test)]
                 SPLICES.with(|c| c.set(c.get() + 1));
-                st.next_id += 1;
                 let rows: Vec<usize> = (a..d).collect();
                 let runs = wire_rows(st, cos, pi, &now, &rows);
-                out.push(TextOp::Para { page: pid, old: old.ids[a..b].to_vec(), seed: st.next_id - 1, lines: run, at: places(&now.pos, &rows), runs });
+                out.push(TextOp::Para { page: pid, old: old.ids[a..b].to_vec(), seed, lines: run, at: places(&now.pos, &rows), runs });
                 PageLines { ids: ids2, texts: now.texts.clone(), blocks: now.blocks.clone(), pos: now.pos.clone(), looks: now.looks.clone() }
             } else {
                 st.gap.get_or_insert(format!("the text of page {} has no lines to follow", pi + 1));
@@ -851,10 +849,35 @@ pub(crate) fn meta_of(st: &KeySync) -> Option<String> {
         let ids: Vec<serde_json::Value> = t.ids.iter().map(|id| serde_json::Value::String(id.to_string())).collect();
         pages.insert(pid.to_string(), serde_json::json!({ "sum": texts_sum(&t.texts), "ids": ids }));
     }
-    if pages.is_empty() {
+    // The pages' ids when they are not their places (a page the file came with was deleted or moved): whoever opens
+    // the copy would otherwise name them by place, differently from the others.
+    let order = st.last_order();
+    let moved = order.iter().enumerate().any(|(k, id)| *id != k as u64 + 1);
+    if pages.is_empty() && !moved {
         return None;
     }
-    Some(serde_json::json!({ "v": 1, "lines": pages }).to_string())
+    let mut meta = serde_json::json!({ "v": 1, "lines": pages });
+    if moved {
+        meta["pages"] = order.iter().map(|id| serde_json::Value::String(id.to_string())).collect();
+    }
+    Some(meta.to_string())
+}
+
+/// The page ids a room's meta holds, in page order, when it holds them for `count` pages (`None` without any). A
+/// list that does not read or is not as long goes to `bad`. A document whose last page was deleted holds a stand-in
+/// page under its own id: the meta lists no page then.
+pub(crate) fn pages_from_meta(meta: &str, count: usize, bad: &mut Vec<String>) -> Option<Vec<u64>> {
+    let v = serde_json::from_str::<serde_json::Value>(meta).ok()?;
+    let list = v.get("pages")?;
+    let ids: Option<Vec<u64>> = list.as_array().and_then(|a| a.iter().map(|x| x.as_str()?.parse().ok()).collect::<Option<_>>());
+    match ids {
+        Some(ids) if ids.len() == count => Some(ids),
+        Some(ids) if ids.is_empty() => None,
+        _ => {
+            bad.push(format!("the meta names {} page(s), the copy has {count}", list.as_array().map_or(0, Vec::len)));
+            None
+        }
+    }
 }
 
 /// The line ids a room's meta holds, with what did not fit: a page the meta names whose text is not the one the
@@ -866,7 +889,10 @@ pub(crate) fn lines_from_meta(
     meta: &str,
 ) -> (BTreeMap<u64, PageLines>, Vec<String>) {
     let mut out = BTreeMap::new();
-    let Some(pages) = serde_json::from_str::<serde_json::Value>(meta).ok().and_then(|v| v.get("lines")?.as_object().cloned()) else {
+    let Some(v) = serde_json::from_str::<serde_json::Value>(meta).ok().filter(serde_json::Value::is_object) else {
+        return (out, vec!["the meta does not read".to_string()]);
+    };
+    let Some(pages) = v.get("lines").map(|l| l.as_object().cloned()).unwrap_or_default() else {
         return (out, vec!["the meta does not read".to_string()]);
     };
     let mut bad: Vec<String> = Vec::new();
@@ -978,8 +1004,7 @@ pub(crate) fn carry_over(st: &mut KeySync, old: &pdfcraft_cos::Document, new: &p
         if texts == now.texts {
             continue;
         }
-        let seed = st.next_id;
-        st.next_id += 1;
+        let seed = st.ids.take();
         let ids = matched(&texts, &now.texts).iter().enumerate().map(|(k, at)| at.map_or_else(|| line_id(seed, k), |i| ids[i])).collect();
         st.lines.insert(pid, PageLines { ids, texts: now.texts, blocks: now.blocks, pos: now.pos, looks: now.looks });
     }

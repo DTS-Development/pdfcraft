@@ -9941,3 +9941,145 @@ fn an_added_item_keeps_its_name_through_undo_and_redo() {
     let boxed = lines.iter().position(|l| l.text == "Note").unwrap();
     assert!(rig.peers[0].s.apply(id, Edit::EditTextLine { page: 0, line: boxed, text: "x".into() }).is_err());
 }
+
+/// A page in a room names what it makes from the ranges the server leased: two sides that add a page at once give
+/// them different ids. With no leased id left nothing is told quietly under an id another side may use too.
+#[test]
+fn pages_made_at_once_take_ids_from_each_sides_lease() {
+    let open = || {
+        let mut s = Session::new().with_clock(|| 1_700_000_000);
+        let id = s.open("p.pdf", None, Arc::new(fixture(2)), None).unwrap();
+        s.sync_keys_open(id, None).unwrap();
+        (s, id)
+    };
+    let ((mut a, ia), (mut b, ib)) = (open(), open());
+    assert_eq!(a.sync_ids_left(ia), 0);
+    assert_eq!(a.sync_max_id(ia), 2, "the pages the file came with");
+    a.sync_add_ids(ia, 100, 10);
+    b.sync_add_ids(ib, 110, 10);
+    assert_eq!(a.sync_ids_left(ia), 10);
+    a.apply(ia, Edit::DeletePages { pages: vec![0] }).unwrap();
+    b.apply(ib, Edit::DeletePages { pages: vec![0] }).unwrap();
+    a.take_sync_ops(ia);
+    b.take_sync_ops(ib);
+    a.undo(ia).unwrap();
+    b.undo(ib).unwrap();
+    let ins = |ops: &[SyncOp]| ops.iter().find_map(|o| if let SyncOp::Pages(craft_collab_ot::seq::SeqOp::Ins { id, .. }) = o { Some(*id) } else { None });
+    let (oa, ob) = (a.take_sync_ops(ia), b.take_sync_ops(ib));
+    assert_eq!((ins(&oa), ins(&ob)), (Some(100), Some(110)));
+    assert_eq!(a.sync_ids_left(ia), 9);
+    assert!(a.sync_max_id(ia) >= 100);
+    // A second range is used once the first is gone.
+    a.sync_add_ids(ia, 500, 1);
+    let back = |a: &mut Session| {
+        a.apply(ia, Edit::DeletePages { pages: vec![0] }).unwrap();
+        a.take_sync_ops(ia);
+        a.undo(ia).unwrap();
+    };
+    for _ in 0..9 {
+        back(&mut a);
+        a.take_sync_ops(ia);
+    }
+    back(&mut a);
+    assert_eq!(ins(&a.take_sync_ops(ia)), Some(500));
+    assert!(a.sync_take_gap(ia).is_none());
+    // Dry: the page still gets an id (no lease gives it), and the side is told to start over from the room.
+    back(&mut a);
+    assert!(ins(&a.take_sync_ops(ia)).is_some_and(|id| id > 1 << 32));
+    assert!(a.sync_take_gap(ia).is_some_and(|w| w.contains("leased ids")));
+}
+
+/// The room's saved copy after the first page was deleted: its pages are no longer at the places that name them.
+/// The meta carries their ids, so a late joiner names them as the room does and a step for a page lands on it.
+#[test]
+fn a_copy_saved_after_a_page_was_deleted_names_its_pages_as_the_room_does() {
+    let mut a = Session::new().with_clock(|| 1_700_000_000);
+    let ia = a.open("p.pdf", None, Arc::new(fixture(3)), None).unwrap();
+    a.sync_keys_start(ia).unwrap();
+    assert!(a.sync_meta(ia).is_none(), "pages at their places need no meta");
+    a.apply(ia, Edit::DeletePages { pages: vec![0] }).unwrap();
+    a.take_sync_ops(ia);
+    let copy = a.save_bytes(ia).unwrap();
+    let meta = a.sync_meta(ia).expect("the pages are not at their places any more");
+    assert!(meta.contains("\"pages\":[\"2\",\"3\"]"), "{meta}");
+    let join = |meta: Option<&str>| {
+        let mut s = Session::new().with_clock(|| 1_700_000_000);
+        let id = s.open("p.pdf", None, copy.clone(), None).unwrap();
+        s.sync_keys_start_meta(id, FIRST_LEASED_ID + 9000, meta).unwrap();
+        (s, id)
+    };
+    let (mut late, lid) = join(Some(&meta));
+    assert!(late.sync_take_gap(lid).is_none());
+    // A turns the page that is now first (id 2); the joiner turns the same page.
+    a.apply(ia, Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
+    let ops = a.take_sync_ops(ia);
+    assert_eq!(late.sync_apply(lid, &ops).unwrap(), 1);
+    let rot = |s: &Session, id: DocId| {
+        let cos = &s.docs.iter().find(|d| d.id == id).unwrap().editor.as_ref().unwrap().cos;
+        pdfcraft_model::pages(cos).iter().map(|p| p.dict.get(b"Rotate").and_then(|r| cos.resolve(r).as_int()).unwrap_or(0)).collect::<Vec<_>>()
+    };
+    assert_eq!(rot(&late, lid), rot(&a, ia));
+    assert_eq!(rot(&late, lid), vec![90, 0]);
+    // Without the meta the pages are named 1 and 2: the step for page 2 turns the wrong one.
+    let (mut blind, bid) = join(None);
+    blind.sync_apply(bid, &ops).unwrap();
+    assert_ne!(rot(&blind, bid), rot(&a, ia));
+    // A meta for another number of pages is reported.
+    let (mut other, oid) = join(Some(r#"{"v":1,"lines":{},"pages":["1","2","3"]}"#));
+    assert!(other.sync_take_gap(oid).is_some_and(|w| w.starts_with("meta-mismatch")));
+}
+
+#[test]
+fn the_rooms_saved_copy_leaves_out_the_annotations_the_database_keeps() {
+    use pdfcraft_annot::{NewAnnotation, Shape, Style};
+    let notes = |s: &Session, id: DocId| s.get(id).unwrap().info.annotations.len();
+    let open_as = |actor: &str| {
+        let mut s = Session::new().with_clock(|| 1_700_000_000);
+        s.set_open_ownership(Ownership { actor: Some(actor.into()), annot_sync: true, ..Default::default() });
+        let id = s.open("p.pdf", None, Arc::new(fixture(1)), None).unwrap();
+        s.sync_keys_start(id).unwrap();
+        (s, id)
+    };
+    let (mut a, ia) = open_as("u1");
+    let (mut b, ib) = open_as("u2");
+    let shape = Shape::Rectangle { rect: [20.0, 20.0, 60.0, 60.0] };
+    a.apply(ia, Edit::AddAnnotation(NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: String::new(), author: "Ada".into() }))
+        .unwrap();
+    let mine = a.take_annot_changes(ia).expect("a's annotation goes to the database");
+    let theirs: Vec<RemoteAnnot> =
+        mine.upserts.iter().map(|u| RemoteAnnot { annot_id: u.annot_id.clone(), author_id: "u1".into(), xfdf: u.xfdf.clone() }).collect();
+    b.annots_apply(ib, theirs, vec![]).unwrap();
+    assert_eq!((notes(&a, ia), notes(&b, ib)), (1, 1));
+    let reopened = |bytes: Arc<Vec<u8>>| {
+        let mut s = Session::new();
+        let id = s.open("p.pdf", None, bytes, None).unwrap();
+        notes(&s, id)
+    };
+    // A plain save keeps them; the room's copy (the one it takes and the one it rewrites to) does not, on either side.
+    assert_eq!(reopened(a.save_bytes(ia).unwrap()), 1);
+    assert_eq!(reopened(a.sync_save_bytes(ia).unwrap()), 0, "the actor's own, already in the database");
+    assert_eq!(reopened(b.sync_save_bytes(ib).unwrap()), 0, "someone else's, put in from the database");
+    // Nothing of the working document changed.
+    assert_eq!((notes(&a, ia), notes(&b, ib)), (1, 1));
+}
+
+#[test]
+fn a_held_back_rewrite_is_refused_and_other_edits_go_through() {
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("p.pdf", None, Arc::new(fixture(2)), None).unwrap();
+    s.sync_keys_start(id).unwrap();
+    s.sync_hold(id, SyncHold::Rewrites("unconfirmed".into()));
+    assert!(matches!(s.apply(id, Edit::Sanitize), Err(EditError::Invalid(w)) if w == "unconfirmed"));
+    s.apply(id, Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
+    // A rewrite made while nothing was held is refused as an undo or redo too.
+    s.sync_hold(id, SyncHold::Nothing);
+    s.apply(id, Edit::Sanitize).unwrap();
+    assert!(s.sync_take_rewrite(id).is_some());
+    s.sync_hold(id, SyncHold::Rewrites("unconfirmed".into()));
+    assert!(matches!(s.undo(id), Err(EditError::Invalid(_))), "undoing the rewrite is a rewrite");
+    // Everything: no edit at all, not even a rotation.
+    s.sync_hold(id, SyncHold::Everything("rewriting".into()));
+    assert!(matches!(s.apply(id, Edit::RotatePages { pages: vec![1], degrees: 90 }), Err(EditError::Invalid(w)) if w == "rewriting"));
+    s.sync_hold(id, SyncHold::Nothing);
+    s.undo(id).unwrap();
+}

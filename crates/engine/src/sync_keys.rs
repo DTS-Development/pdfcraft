@@ -36,8 +36,8 @@ pub(crate) struct KeySync {
     pub(crate) seen: u64,
     /// Ids of the pages the file came with, by page object; they never change and are never reused.
     pub(crate) base_ids: BTreeMap<pdfcraft_cos::ObjRef, u64>,
-    /// The next id for a page made in this session (the server leases the range).
-    pub(crate) next_id: u64,
+    /// The ids for what is made in this session (pages, added items, paragraph seeds): ranges the server leases.
+    pub(crate) ids: Ids,
     /// The text of the pages whose lines are tracked, by page id (built when a page's text is first edited).
     pub(crate) lines: BTreeMap<u64, crate::sync_lines::PageLines>,
     /// The page order as last handed out.
@@ -63,6 +63,8 @@ pub(crate) struct KeySync {
     pub(crate) rewrite: Option<String>,
     /// A rewrite was reported: nothing is handed out until the document is tracked again from the new copy.
     pub(crate) rewriting: bool,
+    /// What the host holds back for now (see [`Session::sync_hold`]).
+    pub(crate) hold: SyncHold,
     /// The labels of the edits that rewrote the document: undoing or redoing one is a rewrite too.
     pub(crate) rewrite_labels: std::collections::BTreeSet<String>,
     /// Whether the document needed a full rewrite at the last look (a change of it is a rewrite too: undo).
@@ -93,6 +95,66 @@ pub(crate) struct KeySync {
 /// Ids below this belong to the pages the file came with (position + 1); the rest are leased.
 pub const FIRST_LEASED_ID: u64 = 1 << 32;
 const PAGE_ID: &[u8] = b"PpmPid";
+
+/// Where the dry ids start (see [`Ids::take`]): far above any range the server leases (those stay below 2^32).
+const DRY_IDS: u64 = 1 << 40;
+
+/// The ids this side hands out for what it makes: the ranges the server leased, used in order. A test or a
+/// single editor starts with one range without an end ([`Session::sync_keys_start_at`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Ids {
+    next: u64,
+    end: u64,
+    more: std::collections::VecDeque<(u64, u64)>,
+    /// Ids taken while no leased one was left.
+    dry: u64,
+}
+
+impl KeySync {
+    /// The page order as last handed out.
+    pub(crate) fn last_order(&self) -> &[u64] {
+        &self.last_order
+    }
+}
+
+impl Ids {
+    fn from(first: u64) -> Self {
+        Ids { next: first, end: u64::MAX, ..Default::default() }
+    }
+
+    /// The next id. With none left it hands out one no lease gives (above [`DRY_IDS`]) and counts it: the
+    /// change that took it is told as a gap (another side may hand out the same one), see [`Self::take_dry`].
+    pub(crate) fn take(&mut self) -> u64 {
+        loop {
+            if self.next < self.end {
+                self.next += 1;
+                return self.next - 1;
+            }
+            match self.more.pop_front() {
+                Some((from, count)) => (self.next, self.end) = (from, from + count),
+                None => {
+                    self.dry += 1;
+                    return DRY_IDS + self.dry;
+                }
+            }
+        }
+    }
+
+    /// How many ids were handed out without a lease since the last call.
+    fn take_dry(&mut self) -> u64 {
+        std::mem::take(&mut self.dry)
+    }
+
+    fn add(&mut self, from: u64, count: u64) {
+        if count > 0 {
+            self.more.push_back((from, count));
+        }
+    }
+
+    fn left(&self) -> u64 {
+        (self.end - self.next).saturating_add(self.more.iter().map(|(_, c)| *c).sum())
+    }
+}
 /// The id of the page that stands in while a batch has deleted every page and not yet put others in.
 const STAND_IN: u64 = 1 << 62;
 
@@ -131,6 +193,33 @@ pub(crate) fn note_history_rewrite(doc: &mut Document, label: &crate::Label, bef
             }
         }
     }
+}
+
+/// What a page in a room refuses for now, with the reason the user sees.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SyncHold {
+    #[default]
+    Nothing,
+    /// Edits that rewrite the whole document (and the undo or redo of one): this side has edits the server has not
+    /// confirmed yet, which a rewrite would carry into the room's new document as well.
+    Rewrites(String),
+    /// Every edit: the document is about to be replaced (a rewrite waits for the server's answer).
+    Everything(String),
+}
+
+/// Refuse an edit (an undo or redo, a signature) when the host holds it back (see [`Session::sync_hold`]);
+/// `rewrites`: it rewrites the whole document.
+pub(crate) fn check_hold(doc: &Document, rewrites: bool) -> Result<(), crate::EditError> {
+    match doc.keysync.as_ref().map(|st| &st.hold) {
+        Some(SyncHold::Everything(why)) => Err(crate::EditError::Invalid(why.clone())),
+        Some(SyncHold::Rewrites(why)) if rewrites => Err(crate::EditError::Invalid(why.clone())),
+        _ => Ok(()),
+    }
+}
+
+/// Whether undoing or redoing the step `label` rewrites the whole document.
+pub(crate) fn step_rewrites(doc: &Document, label: Option<&crate::Label>) -> bool {
+    doc.keysync.as_ref().zip(label).is_some_and(|(st, l)| st.rewrite_labels.contains(&l.to_string()))
 }
 
 /// Whether `edit` rewrites the whole document (it cannot go as steps: the room starts again from the result).
@@ -340,20 +429,66 @@ impl Session {
 
     /// [`Self::sync_keys_start_at`] for a copy the room saved: `meta` is what [`Self::sync_meta`] gave then.
     pub fn sync_keys_start_meta(&mut self, id: DocId, first_id: u64, meta: Option<&str>) -> Result<(), EditError> {
+        self.sync_keys_track(id, Ids::from(first_id), meta)
+    }
+
+    /// [`Self::sync_keys_start_meta`] for a page in a room: no id is handed out until the server leases a range
+    /// ([`Self::sync_add_ids`]). Take nothing ([`Self::take_sync_ops`]) while [`Self::sync_ids_left`] is low: what
+    /// the user does stays in the document and is told once ids are here.
+    pub fn sync_keys_open(&mut self, id: DocId, meta: Option<&str>) -> Result<(), EditError> {
+        self.sync_keys_track(id, Ids::default(), meta)
+    }
+
+    /// Hold back edits for now (see [`SyncHold`]); [`SyncHold::Nothing`] lets them through again.
+    pub fn sync_hold(&mut self, id: DocId, hold: SyncHold) {
+        if let Some(st) = self.docs.iter_mut().find(|d| d.id == id).and_then(|d| d.keysync.as_mut()) {
+            st.hold = hold;
+        }
+    }
+
+    /// A range of ids the server leased (`from`, `count`), used after the ones already given.
+    pub fn sync_add_ids(&mut self, id: DocId, from: u64, count: u64) {
+        if let Some(st) = self.docs.iter_mut().find(|d| d.id == id).and_then(|d| d.keysync.as_mut()) {
+            st.ids.add(from, count);
+        }
+    }
+
+    /// How many leased ids are left (0 when the document is not tracked).
+    pub fn sync_ids_left(&self, id: DocId) -> u64 {
+        self.docs.iter().find(|d| d.id == id).and_then(|d| d.keysync.as_ref()).map_or(0, |st| st.ids.left())
+    }
+
+    /// The largest id below 2^32 the tracked document names something by (pages, added items, pictures, the seeds of
+    /// line ids): a lease must start above it (`minFrom`).
+    pub fn sync_max_id(&self, id: DocId) -> u64 {
+        let Some(st) = self.docs.iter().find(|d| d.id == id).and_then(|d| d.keysync.as_ref()) else { return 0 };
+        let keys = st.last.keys().filter_map(|k| {
+            let rest = k.strip_prefix(crate::sync_items::PREFIX).or_else(|| k.strip_prefix(crate::sync_objs::PREFIX))?;
+            rest.split(':').nth(1)?.parse::<u64>().ok()
+        });
+        let seeds = st.lines.values().flat_map(|t| t.ids.iter()).filter(|i| *i >> 63 == 1).map(|i| (i >> 12) & ((1 << 50) - 1));
+        st.ever.iter().copied().chain(keys).chain(seeds).filter(|i| *i < 1 << 32).max().unwrap_or(0)
+    }
+
+    fn sync_keys_track(&mut self, id: DocId, ids: Ids, meta: Option<&str>) -> Result<(), EditError> {
         let doc = self.doc_mut(id)?;
         let editor = doc.editor.as_mut().ok_or_else(|| EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default()))?;
+        let pages = pdfcraft_model::pages(&editor.cos);
+        // A file that already carries ids (a saved copy of a session) keeps them; the rest count from 1, unless the
+        // room's meta names them (pages the file came with were deleted or moved before the copy was saved).
+        let mut bad: Vec<String> = Vec::new();
+        let named = meta.and_then(|m| crate::sync_lines::pages_from_meta(m, pages.len(), &mut bad));
+        let base_ids: BTreeMap<_, _> = pages
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.obj, page_id(&editor.cos, p, &BTreeMap::new()).or_else(|| named.as_ref().map(|n| n[i])).unwrap_or(i as u64 + 1)))
+            .collect();
         // The room's meta names the text lines (only where the page's text is still the one it was made for).
-        let pages0 = pdfcraft_model::pages(&editor.cos);
-        let base0: BTreeMap<_, _> =
-            pages0.iter().enumerate().map(|(i, p)| (p.obj, page_id(&editor.cos, p, &BTreeMap::new()).unwrap_or(i as u64 + 1))).collect();
-        let (lines, bad) = meta.map(|m| crate::sync_lines::lines_from_meta(&editor.cos, &base0, m)).unwrap_or_default();
+        let (lines, bad_lines) = meta.map(|m| crate::sync_lines::lines_from_meta(&editor.cos, &base_ids, m)).unwrap_or_default();
+        bad.extend(bad_lines);
         // Ids that do not fit the copy would leave this side naming lines differently from the others: say so
         // (the host asks the room for a fresh saved copy) rather than count from 1 quietly.
         let mismatch = (!bad.is_empty()).then(|| format!("meta-mismatch: {}", bad.join("; ")));
-        let pages = pdfcraft_model::pages(&editor.cos);
-        // A file that already carries ids (a saved copy of a session) keeps them; the rest count from 1.
-        let base_ids: BTreeMap<_, _> =
-            pages.iter().enumerate().map(|(i, p)| (p.obj, page_id(&editor.cos, p, &BTreeMap::new()).unwrap_or(i as u64 + 1))).collect();
         let last_order: Vec<u64> = pages.iter().map(|p| base_ids[&p.obj]).collect();
         // The entry and what it draws besides text, kept because the streams the entry names can be freed (and their numbers reused) by later edits.
         let contents: BTreeMap<u64, (pdfcraft_cos::Object, Vec<u8>)> = pages.iter().filter_map(|p| { let c = p.dict.get(b"Contents")?.clone(); let shape = pdfcraft_edit::contents_shape(&editor.cos, &c); Some((base_ids[&p.obj], (c, shape))) }).collect();
@@ -381,7 +516,7 @@ impl Session {
             last,
             seen: doc.generation,
             base_ids,
-            next_id: first_id,
+            ids,
             ever: last_order.iter().copied().collect(),
             last_order,
             stash: Vec::new(),
@@ -392,6 +527,7 @@ impl Session {
             rewrite: None,
             rewriting: false,
             rewrite_labels: Default::default(),
+            hold: SyncHold::Nothing,
             rw_flags: editor.cos.full_save_required() || editor.cos.encryption_changed(),
             lines,
             known_pages: pages.iter().map(|p| p.obj).collect(),
@@ -414,10 +550,11 @@ impl Session {
         self.doc_mut(id).ok()?.keysync.as_mut()?.gap.take()
     }
 
-    /// Why the whole document was rewritten here (once): the others cannot follow it as steps. The host
-    /// saves the copy ([`Self::save_bytes`] with [`Self::sync_meta`]) as the new saved copy and every side opens it again
-    /// (`client.reset`); steps taken before the edit were already handed out. Nothing is handed out
-    /// by [`Self::take_sync_ops`] from now on, until [`Self::sync_keys_start`] tracks the new copy.
+    /// Why the whole document was rewritten here (once): the others cannot follow it as steps. The page sends the
+    /// copy ([`Self::sync_save_bytes`] with [`Self::sync_meta`]) to the host as the room's new saved copy
+    /// (`collab-rewrite`, only with no unconfirmed edits: see [`SyncHold`]); once the server takes it every side opens
+    /// it again (`client.reset`). Steps taken before the edit were already handed out. Nothing is handed out by
+    /// [`Self::take_sync_ops`] from now on, until [`Self::sync_keys_open`] tracks the new copy.
     pub fn sync_take_rewrite(&mut self, id: DocId) -> Option<String> {
         self.doc_mut(id).ok()?.keysync.as_mut()?.rewrite.take()
     }
@@ -461,8 +598,7 @@ impl Session {
                     && !st.last_order.contains(id)
                     && st.ever.contains(id)
                 {
-                    let n = st.next_id;
-                    st.next_id += 1;
+                    let n = st.ids.take();
                     let _ = editor.cos.update_dict(pages[i].obj, |d| d.set(PAGE_ID.to_vec(), pdfcraft_cos::Object::Int(n as i64)));
                 }
             }
@@ -480,8 +616,7 @@ impl Session {
             for at in by_id.values().filter(|v| v.len() > 1) {
                 let keep = at.iter().copied().find(|i| st.known_pages.contains(&pages[*i].obj)).unwrap_or(at[0]);
                 for i in at.iter().copied().filter(|i| *i != keep) {
-                    let n = st.next_id;
-                    st.next_id += 1;
+                    let n = st.ids.take();
                     let _ = editor.cos.update_dict(pages[i].obj, |d| d.set(PAGE_ID.to_vec(), pdfcraft_cos::Object::Int(n as i64)));
                 }
             }
@@ -492,8 +627,7 @@ impl Session {
             let pages = pdfcraft_model::pages(&editor.cos);
             for (p, f) in pages.iter().zip(&found) {
                 if f.is_none() {
-                    let n = st.next_id;
-                    st.next_id += 1;
+                    let n = st.ids.take();
                     let _ = editor.cos.update_dict(p.obj, |d| d.set(PAGE_ID.to_vec(), pdfcraft_cos::Object::Int(n as i64)));
                 }
             }
@@ -526,7 +660,7 @@ impl Session {
             crate::sync_objs::name_pending(&mut editor.cos, p);
         }
         // An added item made here is named first (its keys go into it).
-        crate::sync_items::name_new(&mut editor.cos, &st.items, &mut st.next_id);
+        crate::sync_items::name_new(&mut editor.cos, &st.items, &mut st.ids);
         let mut now = read_keys(&editor.cos, &st.base_ids, annots);
         now.extend(crate::sync_items::read(
             &editor.cos,
@@ -573,6 +707,10 @@ impl Session {
             st.last.iter().filter(|(k, _)| k.starts_with("page:") && !now.contains_key(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();
         st.last = now;
         st.last.extend(kept);
+        // Something was named without a leased id: another side may name something else the same.
+        if st.ids.take_dry() > 0 {
+            st.gap.get_or_insert_with(|| "ran out of leased ids".to_string());
+        }
         out
     }
 

@@ -211,6 +211,11 @@ pub(crate) struct SyncState {
 }
 
 impl SyncState {
+    /// The `/NM`s of the annotations the host's database has: the actor's that went out and the others' that came in.
+    pub(crate) fn shared_names(&self) -> HashSet<String> {
+        self.mine.keys().chain(self.remote.keys()).cloned().collect()
+    }
+
     fn queue_upsert(&mut self, u: AnnotUpsert, reply: bool) {
         self.deletes.remove(&u.annot_id);
         self.upserts.insert(u.annot_id.clone(), (u, reply));
@@ -283,6 +288,30 @@ fn nm_of(cos: &Cos, d: &Dict) -> Option<String> {
     let o = cos.resolve(d.get(b"NM")?);
     let s = o.as_string()?.to_text();
     (!s.is_empty()).then_some(s)
+}
+
+/// A copy of `cos` without the annotations the host keeps in its database (`names`, by `/NM`, with their replies
+/// and pop-ups); `None` when it has none of them.
+pub(crate) fn without_shared(cos: &Cos, names: &HashSet<String>) -> Option<Cos> {
+    if names.is_empty() {
+        return None;
+    }
+    let mut out: Option<Cos> = None;
+    loop {
+        let now = out.as_ref().unwrap_or(cos);
+        let mut at = None;
+        walk(now, |page, index, _, _, d| {
+            if at.is_none() && nm_of(now, d).is_some_and(|nm| names.contains(&nm)) {
+                at = Some((page, index));
+            }
+        });
+        let Some((page, index)) = at else { return out };
+        let copy = out.get_or_insert_with(|| cos.clone());
+        // The entry was just found: it is there to delete.
+        if pdfcraft_annot::delete_annotation_unchecked(copy, page, index).is_err() {
+            return out;
+        }
+    }
 }
 
 /// The `/NM` of the annotation `d` replies to.
