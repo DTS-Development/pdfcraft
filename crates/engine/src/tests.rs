@@ -9151,14 +9151,23 @@ fn a_change_of_what_a_page_draws_besides_its_text_is_a_gap_and_a_text_edit_is_no
     let ops = s.take_sync_ops(id);
     assert!(s.sync_take_gap(id).is_none(), "an added picture is an item of its own: {ops:?}");
     assert!(ops.iter().any(|o| matches!(o, SyncOp::Reg(r) if r.key.starts_with("item:"))), "{ops:?}");
-    // A picture the page itself draws, moved: not a text line, not an item.
+    // A picture the page itself draws, moved: a register of its own, not a gap.
     let pic = s.create_from_images(&[("p.png".into(), png)]).unwrap();
     let id = s.open("q.pdf", None, pic, None).unwrap();
     s.sync_keys_start_at(id, FIRST_LEASED_ID).unwrap();
     let r = s.get(id).unwrap().page_images(0)[0].rect;
     s.apply(id, Edit::EditPageImage { page: 0, index: 0, change: ImageEdit::Move([r[0] - 5.0, r[1] - 5.0, r[2] - 5.0, r[3] - 5.0]) }).unwrap();
+    let ops = s.take_sync_ops(id);
+    assert!(s.sync_take_gap(id).is_none(), "a moved picture of the page is told as a step: {ops:?}");
+    assert!(ops.iter().any(|o| matches!(o, SyncOp::Reg(r) if r.key.starts_with("obj:"))), "{ops:?}");
+    // Deleted, it is told; brought back by undo, the others have no place for it: a gap, once.
+    s.apply(id, Edit::EditPageImage { page: 0, index: 0, change: ImageEdit::Delete }).unwrap();
+    let ops = s.take_sync_ops(id);
+    assert!(s.sync_take_gap(id).is_none(), "{ops:?}");
+    assert!(ops.iter().any(|o| matches!(o, SyncOp::Reg(r) if r.key.ends_with(":gone"))), "{ops:?}");
+    s.undo(id).unwrap();
     let _ = s.take_sync_ops(id);
-    let why = s.sync_take_gap(id).expect("a moved picture of the page cannot be told as steps");
+    let why = s.sync_take_gap(id).expect("a picture that came back cannot be told as steps");
     assert!(why.contains("page 1"), "{why}");
     assert!(s.sync_take_gap(id).is_none(), "once");
 }
@@ -9169,6 +9178,115 @@ fn page_decos(p: &Peer) -> Vec<String> {
     let mut v: Vec<String> = pdfcraft_edit::decos(&d.editor.as_ref().unwrap().cos, 0).iter().map(|d| d.value()).collect();
     v.sort();
     v
+}
+
+/// A page with text and three pictures of its own (two draw the same image object).
+fn picture_fixture() -> Vec<u8> {
+    text_fixture_res(
+        "/F1 3 0 R",
+        "/XObject << /Im1 6 0 R /Im2 7 0 R >>",
+        "BT /F1 12 Tf 20 250 Td (alpha one two) Tj 0 -14 Td (three four five) Tj ET BT /F1 12 Tf 20 150 Td (beta six) Tj 0 -14 Td (seven eight) Tj ET \
+         q 40 0 0 30 20 20 cm /Im1 Do Q q 40 0 0 30 100 20 cm /Im2 Do Q q 30 0 0 30 200 60 cm /Im1 Do Q",
+        &[
+            "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 12 >>\nstream\nAAAAAAzzzzzz\nendstream",
+            "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 12 >>\nstream\nzzzzzzAAAAAA\nendstream",
+        ],
+    )
+}
+
+/// What page 1's own pictures look like: where each is drawn (its matrix, then the part that shows) and what it
+/// draws, in order.
+fn page_pictures(p: &Peer) -> Vec<(Vec<f64>, String)> {
+    let d = p.s.docs.iter().find(|d| d.id == p.id).unwrap();
+    let cos = &d.editor.as_ref().unwrap().cos;
+    pdfcraft_edit::own_images(cos, 0)
+        .unwrap()
+        .into_iter()
+        .map(|(_, i)| {
+            let what = i.object.map(|o| crate::sync_fonts::font_hash(cos, &pdfcraft_cos::Object::Ref(o))).unwrap_or_default();
+            let mut at = i.matrix.to_vec();
+            at.extend(i.clip_rect.unwrap_or_default());
+            (at.into_iter().map(|v| (v * 1e6).round() / 1e6).collect(), what[..12.min(what.len())].to_string())
+        })
+        .collect()
+}
+
+/// Two pages' pictures are the same: the same ones, placed within a thousandth of a point.
+fn same_pictures(a: &[(Vec<f64>, String)], b: &[(Vec<f64>, String)]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.1 == y.1 && x.0.iter().zip(&y.0).all(|(u, v)| (u - v).abs() < 1e-3))
+}
+
+/// The page's own pictures, moved, cropped, turned and replaced by two editors at once, end the same everywhere, with
+/// undo too; a picture deleted on one side goes everywhere, and the others keep their names.
+#[test]
+fn page_pictures_reach_everyone_as_registers_of_their_own() {
+    let mut rig = Rig::new(2, &picture_fixture());
+    let (a, b) = (rig.peers[0].id, rig.peers[1].id);
+    let r1 = pdfcraft_edit::own_images(&rig.peers[0].s.get(a).unwrap().editor.as_ref().unwrap().cos, 0).unwrap()[1].1.visible_rect.unwrap();
+    rig.peers[0].s.apply(a, Edit::EditPageImage { page: 0, index: 0, change: ImageEdit::Move([50.0, 60.0, 130.0, 100.0]) }).unwrap();
+    rig.peers[1].s.apply(b, Edit::EditPageImage { page: 0, index: 1, change: ImageEdit::Crop([r1[0], r1[1], r1[0] + 20.0, r1[3]]) }).unwrap();
+    rig.peers[1].s.apply(b, Edit::EditPageImage { page: 0, index: 2, change: ImageEdit::Replace { name: "q.png".into(), bytes: quadrant_png() } }).unwrap();
+    rig.settle();
+    assert!(!rig.broken, "{}", rig.why);
+    let pics = page_pictures(&rig.peers[0]);
+    assert!(same_pictures(&pics, &page_pictures(&rig.peers[1])), "{pics:?}");
+    assert_eq!(pics[0].0[..6], [80.0, 0.0, 0.0, 40.0, 50.0, 60.0], "{pics:?}");
+    assert_eq!(pics[1].0[6..], [r1[0], r1[1], r1[0] + 20.0, r1[3]], "cropped: {pics:?}");
+    // Undo of the replace on its side puts the old picture back everywhere.
+    rig.peers[1].s.undo(b).unwrap();
+    rig.settle();
+    assert!(!rig.broken, "{}", rig.why);
+    assert!(same_pictures(&page_pictures(&rig.peers[0]), &page_pictures(&rig.peers[1])));
+    assert_eq!(page_pictures(&rig.peers[0])[2], page_pictures(&Rig::new(1, &picture_fixture()).peers[0])[2], "the old picture again");
+    // A delete on one side while the other moves the next picture: both changes everywhere.
+    rig.peers[0].s.apply(a, Edit::EditPageImage { page: 0, index: 0, change: ImageEdit::Delete }).unwrap();
+    rig.peers[1].s.apply(b, Edit::EditPageImage { page: 0, index: 1, change: ImageEdit::Move([10.0, 200.0, 50.0, 230.0]) }).unwrap();
+    rig.settle();
+    assert!(!rig.broken, "{}", rig.why);
+    let pics = page_pictures(&rig.peers[0]);
+    assert_eq!(pics.len(), 2, "{pics:?}");
+    assert!(same_pictures(&pics, &page_pictures(&rig.peers[1])), "{pics:?}");
+    assert_eq!(pics[0].0[..6], [40.0, 0.0, 0.0, 30.0, 10.0, 200.0], "the moved one is the first now: {pics:?}");
+    // After the delete the names hold: a move of the last picture on one side is the last one on the other.
+    rig.peers[1].s.apply(b, Edit::EditPageImage { page: 0, index: 1, change: ImageEdit::Move([300.0, 300.0, 330.0, 330.0]) }).unwrap();
+    rig.settle();
+    assert!(!rig.broken, "{}", rig.why);
+    let pics = page_pictures(&rig.peers[0]);
+    assert!(same_pictures(&pics, &page_pictures(&rig.peers[1])), "{pics:?}");
+    assert_eq!(pics[1].0[4..6], [300.0, 300.0], "{pics:?}");
+    // A copy saved now names them the same for whoever opens it.
+    let saved = rig.peers[0].s.save_bytes(a).unwrap();
+    let mut late = Session::new().with_clock(|| 1_700_000_000);
+    let l = late.open("p.pdf", None, saved, None).unwrap();
+    late.sync_keys_start_at(l, FIRST_LEASED_ID + 5000).unwrap();
+    let names = |s: &Session, id: DocId| -> Vec<String> {
+        s.get(id).unwrap().keysync.as_ref().unwrap().last.keys().filter(|k| k.starts_with("obj:")).cloned().collect()
+    };
+    assert_eq!(names(&late, l), names(&rig.peers[1].s, b));
+    // Undo of the delete brings a picture back that the others have no place for: a gap (the room's copy is opened again).
+    rig.peers[0].s.undo(a).unwrap();
+    rig.peers[0].s.undo(a).unwrap();
+    let _ = rig.peers[0].s.take_sync_ops(a);
+    let why = rig.peers[0].s.sync_take_gap(a).expect("a picture that came back is a gap");
+    assert!(why.contains("page 1"), "{why}");
+}
+
+/// A picture deleted on one side and moved on the other at the same time ends the same everywhere, either order.
+#[test]
+fn a_picture_deleted_and_moved_at_once_ends_the_same_everywhere() {
+    for first in 0..2 {
+        let mut rig = Rig::new(2, &picture_fixture());
+        let (a, b) = (rig.peers[0].id, rig.peers[1].id);
+        rig.peers[0].s.apply(a, Edit::EditPageImage { page: 0, index: 1, change: ImageEdit::Delete }).unwrap();
+        rig.peers[1].s.apply(b, Edit::EditPageImage { page: 0, index: 1, change: ImageEdit::Move([10.0, 200.0, 50.0, 230.0]) }).unwrap();
+        rig.send(first);
+        rig.send(1 - first);
+        rig.settle();
+        assert!(!rig.broken, "{}", rig.why);
+        let pics = page_pictures(&rig.peers[0]);
+        assert!(same_pictures(&pics, &page_pictures(&rig.peers[1])), "{first} first: {pics:?}");
+        assert_eq!(pics.len(), 2, "the delete wins: {pics:?}");
+    }
 }
 
 /// An underlined paragraph reaches the others with its underline, as a decoration of its own (not a gap); a line edit
@@ -9588,7 +9706,7 @@ fn take(rig: &mut Rig, step: &Step) {
 
 /// What is wrong after `steps` and a settle, if anything: a reset, or a side whose items or page differ.
 fn items_round(steps: &[Step]) -> Option<String> {
-    let mut rig = Rig::new(3, &text_fixture());
+    let mut rig = Rig::new(3, &picture_fixture());
     for st in steps {
         take(&mut rig, st);
     }
@@ -9596,11 +9714,13 @@ fn items_round(steps: &[Step]) -> Option<String> {
     if rig.broken {
         return Some(format!("reset: {}", rig.why.chars().take(700).collect::<String>()));
     }
-    let (items, look, decos) = (items_of(&rig.peers[0]), page_look(&rig.peers[0]), page_decos(&rig.peers[0]));
+    let (items, look, decos, pics) = (items_of(&rig.peers[0]), page_look(&rig.peers[0]), page_decos(&rig.peers[0]), page_pictures(&rig.peers[0]));
     (1..3).find_map(|k| {
-        let (i, l, d) = (items_of(&rig.peers[k]), page_look(&rig.peers[k]), page_decos(&rig.peers[k]));
-        (i != items || !same_looks(&l, &look) || d != decos).then(|| {
-            format!("editor {k} differs:\n items {items:?}\n vs    {i:?}\n page {look:?}\n vs   {l:?}\n decos {decos:?}\n vs    {d:?}")
+        let (i, l, d, p) = (items_of(&rig.peers[k]), page_look(&rig.peers[k]), page_decos(&rig.peers[k]), page_pictures(&rig.peers[k]));
+        (i != items || !same_looks(&l, &look) || d != decos || !same_pictures(&p, &pics)).then(|| {
+            format!(
+                "editor {k} differs:\n items {items:?}\n vs    {i:?}\n page {look:?}\n vs   {l:?}\n decos {decos:?}\n vs    {d:?}\n pictures {pics:?}\n vs       {p:?}"
+            )
         })
     })
 }
@@ -9633,8 +9753,10 @@ fn sync_items_and_styles_converge_under_random_concurrent_edits() {
         }
         // Each round has its own seed, so one can be run alone.
         let mut rnd = rnd_with(0x9e37_79b9_7f4a_7c15 ^ (round + 1).wrapping_mul(0x0100_0000_01b3));
-        let mut rig = Rig::new(3, &text_fixture());
+        let mut rig = Rig::new(3, &picture_fixture());
         let mut steps: Vec<Step> = Vec::new();
+        // An editor that deleted a picture does not undo or redo any more this round (an undone delete is a gap).
+        let mut deleted = [false; 3];
         for _ in 0..40 {
             let who = rnd(3) as usize;
             let id = rig.peers[who].id;
@@ -9646,7 +9768,35 @@ fn sync_items_and_styles_converge_under_random_concurrent_edits() {
                 let (x, y) = (r(120) as f64, r(260) as f64);
                 [x, y, x + 60.0 + r(40) as f64, y + 20.0]
             };
-            let step = match rnd(12) {
+            // The page's own pictures, by their index among everything the page draws.
+            let pics: Vec<(usize, [f64; 4])> =
+                pdfcraft_edit::own_images(cos, 0).unwrap_or_default().into_iter().filter_map(|(i, p)| Some((i, p.visible_rect?))).collect();
+            let step = match rnd(17) {
+                12..=16 if !pics.is_empty() => {
+                    let (index, r) = pics[rnd(pics.len() as u64) as usize];
+                    let change = match rnd(6) {
+                        0 => ImageEdit::Move(rect(&mut rnd)),
+                        5 => {
+                            deleted[who] = true;
+                            ImageEdit::Delete
+                        }
+                        1 => {
+                            let (dx, dy) = ((r[2] - r[0]) / 4.0, (r[3] - r[1]) / 4.0);
+                            ImageEdit::Crop([r[0] + dx * rnd(2) as f64, r[1] + dy * rnd(2) as f64, r[2] - dx * rnd(2) as f64, r[3] - dy])
+                        }
+                        2 => ImageEdit::Rotate(1 + rnd(3) as i32),
+                        3 => ImageEdit::Replace { name: "q.png".into(), bytes: quadrant_png() },
+                        _ => {
+                            // Moved as a selected object (the same picture change underneath).
+                            let objects = vec![pdfcraft_edit::ObjectTarget { kind: pdfcraft_edit::ObjectKind::Image, index }];
+                            let step = Step::Apply(who, Box::new(Edit::MoveObjects { page: 0, objects, offset: [rnd(20) as f64 - 10.0, 5.0] }));
+                            take(&mut rig, &step);
+                            steps.push(step);
+                            continue;
+                        }
+                    };
+                    Step::Apply(who, Box::new(Edit::EditPageImage { page: 0, index, change }))
+                }
                 // The page's own lines and paragraphs (an added box is edited as a box; a line edit of one is refused).
                 0 => Step::Apply(who, Box::new(Edit::EditTextLine { page: 0, line: rnd(n) as usize, text: format!("l{}", rnd(50)) })),
                 1 => {
@@ -9678,6 +9828,7 @@ fn sync_items_and_styles_converge_under_random_concurrent_edits() {
                     Step::Apply(who, Box::new(Edit::UpdateContent { page: 0, index, content }))
                 }
                 5 if !items.is_empty() => Step::Apply(who, Box::new(Edit::DeleteContent { page: 0, index: rnd(items.len() as u64) as usize })),
+                6 | 7 if deleted[who] => Step::Send(who),
                 6 => Step::Undo(who),
                 7 => Step::Redo(who),
                 8 | 9 => Step::Send(who),

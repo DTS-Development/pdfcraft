@@ -37,6 +37,7 @@ mod scan_fields;
 mod sync_annots;
 mod sync_fonts;
 mod sync_deco;
+mod sync_objs;
 mod sync_items;
 mod sync_lines;
 mod sync_keys;

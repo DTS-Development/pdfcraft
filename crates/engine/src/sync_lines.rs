@@ -900,6 +900,14 @@ pub(crate) fn before_edit(doc: &mut crate::Document, edit: &crate::Edit) {
             st.stash.extend(told);
         }
         ensure_lines(doc, *page);
+    } else if let crate::Edit::EditPageImage { page, index, change: crate::ImageEdit::Delete } = edit {
+        // Told one at a time: the names the page's other pictures keep are those of the document as it is now.
+        let told = crate::Session::diff_sync(doc);
+        let cos = doc.editor.as_ref().map(|e| &e.cos);
+        if let Some(st) = doc.keysync.as_mut() {
+            st.stash.extend(told);
+            st.obj_pending = cos.and_then(|c| crate::sync_objs::names_after_delete(c, *page, *index));
+        }
     } else if crate::sync_keys::rewrites_document(edit) {
         // The lines' ids are carried over the rewrite from what was told last (see `carry_over`).
         let told = crate::Session::diff_sync(doc);

@@ -511,6 +511,12 @@ pub(crate) fn selectable_images(
         .collect())
 }
 
+/// The pictures page `page` draws itself (not added items), with their [`page_images`] index.
+pub fn own_images(doc: &Document, page: usize) -> Result<Vec<(usize, PageImage)>, EditError> {
+    let excluded = crate::list_added(doc).into_iter().filter(|a| a.page == page).map(|a| a.obj).collect();
+    selectable_images(doc, page, &excluded)
+}
+
 /// Find the saved graphics-state scope containing just this image and its crop. Applying
 /// the transform before that scope moves the actual clipping path as well as the pixels.
 /// A shared clip must never be moved along with unrelated artwork or text.

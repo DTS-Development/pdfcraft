@@ -718,7 +718,8 @@ pub fn contents_shape(doc: &Document, contents: &Object) -> Vec<u8> {
                 clip = false;
                 out(&ctm, &mut path, &op);
             }
-            b"Do" | b"sh" => out(&ctm, &mut Vec::new(), &op),
+            // The page's pictures (`Do`) are told on their own (moved, cropped, replaced, deleted), not as a change of this.
+            b"sh" => out(&ctm, &mut Vec::new(), &op),
             _ if op.inline.is_some() => out(&ctm, &mut Vec::new(), &op),
             _ => {}
         }

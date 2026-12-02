@@ -80,6 +80,14 @@ pub(crate) struct KeySync {
     pub(crate) item_blobs: BTreeMap<String, String>,
     /// The pictures' blobs already handed to the host for upload.
     pub(crate) sent: std::collections::BTreeSet<String>,
+    /// The content hashes of the pictures the pages drew at the start: the room has them (see [`crate::sync_objs`]).
+    pub(crate) obj_base: std::collections::BTreeSet<String>,
+    /// Which blob holds a page's picture, by the picture's content hash.
+    pub(crate) obj_blobs: BTreeMap<String, String>,
+    /// The names a page's pictures keep once a picture deleted here is gone (see [`crate::sync_objs::names_after_delete`]).
+    pub(crate) obj_pending: Option<crate::sync_objs::Pending>,
+    /// The pictures' content hashes taken so far (see [`crate::sync_objs::Hashes`]).
+    pub(crate) obj_hashes: crate::sync_objs::Hashes,
 }
 
 /// Ids below this belong to the pages the file came with (position + 1); the rest are leased.
@@ -267,6 +275,9 @@ pub fn blob_refs(ops: &[SyncOp]) -> Vec<String> {
             SyncOp::Reg(r) if r.key.starts_with(crate::sync_items::PREFIX) => {
                 r.value.as_ref().and_then(|v| v.as_str()).and_then(crate::sync_items::blob_of).into_iter().collect()
             }
+            SyncOp::Reg(r) if r.key.starts_with(crate::sync_objs::PREFIX) => {
+                r.value.as_ref().and_then(|v| v.as_str()).and_then(crate::sync_objs::blob_of).into_iter().collect()
+            }
             _ => Vec::new(),
         })
         .collect();
@@ -357,6 +368,15 @@ impl Session {
             &mut crate::sync_items::Pictures { blobs: &mut blobs, made: &mut item_blobs },
         ));
         last.extend(crate::sync_deco::read(&editor.cos, &base_ids));
+        let mut obj_hashes = Default::default();
+        let obj_base = crate::sync_objs::base_contents(&editor.cos, &mut obj_hashes);
+        let mut obj_blobs = BTreeMap::new();
+        last.extend(crate::sync_objs::read(
+            &editor.cos,
+            &base_ids,
+            &mut crate::sync_objs::Blobs { blobs: &mut blobs, made: &mut obj_blobs, base: &obj_base, hashes: &mut obj_hashes },
+            &mut Vec::new(),
+        ));
         doc.keysync = Some(KeySync {
             last,
             seen: doc.generation,
@@ -380,6 +400,10 @@ impl Session {
             items,
             item_blobs,
             sent: Default::default(),
+            obj_base,
+            obj_blobs,
+            obj_pending: None,
+            obj_hashes,
         });
         Ok(())
     }
@@ -496,7 +520,11 @@ impl Session {
                 }
             }
         }
-        st.last_order = order;
+        let before_order = std::mem::replace(&mut st.last_order, order);
+        // A picture deleted here: the rest keep their names.
+        if let Some(p) = st.obj_pending.take() {
+            crate::sync_objs::name_pending(&mut editor.cos, p);
+        }
         // An added item made here is named first (its keys go into it).
         crate::sync_items::name_new(&mut editor.cos, &st.items, &mut st.next_id);
         let mut now = read_keys(&editor.cos, &st.base_ids, annots);
@@ -507,6 +535,18 @@ impl Session {
             &mut crate::sync_items::Pictures { blobs: &mut st.blobs, made: &mut st.item_blobs },
         ));
         now.extend(crate::sync_deco::read(&editor.cos, &st.base_ids));
+        let mut unnamed = Vec::new();
+        now.extend(crate::sync_objs::read(
+            &editor.cos,
+            &st.base_ids,
+            &mut crate::sync_objs::Blobs { blobs: &mut st.blobs, made: &mut st.obj_blobs, base: &st.obj_base, hashes: &mut st.obj_hashes },
+            &mut unnamed,
+        ));
+        if let Some(i) = unnamed.first() {
+            st.gap.get_or_insert(format!("the pictures of page {} cannot be named", i + 1));
+        } else if let Some(why) = crate::sync_objs::gap(&editor.cos, &st.base_ids, &before_order, &st.last, &now) {
+            st.gap.get_or_insert(why);
+        }
         let mut out: Vec<SyncReg> = now
             .iter()
             .filter(|(k, v)| st.last.get(*k) != Some(v))
@@ -515,8 +555,12 @@ impl Session {
         // A page's turn is kept for the id even when the page is gone: it comes back with undo, with its turn.
         out.extend(st.last.keys().filter(|k| !now.contains_key(*k) && !k.starts_with("page:")).map(|k| SyncReg::del(k.clone())));
         // The picture a step points at goes up once, before the step.
-        for v in out.iter().filter(|r| r.key.starts_with(crate::sync_items::PREFIX)).filter_map(|r| r.value.as_ref()?.as_str()) {
-            if let Some(b) = crate::sync_items::blob_of(v)
+        for v in out
+            .iter()
+            .filter(|r| r.key.starts_with(crate::sync_items::PREFIX) || r.key.starts_with(crate::sync_objs::PREFIX))
+            .filter_map(|r| r.value.as_ref()?.as_str())
+        {
+            if let Some(b) = crate::sync_items::blob_of(v).or_else(|| crate::sync_objs::blob_of(v))
                 && st.sent.insert(b.clone())
             {
                 st.outgoing.push(b);
@@ -583,6 +627,10 @@ impl Session {
         }
         let mut applied = Self::apply_page_ops(doc, all, own)?;
         applied += crate::sync_lines::apply_text(doc, all, own)?;
+        // The pictures of a page that came in are the room's: nothing of them is this side's change.
+        if !own {
+            Self::objs_seen(doc);
+        }
         let ops: Vec<&SyncReg> = all.iter().filter_map(|o| if let SyncOp::Reg(r) = o { Some(r) } else { None }).collect();
         if ops.is_empty() {
             return Ok(applied);
@@ -608,6 +656,7 @@ impl Session {
             if op.key.starts_with(crate::sync_annots::PREFIX)
                 || op.key.starts_with(crate::sync_items::PREFIX)
                 || op.key.starts_with(crate::sync_deco::PREFIX)
+                || op.key.starts_with(crate::sync_objs::PREFIX)
             {
                 continue; // applied below, together
             }
@@ -673,6 +722,24 @@ impl Session {
                 let _ = crate::sync_deco::apply(cos, &base, &decos);
             }
         }
+        // The page's own pictures (moved, cropped, replaced, deleted), in every state too.
+        let objs: Vec<(&str, Option<&str>)> = ops
+            .iter()
+            .filter(|o| o.key.starts_with(crate::sync_objs::PREFIX))
+            .map(|o| (o.key.as_str(), o.value.as_ref().and_then(|v| v.as_str())))
+            .collect();
+        let objs_done = !objs.is_empty();
+        if objs_done && let Some(st) = doc.keysync.as_mut() {
+            match crate::sync_objs::apply(&mut editor.cos, &base, &st.blobs, &mut st.obj_hashes, &objs) {
+                Ok(n) => applied += n,
+                Err(e) => {
+                    st.desync.get_or_insert(e);
+                }
+            }
+            for cos in editor.undo.iter_mut().map(|s| &mut s.1).chain(editor.redo.iter_mut().map(|s| &mut s.1)) {
+                let _ = crate::sync_objs::apply(cos, &base, &st.blobs, &mut st.obj_hashes, &objs);
+            }
+        }
         // What the document now holds for these keys is the baseline: a value that does not round-trip
         // exactly, or a key the document has no place for, must not come back as the user's own change.
         if !own {
@@ -685,6 +752,12 @@ impl Session {
                     &mut crate::sync_items::Pictures { blobs: &mut st.blobs, made: &mut st.item_blobs },
                 ));
                 after.extend(crate::sync_deco::read(&editor.cos, &base));
+                after.extend(crate::sync_objs::read(
+                    &editor.cos,
+                    &base,
+                    &mut crate::sync_objs::Blobs { blobs: &mut st.blobs, made: &mut st.obj_blobs, base: &st.obj_base, hashes: &mut st.obj_hashes },
+                    &mut Vec::new(),
+                ));
                 for op in &ops {
                     match (after.get(&op.key), &op.value) {
                         (Some(v), _) => st.last.insert(op.key.clone(), v.clone()),
@@ -706,11 +779,25 @@ impl Session {
         {
             st.seen = doc.generation;
         }
-        if let Err(e) = Session::refresh_scoped(doc, if notes_done || items_done || decos_done { Scope::Full } else { Scope::Form }) {
+        if let Err(e) = Session::refresh_scoped(doc, if notes_done || items_done || decos_done || objs_done { Scope::Full } else { Scope::Form }) {
             Session::show_released(doc);
             return Err(e);
         }
         Ok(applied)
+    }
+
+    /// Take the pictures the pages draw now as what was last told (after other people's changes came in, with nothing
+    /// of this side's waiting): a page that came in brings its pictures, which are no change of this side's.
+    fn objs_seen(doc: &mut Document) {
+        let (Some(st), Some(editor)) = (doc.keysync.as_mut(), doc.editor.as_ref()) else { return };
+        let now = crate::sync_objs::read(
+            &editor.cos,
+            &st.base_ids,
+            &mut crate::sync_objs::Blobs { blobs: &mut st.blobs, made: &mut st.obj_blobs, base: &st.obj_base, hashes: &mut st.obj_hashes },
+            &mut Vec::new(),
+        );
+        st.last.retain(|k, _| !k.starts_with(crate::sync_objs::PREFIX));
+        st.last.extend(now);
     }
 
     /// Apply the page steps of `ops` (in order) to the working document and to every undo and redo
