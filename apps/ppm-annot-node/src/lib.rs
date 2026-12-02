@@ -20,13 +20,50 @@ use std::sync::Arc;
 
 use pdfcraft_cos::{CosError, Document, SaveOptions, write_full};
 use pdfcraft_edit::{EditError, flatten_export};
-use pdfcraft_render::{ExtractError, OpenError, PageText, extract_pages_each};
+use pdfcraft_render::{ExtractError, OpenError, PageText, extract_pages_each, extract_pages_each_capped};
 use pdfcraft_xfdf::{ExportRequest, RemoteItem, apply_remote, export_positions_within, list_annotations_with, strip_positions};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
 fn open(pdf: Vec<u8>) -> Result<Document, String> {
     Document::open(Arc::new(pdf)).map_err(|e| format!("the PDF can't be opened: {e}"))
+}
+
+/// Prefix of the error when a stream decodes to more than the caller's `maxStreamBytes`: the file
+/// is too large to read inside that memory, not broken. The caller tells the two apart by it.
+pub const STREAM_TOO_LARGE: &str = "stream too large: ";
+
+/// The bounds of `maxStreamBytes` (bytes one stream decode may produce): below 1 MiB ordinary
+/// pages would be refused, above 1 GiB is the decoders' own limit.
+const MIN_STREAM: usize = 1 << 20;
+const MAX_STREAM: usize = 1 << 30;
+
+fn check_max_stream(max_stream: Option<usize>) -> Result<Option<usize>, String> {
+    match max_stream {
+        Some(n) if !(MIN_STREAM..=MAX_STREAM).contains(&n) => Err(format!("maxStreamBytes must be from {MIN_STREAM} to {MAX_STREAM}")),
+        n => Ok(n),
+    }
+}
+
+fn too_large(max_stream: usize) -> String {
+    format!("{STREAM_TOO_LARGE}a stream decodes to more than {max_stream} bytes")
+}
+
+/// Opens for reading only; with `max_stream`, a stream that decodes past it (an object stream, a
+/// cross-reference stream) is refused instead of held in memory. See [`limit_hit`].
+fn open_within(pdf: Vec<u8>, max_stream: Option<usize>) -> Result<Document, String> {
+    let Some(max) = max_stream else { return open(pdf) };
+    Document::open_with_stream_limit(Arc::new(pdf), None, max)
+        .map_err(|e| if e.is_decode_limit() { too_large(max) } else { format!("the PDF can't be opened: {e}") })
+}
+
+/// After reading with a stream limit: objects in a refused stream read as missing, so the result
+/// would describe a smaller document than the file. Refuse it instead.
+fn limit_hit(doc: &Document, max_stream: Option<usize>) -> Result<(), String> {
+    match max_stream {
+        Some(max) if doc.stream_limit_hit() => Err(too_large(max)),
+        _ => Ok(()),
+    }
 }
 
 fn save(doc: &Document) -> Result<Vec<u8>, String> {
@@ -51,8 +88,14 @@ struct ListEntry {
 }
 
 pub fn list_json(pdf: Vec<u8>, max_len: Option<usize>) -> Result<String, String> {
+    list_json_within(pdf, max_len, None)
+}
+
+/// [`list_json`] that refuses a stream decoding past `max_stream` bytes ([`STREAM_TOO_LARGE`]).
+pub fn list_json_within(pdf: Vec<u8>, max_len: Option<usize>, max_stream: Option<usize>) -> Result<String, String> {
     let max_len = check_max_len(max_len)?;
-    let doc = open(pdf)?;
+    let max_stream = check_max_stream(max_stream)?;
+    let doc = open_within(pdf, max_stream)?;
     let list: Vec<ListEntry> = list_annotations_with(&doc, max_len)
         .into_iter()
         .map(|e| ListEntry {
@@ -65,6 +108,7 @@ pub fn list_json(pdf: Vec<u8>, max_len: Option<usize>) -> Result<String, String>
             exportable: e.exportable,
         })
         .collect();
+    limit_hit(&doc, max_stream)?;
     serde_json::to_string(&list).map_err(|e| e.to_string())
 }
 
@@ -123,9 +167,15 @@ fn page0(page: usize) -> usize {
 }
 
 pub fn export_json(pdf: Vec<u8>, requests: &str, max_len: Option<usize>) -> Result<String, String> {
+    export_json_within(pdf, requests, max_len, None)
+}
+
+/// [`export_json`] that refuses a stream decoding past `max_stream` bytes ([`STREAM_TOO_LARGE`]).
+pub fn export_json_within(pdf: Vec<u8>, requests: &str, max_len: Option<usize>, max_stream: Option<usize>) -> Result<String, String> {
     let max_len = check_max_len(max_len)?;
+    let max_stream = check_max_stream(max_stream)?;
     let input: Vec<ExportIn> = serde_json::from_str(requests).map_err(|e| format!("bad export request: {e}"))?;
-    let doc = open(pdf)?;
+    let doc = open_within(pdf, max_stream)?;
     let reqs: Vec<ExportRequest> =
         input.iter().map(|r| ExportRequest { page: page0(r.page), index: r.index, name: &r.name, in_reply_to: r.in_reply_to.as_deref() }).collect();
     let out: Vec<ExportOut> = export_positions_within(&doc, &reqs, max_len, export_budget(max_len))
@@ -136,6 +186,36 @@ pub fn export_json(pdf: Vec<u8>, requests: &str, max_len: Option<usize>) -> Resu
             Err(e) => ExportOut { name: r.name.clone(), xfdf: None, error: Some(e.to_string()) },
         })
         .collect();
+    limit_hit(&doc, max_stream)?;
+    serde_json::to_string(&out).map_err(|e| e.to_string())
+}
+
+#[derive(Serialize, Default)]
+struct InfoOut {
+    title: Option<String>,
+    author: Option<String>,
+    subject: Option<String>,
+    keywords: Option<String>,
+}
+
+/// The document's Title, Author, Subject and Keywords (`/Info`): text strings only, padding
+/// (`\0`s and whitespace) trimmed, and a value that is only padding absent, as the properties
+/// list after an edit reads them. A password-protected file is an error, as for `list`.
+pub fn info_json(pdf: Vec<u8>, max_stream: Option<usize>) -> Result<String, String> {
+    let max_stream = check_max_stream(max_stream)?;
+    let doc = open_within(pdf, max_stream)?;
+    let mut out = InfoOut::default();
+    if let Some(info) = doc.trailer().get(b"Info").map(|o| doc.resolve(o))
+        && let Some(d) = info.as_dict()
+    {
+        let text = |key: &[u8]| {
+            let text = doc.resolve(d.get(key)?).as_string()?.to_text();
+            let text = text.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+            (!text.is_empty()).then(|| text.to_owned())
+        };
+        out = InfoOut { title: text(b"Title"), author: text(b"Author"), subject: text(b"Subject"), keywords: text(b"Keywords") };
+    }
+    limit_hit(&doc, max_stream)?;
     serde_json::to_string(&out).map_err(|e| e.to_string())
 }
 
@@ -211,6 +291,8 @@ struct ExtractOptions {
     /// `line` (default), `word` (lines with words) or `glyph` (lines with words and glyphs).
     granularity: Option<String>,
     max_glyphs: Option<usize>,
+    /// Bytes one stream decode may produce ([`STREAM_TOO_LARGE`] past it); none: the work limits only.
+    max_stream_bytes: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -310,12 +392,14 @@ pub fn extract_text_json(pdf: Vec<u8>, options: &str) -> Result<String, String> 
     if opts.pages.as_ref().is_some_and(|p| p.contains(&0)) {
         return Err("bad extract options: pages are numbered from 1".into());
     }
+    let max_stream = check_max_stream(opts.max_stream_bytes)?;
     let pages: Option<Vec<usize>> = opts.pages.as_ref().map(|p| p.iter().map(|&n| page0(n)).collect());
     // Each page becomes its JSON right away and its text is dropped, so the peak is the output
     // plus one page instead of every page's glyphs and a second copy of them.
     let mut json = b"[".to_vec();
     let mut first = true;
-    extract_pages_each(Arc::new(pdf), None, pages.as_deref(), opts.max_glyphs.unwrap_or(DEFAULT_MAX_GLYPHS), |p| {
+    let max_glyphs = opts.max_glyphs.unwrap_or(DEFAULT_MAX_GLYPHS);
+    let each = |p: pdfcraft_render::ExtractedPage| {
         let out = PageTextOut {
             page: p.index + 1,
             width: p.info.width,
@@ -329,9 +413,14 @@ pub fn extract_text_json(pdf: Vec<u8>, options: &str) -> Result<String, String> 
         }
         first = false;
         serde_json::to_writer(&mut json, &out).map_err(|e| ExtractError::Page(p.index + 1, e.to_string()))
-    })
+    };
+    match max_stream {
+        Some(cap) => extract_pages_each_capped(Arc::new(pdf), None, pages.as_deref(), max_glyphs, cap, each),
+        None => extract_pages_each(Arc::new(pdf), None, pages.as_deref(), max_glyphs, each),
+    }
     .map_err(|e| match e {
         ExtractError::Open(OpenError::NeedsPassword) => "the PDF is password-protected".to_string(),
+        ExtractError::StreamTooLarge(_, cap) => too_large(cap),
         ExtractError::Open(e) => format!("the PDF can't be opened: {e}"),
         other => other.to_string(),
     })?;
@@ -374,14 +463,28 @@ pub fn decrypt_pdf(pdf: Vec<u8>) -> Result<Vec<u8>, String> {
     save(&doc)
 }
 
+/// What JavaScript passes for `maxStreamBytes`: a whole number, or nothing.
+fn max_stream_from_js(n: Option<f64>) -> Result<Option<usize>, String> {
+    match n {
+        None => Ok(None),
+        Some(n) if n.is_finite() && n.fract() == 0.0 && (0.0..=MAX_STREAM as f64).contains(&n) => Ok(Some(n as usize)),
+        Some(_) => Err(format!("maxStreamBytes must be a whole number from {MIN_STREAM} to {MAX_STREAM}")),
+    }
+}
+
 #[wasm_bindgen]
-pub fn list(pdf: Vec<u8>, max_len: Option<f64>) -> Result<String, JsError> {
-    max_len_from_js(max_len).and_then(|n| list_json(pdf, n)).map_err(|e| JsError::new(&e))
+pub fn list(pdf: Vec<u8>, max_len: Option<f64>, max_stream: Option<f64>) -> Result<String, JsError> {
+    (|| list_json_within(pdf, max_len_from_js(max_len)?, max_stream_from_js(max_stream)?))().map_err(|e| JsError::new(&e))
 }
 
 #[wasm_bindgen(js_name = exportXfdf)]
-pub fn export_xfdf(pdf: Vec<u8>, requests: &str, max_len: Option<f64>) -> Result<String, JsError> {
-    max_len_from_js(max_len).and_then(|n| export_json(pdf, requests, n)).map_err(|e| JsError::new(&e))
+pub fn export_xfdf(pdf: Vec<u8>, requests: &str, max_len: Option<f64>, max_stream: Option<f64>) -> Result<String, JsError> {
+    (|| export_json_within(pdf, requests, max_len_from_js(max_len)?, max_stream_from_js(max_stream)?))().map_err(|e| JsError::new(&e))
+}
+
+#[wasm_bindgen]
+pub fn info(pdf: Vec<u8>, max_stream: Option<f64>) -> Result<String, JsError> {
+    max_stream_from_js(max_stream).and_then(|n| info_json(pdf, n)).map_err(|e| JsError::new(&e))
 }
 
 #[wasm_bindgen]
@@ -467,6 +570,129 @@ mod tests {
         }
         out += &format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1);
         out.into_bytes()
+    }
+
+    /// A one-page PDF with a cross-reference stream whose square annotation (object 7) lives in
+    /// object stream 6. The object stream's data is padded to `objstm_bytes`, and the page content
+    /// to `content_bytes`; both behind two Flates, so a few kilobytes of file decode to megabytes.
+    fn packed(objstm_bytes: usize, content_bytes: usize) -> Vec<u8> {
+        let flate2 = |d: &[u8]| pdfcraft_filters::encode_flate(&pdfcraft_filters::encode_flate(d));
+        let mut objstm = b"7 0 << /Type /Annot /Subtype /Square /NM (sq) /Rect [10 10 50 50] >>".to_vec();
+        objstm.resize(objstm_bytes.max(objstm.len()), b' ');
+        let mut content = b"BT /F1 20 Tf 50 150 Td (Hello world) Tj ET".to_vec();
+        content.resize(content_bytes.max(content.len()), b' ');
+        let (objstm, content) = (flate2(&objstm), flate2(&content));
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offs = Vec::new();
+        let mut obj = |out: &mut Vec<u8>, head: String, data: Option<&[u8]>| {
+            offs.push(out.len() as u32);
+            out.extend_from_slice(format!("{} 0 obj\n{head}", offs.len()).as_bytes());
+            if let Some(d) = data {
+                out.extend_from_slice(b"\nstream\n");
+                out.extend_from_slice(d);
+                out.extend_from_slice(b"\nendstream");
+            }
+            out.extend_from_slice(b"\nendobj\n");
+        };
+        obj(&mut out, "<< /Type /Catalog /Pages 2 0 R >>".into(), None);
+        obj(&mut out, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(), None);
+        obj(
+            &mut out,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 200] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R /Annots [7 0 R] >>".into(),
+            None,
+        );
+        obj(&mut out, format!("<< /Filter [/FlateDecode /FlateDecode] /Length {} >>", content.len()), Some(&content));
+        obj(&mut out, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(), None);
+        obj(&mut out, format!("<< /Type /ObjStm /N 1 /First 4 /Filter [/FlateDecode /FlateDecode] /Length {} >>", objstm.len()), Some(&objstm));
+        let x = out.len() as u32;
+        let mut rows = vec![0u8, 0, 0, 0, 0, 255];
+        for o in &offs {
+            rows.push(1);
+            rows.extend_from_slice(&o.to_be_bytes());
+            rows.push(0);
+        }
+        rows.extend_from_slice(&[2, 0, 0, 0, 6, 0, 1]);
+        rows.extend_from_slice(&x.to_be_bytes());
+        rows.push(0);
+        out.extend_from_slice(format!("8 0 obj\n<< /Type /XRef /Size 9 /W [1 4 1] /Root 1 0 R /Length {} >>\nstream\n", rows.len()).as_bytes());
+        out.extend_from_slice(&rows);
+        out.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{x}\n%%EOF\n").as_bytes());
+        out
+    }
+
+    const MIB: usize = 1 << 20;
+
+    fn too_large(r: Result<String, String>) -> bool {
+        r.is_err_and(|e| e.starts_with(STREAM_TOO_LARGE))
+    }
+
+    #[test]
+    fn a_stream_limit_refuses_what_decodes_past_it() {
+        // Under the limit everything reads as without one.
+        let small = packed(64 << 10, 64 << 10);
+        let list: Vec<serde_json::Value> = serde_json::from_str(&list_json_within(small.clone(), None, Some(MIB)).unwrap()).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["nm"], "sq");
+        let req = r#"[{"page":1,"index":0,"name":"sq"}]"#;
+        assert!(export_json_within(small.clone(), req, None, Some(MIB)).unwrap().contains("<square"));
+        let text = extract_text_json(small, r#"{"maxStreamBytes":1048576}"#).unwrap();
+        assert!(text.contains("Hello world"), "{text}");
+
+        // An object stream past the limit: listing and exporting refuse instead of reading the
+        // page as having no annotations; extracting refuses while opening.
+        let objstm = packed(8 * MIB, 64 << 10);
+        assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&list_json(objstm.clone(), None).unwrap()).unwrap().len(), 1);
+        assert!(too_large(list_json_within(objstm.clone(), None, Some(MIB))));
+        assert!(too_large(export_json_within(objstm.clone(), req, None, Some(MIB))));
+        assert!(too_large(extract_text_json(objstm, r#"{"maxStreamBytes":1048576}"#)));
+
+        // A page content past the limit: the text is refused, not cut short.
+        let content = packed(64 << 10, 8 * MIB);
+        assert!(extract_text_json(content.clone(), "").unwrap().contains("Hello world"));
+        assert!(too_large(extract_text_json(content.clone(), r#"{"maxStreamBytes":1048576}"#)));
+        // The cap is lifted after the call: the same thread reads it in full again.
+        assert!(extract_text_json(content, "").unwrap().contains("Hello world"));
+    }
+
+    #[test]
+    fn the_stream_limit_option_is_held_to_its_range() {
+        for bad in [Some(MIB - 1), Some(MAX_STREAM + 1), Some(0)] {
+            assert!(list_json_within(sample(), None, bad).unwrap_err().contains("maxStreamBytes"));
+            assert!(info_json(sample(), bad).unwrap_err().contains("maxStreamBytes"));
+        }
+        assert!(extract_text_json(sample(), r#"{"maxStreamBytes":1}"#).unwrap_err().contains("maxStreamBytes"));
+        assert!(max_stream_from_js(Some(1.5)).is_err());
+        assert!(max_stream_from_js(Some(-1.0)).is_err());
+        assert_eq!(max_stream_from_js(Some(MIB as f64)), Ok(Some(MIB)));
+        assert_eq!(max_stream_from_js(None), Ok(None));
+    }
+
+    #[test]
+    fn info_reads_the_four_described_properties() {
+        let with_info = |info: &str| {
+            let objs = ["<< /Type /Catalog /Pages 2 0 R >>".to_string(), "<< /Type /Pages /Kids [] /Count 0 >>".to_string(), info.to_string()];
+            let mut out = String::from("%PDF-1.7\n");
+            let mut offs = Vec::new();
+            for (i, o) in objs.iter().enumerate() {
+                offs.push(out.len());
+                out += &format!("{} 0 obj\n{o}\nendobj\n", i + 1);
+            }
+            let xref = out.len();
+            out += "xref\n0 4\n0000000000 65535 f \n";
+            for o in offs {
+                out += &format!("{o:010} 00000 n \n");
+            }
+            out += &format!("trailer\n<< /Size 4 /Root 1 0 R /Info 3 0 R >>\nstartxref\n{xref}\n%%EOF\n");
+            out.into_bytes()
+        };
+        // UTF-16 text, padding trimmed, a name is not text, a blank value is absent.
+        let pdf = with_info("<< /Title <FEFF D55C AE00> /Author (  Kim\\000 ) /Subject /Name /Keywords ( ) /Creator (x) >>");
+        let v: serde_json::Value = serde_json::from_str(&info_json(pdf.clone(), None).unwrap()).unwrap();
+        assert_eq!(v, serde_json::json!({ "title": "한글", "author": "Kim", "subject": null, "keywords": null }));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&info_json(pdf, Some(MIB)).unwrap()).unwrap(), v);
+        let none: serde_json::Value = serde_json::from_str(&info_json(sample(), None).unwrap()).unwrap();
+        assert_eq!(none, serde_json::json!({ "title": null, "author": null, "subject": null, "keywords": null }));
+        assert!(info_json(b"not a pdf".to_vec(), None).is_err());
     }
 
     #[test]

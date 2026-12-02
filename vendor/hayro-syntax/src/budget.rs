@@ -9,6 +9,45 @@
 #[cfg(feature = "std")]
 std::thread_local! {
     static BYTES_LEFT: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
+    static STREAM_CAP: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
+    static CAP_HIT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// PdfCraft patch: the most one stream decode on this thread may produce (`None`: only the usual
+/// per-stream bound). The byte budget above bounds the work; this bounds the memory one decode
+/// holds, for callers that must stay inside a memory limit. A decode that reaches it stops there
+/// and is recorded (see [`take_stream_cap_hit`]), so the caller can refuse the result instead of
+/// using a cut stream. Setting it clears the record.
+pub fn set_stream_cap(bytes: Option<usize>) {
+    #[cfg(feature = "std")]
+    {
+        STREAM_CAP.with(|c| c.set(bytes));
+        CAP_HIT.with(|h| h.set(false));
+    }
+    #[cfg(not(feature = "std"))]
+    let _ = bytes;
+}
+
+/// The limit set by [`set_stream_cap`].
+pub fn stream_cap() -> Option<usize> {
+    #[cfg(feature = "std")]
+    return STREAM_CAP.with(core::cell::Cell::get);
+    #[cfg(not(feature = "std"))]
+    None
+}
+
+/// Whether a decode reached [`set_stream_cap`]'s limit since it was set or last asked; asking
+/// clears it.
+pub fn take_stream_cap_hit() -> bool {
+    #[cfg(feature = "std")]
+    return CAP_HIT.with(|h| h.replace(false));
+    #[cfg(not(feature = "std"))]
+    false
+}
+
+pub(crate) fn note_stream_cap_hit() {
+    #[cfg(feature = "std")]
+    CAP_HIT.with(|h| h.set(true));
 }
 
 /// Limit the stream bytes this thread may decode from now on (`None` lifts the limit).

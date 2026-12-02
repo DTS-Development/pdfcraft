@@ -53,3 +53,13 @@ pub enum CosError {
     #[error("this document was opened read-only with a decode limit and cannot be saved")]
     ReadOnlyLimit,
 }
+
+impl CosError {
+    /// A decode refused for passing its output limit (the filters' `LimitExceeded`, which
+    /// `Filter` carries as text): the data is too large to read, not damaged.
+    pub fn is_decode_limit(&self) -> bool {
+        let text = pdfcraft_filters::FilterError::LimitExceeded(0).to_string();
+        let prefix = text.split(" 0 ").next().unwrap_or(&text);
+        matches!(self, CosError::Filter(m) if m.starts_with(prefix))
+    }
+}

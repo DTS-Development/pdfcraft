@@ -11,7 +11,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use hayro::hayro_interpret::{InterpreterSettings, content_byte_budget_left, set_content_byte_budget};
+use hayro::hayro_interpret::{InterpreterSettings, content_byte_budget_left, set_content_byte_budget, set_stream_cap, take_stream_cap_hit};
 use hayro::hayro_syntax::page::Rotation;
 use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 
@@ -46,6 +46,10 @@ pub enum ExtractError {
     /// The pages together passed what one call may do; the number is the page it stopped on.
     #[error("the document needs more work to read than one call may do (the limit was passed on page {0})")]
     TooMuchWorkInCall(usize),
+    /// A stream decodes to more than the cap given to [`extract_pages_each_capped`] (0: while
+    /// opening the document, otherwise the page being read).
+    #[error("a stream decodes to more than {1} bytes (page {0}; 0 is while opening the document)")]
+    StreamTooLarge(usize, usize),
 }
 
 /// Content operators one page may run; every page starts with the whole allowance, so the error
@@ -120,7 +124,30 @@ pub fn extract_pages_each(
     max_glyphs: usize,
     each: impl FnMut(ExtractedPage) -> Result<(), ExtractError>,
 ) -> Result<(), ExtractError> {
-    extract_pages_limited(bytes, password, pages, max_glyphs, LIMITS, each)
+    extract_pages_limited(bytes, password, pages, max_glyphs, LIMITS, None, each)
+}
+
+/// [`extract_pages_each`] that also bounds the memory one stream decode may take: a stream that
+/// decodes to `stream_cap` bytes or more, while opening the document or reading a page, ends the
+/// call with [`ExtractError::StreamTooLarge`] instead of being read cut short. For callers that
+/// read untrusted files inside a memory limit (the work limits bound time, not one decode's size).
+pub fn extract_pages_each_capped(
+    bytes: Arc<Vec<u8>>,
+    password: Option<&str>,
+    pages: Option<&[usize]>,
+    max_glyphs: usize,
+    stream_cap: usize,
+    each: impl FnMut(ExtractedPage) -> Result<(), ExtractError>,
+) -> Result<(), ExtractError> {
+    extract_pages_limited(bytes, password, pages, max_glyphs, LIMITS, Some(stream_cap.max(1)), each)
+}
+
+/// Lifts the stream cap of this thread when the call ends, however it ends.
+struct CapGuard;
+impl Drop for CapGuard {
+    fn drop(&mut self) {
+        set_stream_cap(None);
+    }
 }
 
 /// [`extract_pages_each`] with the work limits given.
@@ -130,8 +157,19 @@ fn extract_pages_limited(
     pages: Option<&[usize]>,
     max_glyphs: usize,
     limits: Limits,
+    stream_cap: Option<usize>,
     mut each: impl FnMut(ExtractedPage) -> Result<(), ExtractError>,
 ) -> Result<(), ExtractError> {
+    let _guard = stream_cap.map(|c| {
+        set_stream_cap(Some(c));
+        CapGuard
+    });
+    let capped = |page: usize| -> Result<(), ExtractError> {
+        match stream_cap {
+            Some(c) if take_stream_cap_hit() => Err(ExtractError::StreamTooLarge(page, c)),
+            _ => Ok(()),
+        }
+    };
     let pdf = catch_unwind(AssertUnwindSafe(|| Pdf::new_with_password(bytes, password.unwrap_or(""))))
         .map_err(|p| OpenError::Invalid(format!("the parser crashed: {}", panic_message(&p))))?
         .map_err(|e| match e {
@@ -142,6 +180,7 @@ fn extract_pages_limited(
         })?;
     let count = catch_unwind(AssertUnwindSafe(|| pdf.pages().len()))
         .map_err(|p| OpenError::Invalid(format!("the page tree can't be read: {}", panic_message(&p))))?;
+    capped(0)?;
     let wanted: Vec<usize> = match pages {
         Some(list) => list.iter().copied().collect::<BTreeSet<_>>().into_iter().collect(),
         None => (0..count).collect(),
@@ -172,6 +211,8 @@ fn extract_pages_limited(
         let arrange_used = take_arrange_used();
         let bytes_now = content_byte_budget_left().unwrap_or(0);
         set_content_byte_budget(None);
+        // A stream cut at the cap would read as a shorter page: refuse it before anything else.
+        capped(index + 1)?;
         let done = done.map_err(|p| ExtractError::Page(index + 1, panic_message(&p)))?;
         let work = |page: usize| if call_limited { ExtractError::TooMuchWorkInCall(page) } else { ExtractError::TooMuchWork(page) };
         // A page that ran out of bytes was read without the content it couldn't decode.
@@ -400,18 +441,18 @@ mod tests {
         doc.save_to(&mut bytes).unwrap();
         let bytes = Arc::new(bytes);
         // What one page spends: read it with room to spare, then allow the call two and a half pages' worth.
-        extract_pages_limited(bytes.clone(), None, Some(&[0]), usize::MAX, LIMITS, |_| Ok(())).unwrap();
+        extract_pages_limited(bytes.clone(), None, Some(&[0]), usize::MAX, LIMITS, None, |_| Ok(())).unwrap();
         let one = crate::text::last_arrange_used();
         assert!(one > 0);
         let mut read = 0;
         let limits = Limits { call_arrange: one * 5 / 2, ..LIMITS };
-        let r = extract_pages_limited(bytes.clone(), None, None, usize::MAX, limits, |_| {
+        let r = extract_pages_limited(bytes.clone(), None, None, usize::MAX, limits, None, |_| {
             read += 1;
             Ok(())
         });
         assert!(matches!(r, Err(ExtractError::TooMuchWorkInCall(3))), "{r:?}");
         assert_eq!(read, 2);
-        assert!(extract_pages_limited(bytes, None, None, usize::MAX, Limits { call_arrange: one * 10 + 10, ..LIMITS }, |_| Ok(())).is_ok());
+        assert!(extract_pages_limited(bytes, None, None, usize::MAX, Limits { call_arrange: one * 10 + 10, ..LIMITS }, None, |_| Ok(())).is_ok());
     }
 
     /// Work that isn't glyphs (and isn't nested paints, which have their own limit): a content
@@ -472,45 +513,55 @@ mod tests {
         let bytes = Arc::new(bytes);
         // 1100 operators for the call: five pages fit, the sixth has 100 left and passes them.
         let mut read = 0;
-        let r = extract_pages_limited(bytes.clone(), None, None, usize::MAX, Limits { page_ops: 500, call_ops: 1100, ..LIMITS }, |_| {
+        let r = extract_pages_limited(bytes.clone(), None, None, usize::MAX, Limits { page_ops: 500, call_ops: 1100, ..LIMITS }, None, |_| {
             read += 1;
             Ok(())
         });
         assert!(matches!(r, Err(ExtractError::TooMuchWorkInCall(6))), "{r:?}");
         assert_eq!(read, 5);
-        assert!(extract_pages_limited(bytes, None, None, usize::MAX, Limits { page_ops: 500, call_ops: 2100, ..LIMITS }, |_| Ok(())).is_ok());
+        assert!(extract_pages_limited(bytes, None, None, usize::MAX, Limits { page_ops: 500, call_ops: 2100, ..LIMITS }, None, |_| Ok(())).is_ok());
     }
 
     /// A page that paints a 1 MB blank form 50,000 times is a few operators but 50 GB of bytes
-    /// to decode and scan: the byte limit stops it within a second (42 s before).
+    /// to decode and scan: the byte limit stops it (42 s before). Checked by counting, not by the
+    /// clock: under a 4.5 MB page limit four paints (4 MB) are read and five are stopped, so each
+    /// paint is charged the form's full size.
     #[test]
     fn a_form_painted_again_and_again_is_stopped_by_the_byte_limit() {
-        let mut doc = Document::with_version("1.7");
-        let mut blank = vec![b' '; 1 << 20];
-        blank.push(b'n');
-        let form = doc.add_object(Stream::new(dictionary! {"Type" => "XObject", "Subtype" => "Form", "BBox" => ints([0, 0, 10, 10])}, blank));
-        let content = doc.add_object(Stream::new(dictionary! {}, "/X Do\n".repeat(50_000).into_bytes()));
-        let pages = doc.new_object_id();
-        let page = doc.add_object(dictionary! {
-            "Type" => "Page", "Parent" => pages, "MediaBox" => ints([0, 0, 100, 100]), "Contents" => content,
-            "Resources" => dictionary! {"XObject" => dictionary! {"X" => form}}
-        });
-        doc.objects.insert(pages, dictionary! {"Type" => "Pages", "Kids" => vec![Object::Reference(page)], "Count" => 1}.into());
-        let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages});
-        doc.trailer.set("Root", catalog);
-        let mut bytes = Vec::new();
-        doc.save_to(&mut bytes).unwrap();
-        let t = std::time::Instant::now();
-        let r = extract_pages(Arc::new(bytes), None, None, usize::MAX);
+        let build = |paints: usize| {
+            let mut doc = Document::with_version("1.7");
+            let mut blank = vec![b' '; 1 << 20];
+            blank.push(b'n');
+            let form = doc.add_object(Stream::new(dictionary! {"Type" => "XObject", "Subtype" => "Form", "BBox" => ints([0, 0, 10, 10])}, blank));
+            let content = doc.add_object(Stream::new(dictionary! {}, "/X Do\n".repeat(paints).into_bytes()));
+            let pages = doc.new_object_id();
+            let page = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages, "MediaBox" => ints([0, 0, 100, 100]), "Contents" => content,
+                "Resources" => dictionary! {"XObject" => dictionary! {"X" => form}}
+            });
+            doc.objects.insert(pages, dictionary! {"Type" => "Pages", "Kids" => vec![Object::Reference(page)], "Count" => 1}.into());
+            let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages});
+            doc.trailer.set("Root", catalog);
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+            Arc::new(bytes)
+        };
+        let small = Limits { page_bytes: (9 << 20) / 2, ..LIMITS };
+        let read = |bytes: Arc<Vec<u8>>| extract_pages_limited(bytes, None, None, usize::MAX, small, None, |_| Ok(()));
+        assert!(read(build(4)).is_ok(), "four paints fit in 4.5 MB");
+        let r = read(build(5));
+        assert!(matches!(r, Err(ExtractError::TooMuchWork(1))), "five paints: {r:?}");
+        let r = extract_pages(build(50_000), None, None, usize::MAX);
         assert!(matches!(r, Err(ExtractError::TooMuchWork(1))), "{r:?}");
-        assert!(t.elapsed().as_secs_f32() < 1.0, "took {:?}", t.elapsed());
         // The limit is lifted afterwards: the thread reads without one again.
         assert_eq!(hayro::hayro_interpret::content_byte_budget_left(), None);
     }
 
     /// A page that paints one shading 10,000 times (`sh`), whose data is a 1 MB stream, is a 2 KB
     /// file and 10 GB of decoding: the byte limit sits where every stream is decoded, so shading
-    /// and function streams are stopped like forms (30 s before).
+    /// and function streams are stopped like forms (30 s before). Checked by counting, not by the
+    /// clock: under a 4.5 MB page limit four uses (4 MB) are read and five are stopped, so each use
+    /// is charged its full size and the work stops after the uses the limit pays for.
     #[test]
     fn shading_and_function_streams_count_against_the_byte_limit() {
         let nums = |v: &[i64]| Object::Array(v.iter().map(|n| Object::Integer(*n)).collect());
@@ -519,7 +570,7 @@ mod tests {
             s.compress().unwrap();
             s
         };
-        for kind in ["mesh", "sampled", "postscript", "transfer"] {
+        let build = |kind: &str, uses: usize| {
             let mut doc = Document::with_version("1.7");
             let shading = match kind {
                 "mesh" => doc.add_object(flate(
@@ -547,7 +598,7 @@ mod tests {
                     }
                 }
             };
-            let content = doc.add_object(Stream::new(dictionary! {}, (if kind == "transfer" { "/S gs\n" } else { "/S sh\n" }).repeat(10_000).into_bytes()));
+            let content = doc.add_object(Stream::new(dictionary! {}, (if kind == "transfer" { "/S gs\n" } else { "/S sh\n" }).repeat(uses).into_bytes()));
             let pages = doc.new_object_id();
             let page = doc.add_object(dictionary! {
                 "Type" => "Page", "Parent" => pages, "MediaBox" => ints([0, 0, 100, 100]), "Contents" => content,
@@ -562,12 +613,17 @@ mod tests {
             doc.trailer.set("Root", catalog);
             let mut bytes = Vec::new();
             doc.save_to(&mut bytes).unwrap();
-            let t = std::time::Instant::now();
-            let r = extract_pages(Arc::new(bytes), None, None, usize::MAX);
+            Arc::new(bytes)
+        };
+        let small = Limits { page_bytes: (9 << 20) / 2, ..LIMITS };
+        let read = |bytes: Arc<Vec<u8>>, limits: Limits| extract_pages_limited(bytes, None, None, usize::MAX, limits, None, |_| Ok(()));
+        for kind in ["mesh", "sampled", "postscript", "transfer"] {
+            assert!(read(build(kind, 4), small).is_ok(), "{kind}: four uses fit in 4.5 MB");
+            let r = read(build(kind, 5), small);
+            assert!(matches!(r, Err(ExtractError::TooMuchWork(1))), "{kind}, five uses: {r:?}");
+            // The real limits stop the 10 GB page too, and are lifted afterwards.
+            let r = extract_pages(build(kind, 10_000), None, None, usize::MAX);
             assert!(matches!(r, Err(ExtractError::TooMuchWork(1))), "{kind}: {r:?}");
-            // The mesh costs more than its bytes (it is also turned into triangles): 0.8 s alone,
-            // about 1.3 s with the other tests running; 30 s before.
-            assert!(t.elapsed().as_secs_f32() < 3.0, "{kind} took {:?}", t.elapsed());
             assert_eq!(hayro::hayro_interpret::content_byte_budget_left(), None);
         }
     }
@@ -612,7 +668,7 @@ mod tests {
         let mut bytes = Vec::new();
         doc.save_to(&mut bytes).unwrap();
         let mut read = 0;
-        let r = extract_pages_limited(Arc::new(bytes), None, None, usize::MAX, Limits { call_bytes: 55_000, ..LIMITS }, |_| {
+        let r = extract_pages_limited(Arc::new(bytes), None, None, usize::MAX, Limits { call_bytes: 55_000, ..LIMITS }, None, |_| {
             read += 1;
             Ok(())
         });

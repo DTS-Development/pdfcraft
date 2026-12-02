@@ -4777,6 +4777,7 @@ version = "0.9.0"
 dependencies = [
  "pdfcraft-cos",
  "pdfcraft-edit",
+ "pdfcraft-filters",
  "pdfcraft-model",
  "pdfcraft-render",
  "pdfcraft-xfdf",
