@@ -319,6 +319,8 @@ impl PdfCraftApp {
     fn sync_mirror_open(&self, doc: DocId, meta: Option<&str>) -> Option<Mirror> {
         let d = self.session.get(doc)?;
         let mut session = Session::new();
+        // The same rules as the shown document's (with annotSync the room holds no annotations there either).
+        session.set_open_ownership(d.ownership().clone());
         let made = session.open(&d.name, None, d.bytes.clone(), d.password.as_deref()).map_err(|e| e.to_string()).and_then(|id| {
             session.sync_keys_open(id, meta).map_err(|e| e.to_string())?;
             session.sync_mirror(id);
@@ -850,6 +852,13 @@ mod tests {
         a.send(json!({ "type": "pdfcraft:collab-apply", "changes": [{ "rev": 5, "baseRev": 4, "seq": 0, "data": { "v": 1, "ops": [], "rewrite": true } }] }));
         assert!(a.took("collab-resync").is_empty(), "the rewrite marker is an empty change");
         assert_eq!(a.h.state().sync.client.as_ref().map(SyncClient::rev), Some(5));
+        // The confirmed copy is the reloaded one at revision 5, without the edit still unconfirmed.
+        let doc = a.doc();
+        let (bytes, rev, _) = a.h.state_mut().sync_snapshot(doc).unwrap().unwrap();
+        let mut s = Session::new();
+        let id = s.open("p.pdf", None, bytes, None).unwrap();
+        assert_eq!((s.get(id).unwrap().info.pages[1].rotation, rev), (0, 5));
+        assert_eq!(a.rotation(1), 180);
     }
 
     #[test]
