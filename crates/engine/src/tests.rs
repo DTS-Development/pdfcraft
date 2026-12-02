@@ -9163,6 +9163,45 @@ fn a_change_of_what_a_page_draws_besides_its_text_is_a_gap_and_a_text_edit_is_no
     assert!(s.sync_take_gap(id).is_none(), "once");
 }
 
+/// The decorations of page 1 (an underline), as their values in order.
+fn page_decos(p: &Peer) -> Vec<String> {
+    let d = p.s.docs.iter().find(|d| d.id == p.id).unwrap();
+    let mut v: Vec<String> = pdfcraft_edit::decos(&d.editor.as_ref().unwrap().cos, 0).iter().map(|d| d.value()).collect();
+    v.sort();
+    v
+}
+
+/// An underlined paragraph reaches the others with its underline, as a decoration of its own (not a gap); a line edit
+/// of the paragraph made at the same time stays, and undo takes the underline away everywhere.
+#[test]
+fn an_underline_reaches_everyone_as_a_decoration_and_goes_with_undo() {
+    let mut rig = Rig::new(2, &text_fixture());
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    let style = crate::BlockStyle { underline: Some(true), ..Default::default() };
+    rig.peers[0].s.apply(i0, Edit::EditTextBlock { page: 0, block: 0, text: "under lined words".into(), style }).unwrap();
+    rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 3, text: "OTHER".into() }).unwrap();
+    rig.settle();
+    assert!(!rig.broken, "{}", rig.why);
+    assert_eq!(page_decos(&rig.peers[0]).len(), 1);
+    assert_eq!(page_decos(&rig.peers[0]), page_decos(&rig.peers[1]));
+    assert_eq!(page_look(&rig.peers[0]), page_look(&rig.peers[1]));
+    assert!(page_text(&rig.peers[1]).contains(&"OTHER".to_string()), "{:?}", page_text(&rig.peers[1]));
+    // The other side underlines too, then the first takes its own back.
+    let style = crate::BlockStyle { underline: Some(true), ..Default::default() };
+    let last = pdfcraft_edit::text_blocks(&rig.peers[1].s.docs.iter().find(|d| d.id == i1).unwrap().editor.as_ref().unwrap().cos, 0).unwrap().len() - 1;
+    rig.peers[1].s.apply(i1, Edit::EditTextBlock { page: 0, block: last, text: "second under".into(), style }).unwrap();
+    rig.settle();
+    assert!(!rig.broken, "{}", rig.why);
+    assert_eq!(page_decos(&rig.peers[0]).len(), 2);
+    assert_eq!(page_decos(&rig.peers[0]), page_decos(&rig.peers[1]));
+    rig.peers[0].s.undo(i0).unwrap();
+    rig.settle();
+    assert!(!rig.broken, "{}", rig.why);
+    assert_eq!(page_decos(&rig.peers[1]).len(), 1, "{:?}", page_decos(&rig.peers[1]));
+    assert_eq!(page_decos(&rig.peers[0]), page_decos(&rig.peers[1]));
+    assert_eq!(page_look(&rig.peers[0]), page_look(&rig.peers[1]));
+}
+
 /// A line of a run that a multi-paragraph write made is edited by one side while another side edits another line of
 /// the same run: both edits stay and every side draws the same page, with no reset.
 #[test]
@@ -9557,10 +9596,12 @@ fn items_round(steps: &[Step]) -> Option<String> {
     if rig.broken {
         return Some(format!("reset: {}", rig.why.chars().take(700).collect::<String>()));
     }
-    let (items, look) = (items_of(&rig.peers[0]), page_look(&rig.peers[0]));
+    let (items, look, decos) = (items_of(&rig.peers[0]), page_look(&rig.peers[0]), page_decos(&rig.peers[0]));
     (1..3).find_map(|k| {
-        let (i, l) = (items_of(&rig.peers[k]), page_look(&rig.peers[k]));
-        (i != items || !same_looks(&l, &look)).then(|| format!("editor {k} differs:\n items {items:?}\n vs    {i:?}\n page {look:?}\n vs   {l:?}"))
+        let (i, l, d) = (items_of(&rig.peers[k]), page_look(&rig.peers[k]), page_decos(&rig.peers[k]));
+        (i != items || !same_looks(&l, &look) || d != decos).then(|| {
+            format!("editor {k} differs:\n items {items:?}\n vs    {i:?}\n page {look:?}\n vs   {l:?}\n decos {decos:?}\n vs    {d:?}")
+        })
     })
 }
 
@@ -9614,9 +9655,10 @@ fn sync_items_and_styles_converge_under_random_concurrent_edits() {
                         continue;
                     }
                     let block = own[rnd(own.len() as u64) as usize];
-                    let style = match rnd(3) {
+                    let style = match rnd(4) {
                         0 => BlockStyle { family: Some((FontFamily::Times, rnd(2) == 0, false)), size: Some(10.0 + rnd(8) as f64), ..Default::default() },
                         1 => BlockStyle { color: Some([0.1 * rnd(10) as f64, 0.2, 0.3]), align: Some(TextAlign::Center), ..Default::default() },
+                        2 => BlockStyle { underline: Some(true), color: Some([0.1 * rnd(10) as f64, 0.0, 0.0]), ..Default::default() },
                         _ => BlockStyle { char_spacing: Some(rnd(3) as f64), ..Default::default() },
                     };
                     let text = (0..1 + rnd(8)).map(|k| format!("s{}x{k}", rnd(9))).collect::<Vec<_>>().join(" ");

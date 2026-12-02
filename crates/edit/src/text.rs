@@ -643,7 +643,7 @@ struct Ts {
     gfx: Vec<Op>,
 }
 
-fn content_streams(doc: &Document, page: &Dict) -> Vec<(Object, Vec<u8>)> {
+pub(crate) fn content_streams(doc: &Document, page: &Dict) -> Vec<(Object, Vec<u8>)> {
     let list: Vec<Object> = match page.get(b"Contents") {
         None => Vec::new(),
         Some(c) => match &*doc.resolve(c) {
@@ -684,7 +684,21 @@ pub fn contents_shape(doc: &Document, contents: &Object) -> Vec<u8> {
         pdfcraft_content::write_op(op, &mut kept);
     };
     let mut clip = false;
+    // Inside a decoration (see [`crate::deco`]): how deep, counting its own `BMC`.
+    let mut deco = 0usize;
     for op in pieces.parse().ops {
+        if deco > 0 {
+            match op.op.as_slice() {
+                b"BMC" | b"BDC" => deco += 1,
+                b"EMC" => deco -= 1,
+                _ => {}
+            }
+            continue;
+        }
+        if crate::deco::opens(&op) {
+            deco = 1;
+            continue;
+        }
         match op.op.as_slice() {
             b"q" => stack.push(ctm),
             b"Q" => ctm = stack.pop().unwrap_or(ctm),
@@ -2687,6 +2701,8 @@ fn rewrite_block_from(
                 _ => Op::new("SCN", f.operands.clone()),
             })
             .collect();
+        // Marked as a decoration, which shared editing follows on its own (see `crate::deco`).
+        block_ops.push(Op::new("BMC", vec![Object::name(std::str::from_utf8(crate::deco::TAG).unwrap_or_default())]));
         block_ops.push(Op::new("q", vec![]));
         block_ops.push(Op::new("cm", tm.iter().map(|v| n(*v)).collect()));
         block_ops.extend(colour);
@@ -2697,6 +2713,7 @@ fn rewrite_block_from(
         }
         block_ops.push(Op::new("S", vec![]));
         block_ops.push(Op::new("Q", vec![]));
+        block_ops.push(Op::new("EMC", vec![]));
     }
     block_ops.push(Op::new("Q", vec![]));
     // The paragraph's operators go, and so does another drawing on the same baseline (a fake-bold

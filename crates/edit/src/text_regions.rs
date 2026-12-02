@@ -825,11 +825,16 @@ pub(super) fn rewrite_styled_block(
                 let underline_size = size_of(source, item.1) * source.origin.k;
                 let (x0, y0) = back.apply(x - o.ctm[4], baseline - o.ctm[5] - underline_size * 0.12);
                 let (x1, y1) = back.apply(x + segment_width - o.ctm[4], baseline - o.ctm[5] - underline_size * 0.12);
+                // A decoration of its own (see `crate::deco`), its colour and width kept inside it.
+                block_ops.push(Op::new("BMC", vec![Object::name(std::str::from_utf8(crate::deco::TAG).unwrap_or_default())]));
+                block_ops.push(Op::new("q", vec![]));
                 block_ops.push(Op::new("RG", vec![n(r), n(g), n(b)]));
                 block_ops.push(Op::new("w", vec![n(underline_size * 0.06 / o.ctm[2].hypot(o.ctm[3]).max(1e-6))]));
                 block_ops.push(Op::new("m", vec![n(x0), n(y0)]));
                 block_ops.push(Op::new("l", vec![n(x1), n(y1)]));
                 block_ops.push(Op::new("S", vec![]));
+                block_ops.push(Op::new("Q", vec![]));
+                block_ops.push(Op::new("EMC", vec![]));
             }
             x += segment_width;
             pos = end;

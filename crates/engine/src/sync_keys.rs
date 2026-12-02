@@ -356,6 +356,7 @@ impl Session {
             &items,
             &mut crate::sync_items::Pictures { blobs: &mut blobs, made: &mut item_blobs },
         ));
+        last.extend(crate::sync_deco::read(&editor.cos, &base_ids));
         doc.keysync = Some(KeySync {
             last,
             seen: doc.generation,
@@ -505,6 +506,7 @@ impl Session {
             &st.items,
             &mut crate::sync_items::Pictures { blobs: &mut st.blobs, made: &mut st.item_blobs },
         ));
+        now.extend(crate::sync_deco::read(&editor.cos, &st.base_ids));
         let mut out: Vec<SyncReg> = now
             .iter()
             .filter(|(k, v)| st.last.get(*k) != Some(v))
@@ -603,7 +605,10 @@ impl Session {
                 }
                 continue;
             }
-            if op.key.starts_with(crate::sync_annots::PREFIX) || op.key.starts_with(crate::sync_items::PREFIX) {
+            if op.key.starts_with(crate::sync_annots::PREFIX)
+                || op.key.starts_with(crate::sync_items::PREFIX)
+                || op.key.starts_with(crate::sync_deco::PREFIX)
+            {
                 continue; // applied below, together
             }
             let Some(name) = op.key.strip_prefix(FIELD) else { continue };
@@ -650,6 +655,24 @@ impl Session {
                 let _ = crate::sync_items::apply(cos, &base, &st.items, &st.blobs, &items);
             }
         }
+        // Decorations (an underline), in every state too.
+        let decos: Vec<(&str, Option<&str>)> = ops
+            .iter()
+            .filter(|o| o.key.starts_with(crate::sync_deco::PREFIX))
+            .map(|o| (o.key.as_str(), o.value.as_ref().and_then(|v| v.as_str())))
+            .collect();
+        let decos_done = !decos.is_empty();
+        if decos_done && let Some(st) = doc.keysync.as_mut() {
+            match crate::sync_deco::apply(&mut editor.cos, &base, &decos) {
+                Ok(n) => applied += n,
+                Err(e) => {
+                    st.desync.get_or_insert(e);
+                }
+            }
+            for cos in editor.undo.iter_mut().map(|s| &mut s.1).chain(editor.redo.iter_mut().map(|s| &mut s.1)) {
+                let _ = crate::sync_deco::apply(cos, &base, &decos);
+            }
+        }
         // What the document now holds for these keys is the baseline: a value that does not round-trip
         // exactly, or a key the document has no place for, must not come back as the user's own change.
         if !own {
@@ -661,6 +684,7 @@ impl Session {
                     &st.items,
                     &mut crate::sync_items::Pictures { blobs: &mut st.blobs, made: &mut st.item_blobs },
                 ));
+                after.extend(crate::sync_deco::read(&editor.cos, &base));
                 for op in &ops {
                     match (after.get(&op.key), &op.value) {
                         (Some(v), _) => st.last.insert(op.key.clone(), v.clone()),
@@ -682,7 +706,7 @@ impl Session {
         {
             st.seen = doc.generation;
         }
-        if let Err(e) = Session::refresh_scoped(doc, if notes_done || items_done { Scope::Full } else { Scope::Form }) {
+        if let Err(e) = Session::refresh_scoped(doc, if notes_done || items_done || decos_done { Scope::Full } else { Scope::Form }) {
             Session::show_released(doc);
             return Err(e);
         }

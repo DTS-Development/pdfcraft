@@ -2429,6 +2429,51 @@ fn justify_underline_and_spacing() {
     assert!(((w2[2] - w2[0]) - (w0[2] - w0[0]) / 2.0).abs() < 1.0, "{w0:?} → {w2:?}");
 }
 
+/// An underline is a decoration of its own (`/PCDeco`): it is not part of what the page draws besides its text, drawn on
+/// another copy of the page in a stream of its own it reads back the same, and removing it takes it away. Both ways of
+/// writing one (a whole paragraph, a styled range) mark it.
+#[test]
+fn an_underline_is_a_decoration_that_reads_the_same_drawn_elsewhere() {
+    let shape = |d: &Document| {
+        let p = pdfcraft_model::pages(d).remove(0);
+        text::contents_shape(d, p.dict.get(b"Contents").unwrap())
+    };
+    let src = "BT /F1 10 Tf 12 TL 100 700 Td (One two three) Tj T* (four five) Tj ET";
+    let mut doc = text_page(src);
+    let before = shape(&doc);
+    text::rewrite_block(&mut doc, 0, 0, None, &BlockStyle { underline: Some(true), ..Default::default() }).unwrap();
+    let found = decos(&doc, 0);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(shape(&doc), before, "the underline is not a change of what the page draws");
+    let mut other = text_page(src);
+    add_deco(&mut other, 0, &found[0]).unwrap();
+    assert_eq!(decos(&other, 0), found);
+    assert_eq!(decos(&reopen(&other), 0), found);
+    remove_decos(&mut doc, 0, &[0]).unwrap();
+    assert!(decos(&doc, 0).is_empty());
+    assert_eq!(decos(&reopen(&doc), 0), Vec::<Deco>::new());
+    // A styled range underlined.
+    let mut doc = mixed_region_page();
+    let block = text::text_blocks(&doc, 0).unwrap()[1].clone();
+    let a = block.editor_text.find("Plain").unwrap();
+    let range = RangeStyle {
+        range: a..a + 5,
+        family: None,
+        resource: None,
+        size: None,
+        color: Some([0.8, 0.1, 0.2]),
+        underline: Some(true),
+        char_spacing: None,
+        scale: None,
+    };
+    text::rewrite_block(&mut doc, 0, 1, None, &BlockStyle { ranges: vec![range], ..Default::default() }).unwrap();
+    let found = decos(&doc, 0);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let mut other = mixed_region_page();
+    add_deco(&mut other, 0, &found[0]).unwrap();
+    assert_eq!(decos(&other, 0), found);
+}
+
 #[test]
 fn a_line_drawn_twice_is_replaced_everywhere() {
     // Fake bold: a line drawn twice at the same spot (each copy its own text object). The two
