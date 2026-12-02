@@ -320,6 +320,11 @@ mod tests {
         if CRAFT_FONTS.iter().any(|f| f.family == "BIZ UDPGothic") {
             assert_eq!(ui.first().map(|f| f.family), Some("BIZ UDPGothic"));
         }
-        assert_eq!(document_japanese_font().map(|f| f.family), Some("Shippori Mincho"));
+        // A font folder without Japanese faces (the PPM build's Korean one) has no Japanese document font to expect.
+        if SHIPPORI_MINCHO.is_some() {
+            assert_eq!(document_japanese_font().map(|f| f.family), Some("Shippori Mincho"));
+        } else {
+            eprintln!("craft-fonts without Shippori Mincho: no Japanese document font expected");
+        }
     }
 }
