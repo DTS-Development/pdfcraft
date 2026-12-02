@@ -2589,3 +2589,4 @@ animation effects	Off	Desactivados
 	Simultaneous editing is catching up with the server.	La edición simultánea se está poniendo al día con el servidor.
 	Simultaneous editing stopped: {why}. Reopen the document.	La edición simultánea se detuvo: {why}. Vuelve a abrir el documento.
 	Changing the whole document for everyone…	Cambiando el documento completo para todos…
+	Can't undo or redo this right now: {why}	No se puede deshacer ni rehacer ahora mismo: {why}

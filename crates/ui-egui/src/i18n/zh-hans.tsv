@@ -2413,3 +2413,4 @@ animation effects	Off	关
 	Simultaneous editing is catching up with the server.	正在与服务器重新同步协同编辑。
 	Simultaneous editing stopped: {why}. Reopen the document.	协同编辑已停止：{why}。请重新打开文档。
 	Changing the whole document for everyone…	正在为所有人更改整个文档…
+	Can't undo or redo this right now: {why}	现在无法撤销或重做：{why}

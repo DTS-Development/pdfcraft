@@ -8067,7 +8067,7 @@ impl Rig {
         }
         let p = &mut self.peers[who];
         let ops = p.s.take_sync_ops(p.id);
-        if let Some(why) = p.s.sync_take_gap(p.id) {
+        if let Some(why) = p.s.sync_take_gap(p.id).or_else(|| p.s.sync_take_rewrite(p.id)) {
             self.why = why;
             self.broken = true;
             return;
@@ -9225,16 +9225,22 @@ fn a_change_of_what_a_page_draws_besides_its_text_is_a_gap_and_a_text_edit_is_no
     let ops = s.take_sync_ops(id);
     assert!(s.sync_take_gap(id).is_none(), "a moved picture of the page is told as a step: {ops:?}");
     assert!(ops.iter().any(|o| matches!(o, SyncOp::Reg(r) if r.key.starts_with("obj:"))), "{ops:?}");
-    // Deleted, it is told; brought back by undo, the others have no place for it: a gap, once.
+    // Deleted, it is told; brought back by undo, the others have no place for it: the undo rewrites the document.
     s.apply(id, Edit::EditPageImage { page: 0, index: 0, change: ImageEdit::Delete }).unwrap();
     let ops = s.take_sync_ops(id);
     assert!(s.sync_take_gap(id).is_none(), "{ops:?}");
+    assert!(s.sync_take_rewrite(id).is_none(), "the delete itself is a step");
     assert!(ops.iter().any(|o| matches!(o, SyncOp::Reg(r) if r.key.ends_with(":gone"))), "{ops:?}");
+    // Not while something is unconfirmed.
+    s.sync_hold(id, SyncHold::Rewrites("unconfirmed".into()));
+    assert!(matches!(s.undo(id), Err(EditError::Invalid(w)) if w == "unconfirmed"));
+    assert_eq!(s.get(id).unwrap().page_images(0).len(), 0, "the undo did not happen");
+    s.sync_hold(id, SyncHold::Nothing);
     s.undo(id).unwrap();
-    let _ = s.take_sync_ops(id);
-    let why = s.sync_take_gap(id).expect("a picture that came back cannot be told as steps");
-    assert!(why.contains("page 1"), "{why}");
-    assert!(s.sync_take_gap(id).is_none(), "once");
+    assert!(s.take_sync_ops(id).is_empty());
+    assert!(s.sync_take_gap(id).is_none());
+    let why = s.sync_take_rewrite(id).expect("a picture that came back goes as a rewrite");
+    assert!(why.ends_with(HISTORY_REWRITE), "{why}");
 }
 
 /// The decorations of page 1 (an underline), as their values in order.
@@ -9263,7 +9269,12 @@ fn picture_fixture() -> Vec<u8> {
 /// draws, in order.
 fn page_pictures(p: &Peer) -> Vec<(Vec<f64>, String)> {
     let d = p.s.docs.iter().find(|d| d.id == p.id).unwrap();
-    let cos = &d.editor.as_ref().unwrap().cos;
+    Peer::pictures_of(&d.editor.as_ref().unwrap().cos)
+}
+
+impl Peer {
+    /// Page 1's own pictures in `cos` (see [`page_pictures`]).
+    fn pictures_of(cos: &pdfcraft_cos::Document) -> Vec<(Vec<f64>, String)> {
     pdfcraft_edit::own_images(cos, 0)
         .unwrap()
         .into_iter()
@@ -9274,6 +9285,7 @@ fn page_pictures(p: &Peer) -> Vec<(Vec<f64>, String)> {
             (at.into_iter().map(|v| (v * 1e6).round() / 1e6).collect(), what[..12.min(what.len())].to_string())
         })
         .collect()
+    }
 }
 
 /// Two pages' pictures are the same: the same ones, placed within a thousandth of a point.
@@ -9328,12 +9340,50 @@ fn page_pictures_reach_everyone_as_registers_of_their_own() {
         s.get(id).unwrap().keysync.as_ref().unwrap().last.keys().filter(|k| k.starts_with("obj:")).cloned().collect()
     };
     assert_eq!(names(&late, l), names(&rig.peers[1].s, b));
-    // Undo of the delete brings a picture back that the others have no place for: a gap (the room's copy is opened again).
+    // Undo of the delete brings a picture back that the others have no place for: a rewrite of the whole document.
     rig.peers[0].s.undo(a).unwrap();
     rig.peers[0].s.undo(a).unwrap();
     let _ = rig.peers[0].s.take_sync_ops(a);
-    let why = rig.peers[0].s.sync_take_gap(a).expect("a picture that came back is a gap");
-    assert!(why.contains("page 1"), "{why}");
+    assert!(rig.peers[0].s.sync_take_gap(a).is_none());
+    assert!(rig.peers[0].s.sync_take_rewrite(a).is_some_and(|w| w.ends_with(HISTORY_REWRITE)));
+}
+
+/// Undo of a replace on one side reaches someone who opened the room's copy after the replace (that copy no longer has
+/// the old picture): the old picture goes with its blob.
+#[test]
+fn undo_of_a_replaced_picture_reaches_whoever_opened_a_later_copy() {
+    let mut rig = Rig::new(1, &picture_fixture());
+    let a = rig.peers[0].id;
+    rig.peers[0].s.apply(a, Edit::EditPageImage { page: 0, index: 2, change: ImageEdit::Replace { name: "q.png".into(), bytes: quadrant_png() } }).unwrap();
+    rig.settle();
+    assert!(!rig.broken, "{}", rig.why);
+    // Someone opens the room's copy as it is now, with its meta.
+    let meta = rig.peers[0].s.sync_meta(a);
+    let copy = rig.peers[0].s.sync_save_bytes(a).unwrap();
+    let mut late = Session::new().with_clock(|| 1_700_000_000);
+    let l = late.open("p.pdf", None, copy, None).unwrap();
+    late.sync_keys_open(l, meta.as_deref()).unwrap();
+    let late_pics = |s: &Session| {
+        let d = s.docs.iter().find(|d| d.id == l).unwrap();
+        Peer::pictures_of(&d.editor.as_ref().unwrap().cos)
+    };
+    assert!(same_pictures(&late_pics(&late), &page_pictures(&rig.peers[0])));
+    // a undoes the replace: the old picture comes to the late one too.
+    rig.peers[0].s.undo(a).unwrap();
+    let ops = rig.peers[0].s.take_sync_ops(a);
+    assert!(rig.peers[0].s.sync_take_gap(a).is_none());
+    for (h, b) in rig.peers[0].s.take_sync_blobs(a) {
+        rig.blobs.insert(h, b);
+    }
+    let missing = late.sync_missing_blobs(l, &ops);
+    assert!(!missing.is_empty(), "the old picture goes with its blob: {ops:?}");
+    for h in missing {
+        late.sync_blob_put(l, &h, rig.blobs[&h].as_ref().clone()).unwrap();
+    }
+    late.sync_apply(l, &ops).unwrap();
+    assert!(late.docs.iter().find(|d| d.id == l).unwrap().keysync.as_ref().unwrap().desync.is_none());
+    assert!(same_pictures(&late_pics(&late), &page_pictures(&rig.peers[0])));
+    assert_eq!(page_pictures(&rig.peers[0])[2], page_pictures(&Rig::new(1, &picture_fixture()).peers[0])[2], "the old picture again");
 }
 
 /// A picture deleted on one side and moved on the other at the same time ends the same everywhere, either order.
@@ -10102,4 +10152,44 @@ fn a_held_back_rewrite_is_refused_and_other_edits_go_through() {
     assert!(matches!(s.apply(id, Edit::RotatePages { pages: vec![1], degrees: 90 }), Err(EditError::Invalid(w)) if w == "rewriting"));
     s.sync_hold(id, SyncHold::Nothing);
     s.undo(id).unwrap();
+}
+
+#[test]
+fn a_whole_document_edit_that_takes_annotations_away_deletes_them_in_the_database() {
+    use pdfcraft_annot::{NewAnnotation, Shape, Style};
+    let open_as = |actor: &str| {
+        let mut s = Session::new().with_clock(|| 1_700_000_000);
+        s.set_open_ownership(Ownership { actor: Some(actor.into()), annot_sync: true, ..Default::default() });
+        let id = s.open("p.pdf", None, Arc::new(fixture(1)), None).unwrap();
+        s.sync_keys_start(id).unwrap();
+        (s, id)
+    };
+    let add = |s: &mut Session, id: DocId, x: f64| {
+        let shape = Shape::Rectangle { rect: [x, 20.0, x + 30.0, 60.0] };
+        s.apply(id, Edit::AddAnnotation(NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: String::new(), author: "A".into() }))
+            .unwrap();
+        s.take_annot_changes(id).unwrap()
+    };
+    // a is the same user in another tab: what a made comes to b from the database, as someone else's would.
+    let (mut a, ia) = open_as("u2");
+    let (mut b, ib) = open_as("u2");
+    let (mut c, ic) = open_as("u3");
+    let theirs = add(&mut a, ia, 20.0);
+    let remote = |author: &str| theirs.upserts.iter().map(|u| RemoteAnnot { annot_id: u.annot_id.clone(), author_id: author.into(), xfdf: u.xfdf.clone() }).collect();
+    b.annots_apply(ib, remote("u2"), vec![]).unwrap();
+    c.annots_apply(ic, remote("u2"), vec![]).unwrap();
+    // As alone: another user's comment keeps an edit of the whole document from taking it away.
+    assert!(c.apply(ic, Edit::Sanitize).is_err());
+    assert!(c.take_annot_changes(ic).is_none_or(|ch| ch.deletes.is_empty()));
+    let mine = add(&mut b, ib, 100.0);
+    let mut all: Vec<String> = theirs.upserts.iter().chain(&mine.upserts).map(|u| u.annot_id.clone()).collect();
+    all.sort();
+    // Sanitizing takes every annotation away, the ones that came from the database too: the database loses them all, as when b does it alone.
+    b.apply(ib, Edit::Sanitize).unwrap();
+    assert_eq!(b.get(ib).unwrap().info.annotations.len(), 0);
+    let gone = b.take_annot_changes(ib).expect("the removals go to the database");
+    let mut deleted = gone.deletes.clone();
+    deleted.sort();
+    assert_eq!(deleted, all);
+    assert!(gone.upserts.is_empty());
 }

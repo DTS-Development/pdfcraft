@@ -2726,3 +2726,4 @@ certificate	Version	الإصدار
 	Simultaneous editing is catching up with the server.	يُعاد ضبط التحرير المتزامن مع الخادم.
 	Simultaneous editing stopped: {why}. Reopen the document.	توقف التحرير المتزامن: {why}. أعد فتح المستند.
 	Changing the whole document for everyone…	يجري تغيير المستند بأكمله للجميع…
+	Can't undo or redo this right now: {why}	لا يمكن التراجع عن هذا أو إعادته الآن: {why}

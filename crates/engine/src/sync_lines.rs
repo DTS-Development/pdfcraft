@@ -823,7 +823,7 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
         {
             st.seen = doc.generation;
         }
-        if let Err(e) = crate::Session::refresh_scoped(doc, crate::Scope::Full) {
+        if let Err(e) = crate::Session::sync_refresh(doc, crate::Scope::Full) {
             crate::Session::show_released(doc);
             return Err(e);
         }

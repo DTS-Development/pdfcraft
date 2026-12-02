@@ -2738,3 +2738,4 @@ compare viewer	Couldn't build the overlay.	Không thể tạo bản chồng lớ
 	Simultaneous editing is catching up with the server.	Chỉnh sửa đồng thời đang đồng bộ lại với máy chủ.
 	Simultaneous editing stopped: {why}. Reopen the document.	Chỉnh sửa đồng thời đã dừng: {why}. Hãy mở lại tài liệu.
 	Changing the whole document for everyone…	Đang thay đổi toàn bộ tài liệu cho mọi người…
+	Can't undo or redo this right now: {why}	Hiện không thể hoàn tác hoặc làm lại: {why}

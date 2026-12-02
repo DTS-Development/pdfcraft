@@ -2471,3 +2471,4 @@ animation effects	Off	Вимкнено
 	Simultaneous editing is catching up with the server.	Спільне редагування синхронізується із сервером.
 	Simultaneous editing stopped: {why}. Reopen the document.	Спільне редагування зупинено: {why}. Відкрийте документ знову.
 	Changing the whole document for everyone…	Увесь документ змінюється для всіх…
+	Can't undo or redo this right now: {why}	Зараз не можна скасувати чи повторити: {why}

@@ -2399,3 +2399,4 @@ animation effects	Off	關
 	Simultaneous editing is catching up with the server.	正在與伺服器重新同步共同編輯。
 	Simultaneous editing stopped: {why}. Reopen the document.	共同編輯已停止：{why}。請重新開啟文件。
 	Changing the whole document for everyone…	正在為所有人變更整份文件…
+	Can't undo or redo this right now: {why}	現在無法復原或重做：{why}

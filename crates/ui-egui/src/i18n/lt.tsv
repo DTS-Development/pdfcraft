@@ -2736,3 +2736,4 @@ compare viewer	Couldn't build the overlay.	Nepavyko sukurti sutapdinimo.
 	Simultaneous editing is catching up with the server.	Bendras redagavimas iš naujo derinamas su serveriu.
 	Simultaneous editing stopped: {why}. Reopen the document.	Bendras redagavimas sustojo: {why}. Atidarykite dokumentą iš naujo.
 	Changing the whole document for everyone…	Visas dokumentas keičiamas visiems…
+	Can't undo or redo this right now: {why}	Dabar negalima atšaukti ar pakartoti: {why}

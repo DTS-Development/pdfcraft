@@ -2661,3 +2661,4 @@ certificate	SHA-256 digest	Impronta SHA-256
 	Simultaneous editing is catching up with the server.	La modifica simultanea si sta riallineando con il server.
 	Simultaneous editing stopped: {why}. Reopen the document.	La modifica simultanea si è interrotta: {why}. Riapri il documento.
 	Changing the whole document for everyone…	Modifica dell’intero documento per tutti…
+	Can't undo or redo this right now: {why}	Impossibile annullare o ripetere in questo momento: {why}

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use craft_collab_ot::client::{Entry, SyncClient};
-use pdfcraft_engine::{DocId, SyncHold, SyncOp};
+use pdfcraft_engine::{DocId, Session, SyncHold, SyncOp};
 use serde_json::{Value, json};
 
 use crate::PdfCraftApp;
@@ -47,8 +47,22 @@ struct Reset {
     meta: Option<String>,
 }
 
+/// The document as the server has confirmed it: the same file, opened again beside the one shown, taking every
+/// change in the server's order (this side's once confirmed) and nothing else. The room's saved copy is made from it,
+/// so a save never waits for this side's edits to be confirmed.
+struct Mirror {
+    session: Session,
+    id: DocId,
+}
+
 #[derive(Default)]
 pub(crate) struct HostSync {
+    /// `None` until the sync state comes, or when it could not be kept (see [`PdfCraftApp::sync_snapshot`]).
+    mirror: Option<Mirror>,
+    /// The revision a bundle was last refused as stale at: a second refusal there resyncs.
+    stale_at: Option<u64>,
+    /// The rewrite waiting or on its way is an undo or redo (of a step the others cannot be told as steps).
+    rewrite_history: bool,
     /// The open document takes part in simultaneous editing.
     on: bool,
     /// The document the sync state belongs to.
@@ -203,7 +217,10 @@ impl PdfCraftApp {
                 // This side's copy is the rewritten one: open the room's again. Its notice goes first, so the user is
                 // left with why their change was cancelled.
                 self.sync_resync(&format!("the rewrite was refused ({reason})"));
-                if reason == "stale-rewrite" {
+                if self.sync.rewrite_history {
+                    // The room's copy comes back without the undo or redo: the step is not taken.
+                    self.notify_fmt("Can't undo or redo this right now: {why}", &[("why", reason)]);
+                } else if reason == "stale-rewrite" {
                     self.notify_tr("Someone else changed the whole document first: your change to the whole document was cancelled.");
                 } else {
                     self.notify_fmt("The change to the whole document was not taken: {why}.", &[("why", reason)]);
@@ -244,6 +261,8 @@ impl PdfCraftApp {
         s.rewrite_wanted = None;
         s.resyncing = false;
         s.asked.clear();
+        s.stale_at = None;
+        s.mirror = None;
         let reload = s.reset_pending.is_some();
         s.on = sync || reload;
         s.doc = if s.on { active } else { None };
@@ -276,6 +295,8 @@ impl PdfCraftApp {
             c.welcome_floor(f);
         }
         self.sync.ready = true;
+        self.sync.stale_at = None;
+        self.sync.mirror = self.sync_mirror_open(doc, r.meta.as_deref());
         self.sync_ask_lease();
         if !dropped.is_empty() {
             // The content of pages this side made goes in again before its edits do.
@@ -290,6 +311,41 @@ impl PdfCraftApp {
                 self.notify_tr("Some of your changes the server had not confirmed could not be kept.");
             }
             self.sync_doc_changed(doc);
+        }
+    }
+
+    /// Open the confirmed copy (see [`Mirror`]) from the file the shown document was just opened with, before any of
+    /// this side's edits are laid on it.
+    fn sync_mirror_open(&self, doc: DocId, meta: Option<&str>) -> Option<Mirror> {
+        let d = self.session.get(doc)?;
+        let mut session = Session::new();
+        let made = session.open(&d.name, None, d.bytes.clone(), d.password.as_deref()).map_err(|e| e.to_string()).and_then(|id| {
+            session.sync_keys_open(id, meta).map_err(|e| e.to_string())?;
+            session.sync_mirror(id);
+            Ok(id)
+        });
+        match made {
+            Ok(id) => Some(Mirror { session, id }),
+            Err(e) => {
+                log::warn!("sync: the confirmed copy could not be opened: {e}");
+                None
+            }
+        }
+    }
+
+    /// Put a change the server ordered in the confirmed copy. A copy that cannot take it is dropped (saves then wait
+    /// for nothing to be unconfirmed) until the next reset opens a new one.
+    fn sync_mirror_apply(&mut self, doc: DocId, ops: &[SyncOp]) {
+        let Some(m) = self.sync.mirror.as_mut() else { return };
+        for hash in m.session.sync_missing_blobs(m.id, ops) {
+            if let Some(bytes) = self.session.sync_blob(doc, &hash) {
+                let _ = m.session.sync_blob_put(m.id, &hash, bytes.as_ref().clone());
+            }
+        }
+        let _ = m.session.take_sync_ops(m.id);
+        if let Err(e) = m.session.sync_apply(m.id, ops) {
+            log::warn!("sync: the confirmed copy fell out of step: {e}");
+            self.sync.mirror = None;
         }
     }
 
@@ -347,6 +403,9 @@ impl PdfCraftApp {
                     break;
                 }
             };
+            if !got.old {
+                self.sync_mirror_apply(doc, &got.confirmed);
+            }
             if got.local.is_empty() {
                 continue;
             }
@@ -380,15 +439,22 @@ impl PdfCraftApp {
         }
     }
 
-    /// My bundle was refused as `stale` (based on a revision too far back for the server). The pinned client cannot
-    /// send it again from the revision the page has now (no `requeue` at this revision of craft-collab-ot): the page
-    /// opens the room's copy again and lays its edits on it. A refusal naming a bundle no longer in flight is ignored.
+    /// My bundle was refused as `stale` (based on a revision too far back for the server): it goes out again from the
+    /// revision the page has now. Refused again at the same revision, the page catches up with the server instead. A
+    /// refusal naming a bundle no longer in flight is ignored.
     fn sync_on_stale(&mut self, seq: Option<u64>) {
-        let Some(out) = self.sync.client.as_ref().and_then(SyncClient::resend).map(|b| b.seq) else { return };
+        let Some(c) = self.sync.client.as_mut() else { return };
+        let Some(out) = c.resend().map(|b| b.seq) else { return };
         if seq.is_some_and(|s| s != out) {
             return;
         }
-        self.sync_resync("the server refused a change as stale");
+        let at = c.rev();
+        if self.sync.stale_at == Some(at) {
+            self.sync.stale_at = None;
+            return self.sync_resync("the server refused a change as stale twice at the same revision");
+        }
+        self.sync.stale_at = Some(at);
+        c.requeue();
     }
 
     fn sync_ids(&mut self, m: &Value) {
@@ -461,26 +527,34 @@ impl PdfCraftApp {
     }
 
     /// The bytes of the room's saved copy, the revision they hold and their meta, for a save the host asked for
-    /// (`request-bytes` `save`). `Err("unconfirmed")` while this side has edits the server has not confirmed (the
-    /// server asks again later); `None` when the document does not take part.
+    /// (`request-bytes` `save`): made from the confirmed copy, so this side's unconfirmed edits stay out and the save
+    /// never waits for them. The annotations the host's database keeps stay out too. `None` when the document does not
+    /// take part.
     pub(crate) fn sync_snapshot(&mut self, doc: DocId) -> Option<Result<Snapshot, String>> {
         if self.sync_doc() != Some(doc) {
             return None;
         }
-        if !self.sync.ready || self.sync.rewriting || self.sync.rewrite_wanted.is_some() {
-            return Some(Err("unconfirmed".into()));
-        }
-        if !self.sync_starved() {
-            self.sync_take_local();
-        }
-        let client = self.sync.client.as_ref()?;
-        if client.has_pending() || self.sync_starved() {
-            return Some(Err("unconfirmed".into()));
-        }
-        let rev = client.rev();
-        let meta = self.sync_meta_value(doc);
-        let made = self.session.sync_save_bytes(doc).map_err(|e| e.to_string());
-        Some(made.map(|bytes| {
+        let rev = self.sync.client.as_ref().map(SyncClient::rev);
+        let names = self.session.sync_shared_names(doc);
+        let made = match (self.sync.mirror.as_mut(), rev) {
+            (Some(m), Some(rev)) => {
+                let meta = m.session.sync_meta(m.id).and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
+                m.session.sync_save_bytes_without(m.id, &names).map(|bytes| (bytes, rev, meta)).map_err(|e| e.to_string())
+            }
+            // No confirmed copy (it could not be kept): the shown document is one only with nothing unconfirmed.
+            _ => {
+                if !self.sync_starved() {
+                    self.sync_take_local();
+                }
+                let pending = self.sync.client.as_ref().is_none_or(SyncClient::has_pending);
+                if pending || !self.sync.ready || self.sync.rewriting || self.sync.rewrite_wanted.is_some() || self.sync_starved() {
+                    return Some(Err("unconfirmed".into()));
+                }
+                let meta = self.sync_meta_value(doc);
+                self.session.sync_save_bytes(doc).map(|bytes| (bytes, rev.unwrap_or(0), meta)).map_err(|e| e.to_string())
+            }
+        };
+        Some(made.map(|(bytes, rev, meta)| {
             self.post_sync(&json!({ "type": "pdfcraft:collab-meta", "meta": meta }), None);
             (bytes, rev, meta)
         }))
@@ -515,6 +589,7 @@ impl PdfCraftApp {
             return;
         }
         if let Some(why) = self.session.sync_take_rewrite(doc) {
+            self.sync.rewrite_history = why.ends_with(pdfcraft_engine::HISTORY_REWRITE);
             self.sync.rewrite_wanted = Some(why);
         }
         // A page's content before the change that names it.
@@ -606,6 +681,32 @@ mod tests {
         }
         let info = objects.len();
         out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R /Info {info} 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes());
+        out
+    }
+
+    /// One page that draws a picture of its own.
+    fn picture_pdf() -> Vec<u8> {
+        let content = "q 40 0 0 30 20 20 cm /Im1 Do Q";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im1 5 0 R >> >> /Contents 4 0 R >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+            "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 12 >>\nstream\nAAAAAAzzzzzz\nendstream".to_string(),
+            "<< /Title (p) >>".to_string(),
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for o in offsets {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R /Info 6 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes());
         out
     }
 
@@ -777,11 +878,93 @@ mod tests {
         assert!(!matches!(a.hold(), SyncHold::Everything(_)), "edits are no longer held for the answer");
     }
 
+    /// The pictures page 1 of `bytes` draws.
+    fn pictures_in(bytes: &Arc<Vec<u8>>) -> usize {
+        let mut s = Session::new();
+        let id = s.open("p.pdf", None, bytes.clone(), None).unwrap();
+        s.get(id).unwrap().page_images(0).len()
+    }
+
+    impl Page {
+        fn pictures(&self) -> usize {
+            self.h.state().session.get(self.doc()).unwrap().page_images(0).len()
+        }
+
+        fn toast(&self) -> String {
+            self.h.state().toast.as_ref().map(|(t, _)| t.clone()).unwrap_or_default()
+        }
+
+        /// Delete page 1's picture: the bundle sent.
+        fn delete_picture(&mut self) -> Value {
+            assert!(self.edit(Edit::EditPageImage { page: 0, index: 0, change: pdfcraft_engine::ImageEdit::Delete }));
+            let sent = self.took("collab-changed").remove(0).0;
+            assert_eq!(self.pictures(), 0);
+            sent
+        }
+
+        fn undo(&mut self) {
+            self.h.state_mut().undo();
+            self.h.run_steps(2);
+        }
+    }
+
     #[test]
-    fn a_snapshot_waits_for_confirmation_and_carries_its_revision_and_meta() {
+    fn the_undo_of_a_deleted_picture_goes_to_everyone_as_a_rewrite() {
+        let mut a = Page::joined(picture_pdf(), Ownership::default(), 0, 1000);
+        let sent = a.delete_picture();
+        a.send(json!({ "type": "pdfcraft:collab-apply", "changes": [{ "rev": 1, "baseRev": 0, "own": true, "seq": sent["seq"], "data": sent["data"] }] }));
+        a.undo();
+        assert_eq!(a.pictures(), 1, "the picture is back here");
+        assert!(a.took("collab-changed").is_empty(), "not as steps");
+        let out = a.took("collab-rewrite");
+        assert_eq!(out.len(), 1, "the whole document goes, with the picture");
+        assert_eq!(out[0].0["rev"], 1);
+        assert_eq!(pictures_in(out[0].1.as_ref().unwrap()), 1);
+        assert!(matches!(a.hold(), SyncHold::Everything(_)));
+        // Taken: the room's copy is the one sent, opened again (as for any rewrite).
+        a.send(json!({ "type": "pdfcraft:collab-rewrite-result", "ok": true }));
+        a.send(json!({ "type": "pdfcraft:collab-sync-state", "rev": 2, "reset": true, "floor": 2, "meta": {} }));
+        a.open(out[0].1.as_ref().unwrap().as_ref().clone(), Ownership::default(), true);
+        a.send(json!({ "type": "pdfcraft:collab-ids", "from": 5000, "count": LEASE }));
+        assert_eq!(a.pictures(), 1);
+        assert_eq!(a.hold(), SyncHold::Nothing);
+        assert!(a.took("collab-resync").is_empty());
+    }
+
+    #[test]
+    fn the_undo_of_a_deleted_picture_is_cancelled_when_it_cannot_go_to_everyone() {
+        let mut a = Page::joined(picture_pdf(), Ownership::default(), 0, 1000);
+        let sent = a.delete_picture();
+        // Unconfirmed: the undo is refused and the user hears why; the picture stays deleted.
+        a.undo();
+        assert_eq!(a.pictures(), 0);
+        assert!(a.took("collab-rewrite").is_empty());
+        assert!(a.toast().contains("Can't undo or redo this right now"), "{}", a.toast());
+        a.send(json!({ "type": "pdfcraft:collab-apply", "changes": [{ "rev": 1, "baseRev": 0, "own": true, "seq": sent["seq"], "data": sent["data"] }] }));
+        // Confirmed: the undo goes out, and the server refuses it (someone else rewrote first).
+        a.undo();
+        assert_eq!(a.took("collab-rewrite").len(), 1);
+        a.send(json!({ "type": "pdfcraft:collab-rewrite-result", "ok": false, "reason": "stale-rewrite" }));
+        assert!(a.toast().contains("Can't undo or redo this right now: stale-rewrite"), "{}", a.toast());
+        // The room's copy comes back without the picture: the undo is cancelled, nothing is told as a change.
+        assert_eq!(a.took("collab-resync").len(), 1);
+        a.send(json!({ "type": "pdfcraft:collab-sync-state", "rev": 3, "reset": true, "floor": 3, "meta": {} }));
+        let mut room = Session::new();
+        let r = room.open("p.pdf", None, Arc::new(picture_pdf()), None).unwrap();
+        room.apply(r, Edit::EditPageImage { page: 0, index: 0, change: pdfcraft_engine::ImageEdit::Delete }).unwrap();
+        a.open(room.save_bytes(r).unwrap().as_ref().clone(), Ownership::default(), true);
+        a.send(json!({ "type": "pdfcraft:collab-ids", "from": 5000, "count": LEASE }));
+        assert_eq!(a.pictures(), 0);
+        assert!(a.took("collab-changed").is_empty() && a.took("collab-rewrite").is_empty());
+        assert_eq!(a.hold(), SyncHold::Nothing);
+    }
+
+    #[test]
+    fn a_snapshot_holds_what_the_server_confirmed_even_with_unconfirmed_edits() {
         use crate::{BytesPurpose, BytesReply, BytesRequest};
         let replies: Rc<RefCell<Vec<BytesReply>>> = Rc::default();
         let mut a = Page::joined(pdf(2), Ownership::default(), 3, 1000);
+        let mut b = Page::joined(pdf(2), Ownership::default(), 3, 100_000);
         let sink = replies.clone();
         a.h.state_mut().host_bytes = Some(Box::new(move |r| {
             sink.borrow_mut().push(r.clone());
@@ -791,20 +974,58 @@ mod tests {
             a.h.state().bytes_inbox.lock().unwrap().push(BytesRequest { id: id.into(), purpose: BytesPurpose::Save });
             a.h.run_steps(2);
         };
+        let reply = |i: usize| -> (Vec<u16>, u64, Value) {
+            let BytesReply::Bytes { bytes, collab: Some((rev, meta)), .. } = &replies.borrow()[i] else { panic!("{:?}", replies.borrow()[i]) };
+            let mut s = Session::new();
+            let id = s.open("p.pdf", None, bytes.clone(), None).unwrap();
+            (s.get(id).unwrap().info.pages.iter().map(|p| p.rotation).collect(), *rev, meta.clone())
+        };
+        // b turns page 2; a deletes page 1 and turns (what is now) page 1 before either is confirmed.
+        assert!(b.edit(Edit::RotatePages { pages: vec![1], degrees: 90 }));
+        let from_b = b.took("collab-changed").remove(0).0;
         assert!(a.edit(Edit::DeletePages { pages: vec![0] }));
         let sent = a.took("collab-changed").remove(0).0;
+        // Unconfirmed: the copy is the room's at revision 3, without a's delete.
         ask(&mut a, "r1");
-        assert!(matches!(&replies.borrow()[0], BytesReply::Failed { reason, .. } if reason == "unconfirmed"));
-        a.send(json!({ "type": "pdfcraft:collab-apply", "changes": [{ "rev": 4, "baseRev": 3, "own": true, "seq": sent["seq"], "data": sent["data"] }] }));
+        assert_eq!(reply(0), (vec![0, 0], 3, json!({})));
+        // b's turn is ordered first: it is in the copy, a's delete still is not.
+        a.send(json!({ "type": "pdfcraft:collab-apply", "changes": [{ "rev": 4, "baseRev": 3, "seq": from_b["seq"], "data": from_b["data"] }] }));
         ask(&mut a, "r2");
-        let BytesReply::Bytes { collab: Some((rev, meta)), .. } = &replies.borrow()[1] else { panic!("{:?}", replies.borrow()[1]) };
-        assert_eq!(*rev, 4);
-        assert_eq!(meta["pages"], json!(["2"]), "the copy names its pages as the room does");
+        assert_eq!(reply(1), (vec![0, 90], 4, json!({})));
+        // a's delete is confirmed (on revision 4): the copy has it and names its pages as the room does.
+        a.send(json!({ "type": "pdfcraft:collab-apply", "changes": [{ "rev": 5, "baseRev": 3, "own": true, "seq": sent["seq"], "data": sent["data"] }] }));
+        ask(&mut a, "r3");
+        let (turns, rev, meta) = reply(2);
+        assert_eq!((turns, rev), (vec![90], 5));
+        assert_eq!(meta["pages"], json!(["2"]));
+        // The meta goes first as its own message too.
         let metas = a.took("collab-meta");
-        assert_eq!(metas.len(), 1);
-        assert_eq!(&metas[0].0["meta"], meta);
+        assert_eq!(metas.len(), 3);
+        assert_eq!(metas[2].0["meta"], meta);
         // Not this side's save: nothing is marked saved.
         assert!(a.h.state().session.get(a.doc()).unwrap().dirty);
+    }
+
+    #[test]
+    fn a_stale_bundle_goes_out_again_and_a_second_refusal_at_the_same_revision_resyncs() {
+        let mut a = Page::joined(pdf(2), Ownership::default(), 0, 1000);
+        assert!(a.edit(Edit::RotatePages { pages: vec![0], degrees: 90 }));
+        let first = a.took("collab-changed").remove(0).0;
+        // Someone else's change is ordered, then the server refuses a's bundle as stale.
+        a.send(json!({ "type": "pdfcraft:collab-apply", "changes": [{ "rev": 1, "baseRev": 0, "data": { "v": 1, "ops": [] } }] }));
+        a.send(json!({ "type": "pdfcraft:collab-reject", "seq": first["seq"], "region": "doc", "reason": "stale" }));
+        let again = a.took("collab-changed");
+        assert_eq!(again.len(), 1, "sent again");
+        assert_eq!(again[0].0["baseRev"], 1, "from the revision the page has now");
+        assert_eq!(again[0].0["data"]["ops"], first["data"]["ops"]);
+        assert_ne!(again[0].0["seq"], first["seq"]);
+        assert!(a.took("collab-resync").is_empty());
+        // A refusal of a bundle no longer in flight is ignored.
+        a.send(json!({ "type": "pdfcraft:collab-reject", "seq": first["seq"], "region": "doc", "reason": "stale" }));
+        assert!(a.took("collab-resync").is_empty());
+        // Refused again at the same revision: catch up with the server.
+        a.send(json!({ "type": "pdfcraft:collab-reject", "seq": again[0].0["seq"], "region": "doc", "reason": "stale" }));
+        assert_eq!(a.took("collab-resync").len(), 1);
     }
 
     #[test]

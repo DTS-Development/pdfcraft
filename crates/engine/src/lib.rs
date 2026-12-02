@@ -48,7 +48,7 @@ mod text_preview;
 pub mod word_count;
 pub mod xfa;
 
-pub use sync_keys::{FIRST_LEASED_ID, SyncHold, SyncOp, SyncReg, blob_hash, blob_refs, order_ops};
+pub use sync_keys::{FIRST_LEASED_ID, HISTORY_REWRITE, SyncHold, SyncOp, SyncReg, blob_hash, blob_refs, order_ops};
 pub use annot_sync::{AnnotChanges, AnnotOp, AnnotUpsert, RejectedAnnot, RemoteAnnot, RemoteReport};
 pub use signature_image::{ImageSignaturePreview, SignatureImage};
 pub use signature_scan::{PhotoRect, ScanError, SignaturePhoto, Turn};
@@ -4354,6 +4354,13 @@ impl Session {
         if doc.sync.is_none() || !annot_sync::is_annotation_work(&edit) {
             doc.dirty = true;
         }
+        // A deleted picture of the page that comes back (undo, or redo after that) has no place the others can find:
+        // the undo or redo goes as a rewrite of the whole document.
+        if matches!(edit, Edit::EditPageImage { change: ImageEdit::Delete, .. })
+            && let Some(st) = doc.keysync.as_mut()
+        {
+            st.rewrite_labels.insert(label_text.clone());
+        }
         if rewrote_all && let Some(st) = doc.keysync.as_mut() {
             st.rewrite.get_or_insert_with(|| format!("{label_text} rewrote the document"));
             st.rewrite_labels.insert(label_text);
@@ -4684,18 +4691,29 @@ impl Session {
     /// user was told about reaches the disk (#1937). Not a signed one: a full rewrite would
     /// break its signatures, so with no edits it keeps its bytes, damage and all.
     pub fn save_bytes(&self, id: DocId) -> Result<Arc<Vec<u8>>, EditError> {
-        self.save_bytes_inner(id, false, false)
+        self.save_bytes_inner(id, false, None)
     }
 
     /// [`Self::save_bytes`] for the room's saved copy in shared editing (a snapshot or a rewrite): a document that
     /// shares its annotations leaves them out, since the host's database keeps them and puts them back on every open
     /// (left in the file they would stay there as the file's own, also once deleted in the database).
     pub fn sync_save_bytes(&mut self, id: DocId) -> Result<Arc<Vec<u8>>, EditError> {
-        // The actor's annotations made since the last look are shared too: bring the list up to date first.
-        if let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) {
-            annot_sync::sync_now(doc);
-        }
-        self.save_bytes_inner(id, false, true)
+        let names = self.sync_shared_names(id);
+        self.save_bytes_inner(id, false, Some(&names))
+    }
+
+    /// The `/NM`s of the annotations the host's database keeps for a document that shares its annotations (the
+    /// actor's, also those made since the last look, and everyone else's); empty for any other document.
+    pub fn sync_shared_names(&mut self, id: DocId) -> std::collections::HashSet<String> {
+        let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { return Default::default() };
+        annot_sync::sync_now(doc);
+        doc.sync.as_ref().map(annot_sync::SyncState::shared_names).unwrap_or_default()
+    }
+
+    /// [`Self::save_bytes`] without the annotations named `names` (see [`Self::sync_shared_names`]): the room's copy
+    /// made from another document of the same file (the confirmed one a page keeps beside the one shown).
+    pub fn sync_save_bytes_without(&self, id: DocId, names: &std::collections::HashSet<String>) -> Result<Arc<Vec<u8>>, EditError> {
+        self.save_bytes_inner(id, false, Some(names))
     }
 
     /// [`Self::save_bytes`] for a host that keeps comments by `/NM`: every comment without one
@@ -4704,17 +4722,17 @@ impl Session {
     /// delivered leaves no trace. Once stored ([`Self::mark_saved`]) the names are the file's own
     /// and the next save keeps them. Replies point at their comment by object, so they need nothing.
     pub fn save_bytes_named(&self, id: DocId) -> Result<Arc<Vec<u8>>, EditError> {
-        self.save_bytes_inner(id, true, false)
+        self.save_bytes_inner(id, true, None)
     }
 
-    fn save_bytes_inner(&self, id: DocId, name_annots: bool, unshared: bool) -> Result<Arc<Vec<u8>>, EditError> {
+    fn save_bytes_inner(&self, id: DocId, name_annots: bool, unshared: Option<&std::collections::HashSet<String>>) -> Result<Arc<Vec<u8>>, EditError> {
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
         let Some(editor) = doc.editor.as_ref() else { return Ok(doc.bytes.clone()) };
         let named = if name_annots {
             let mut cx = EditCtx::new(self.now(), doc.generation ^ (id.0 << 48) ^ self.entropy.map_or(0, |f| f().rotate_left(7)));
             name_unnamed_annots(&editor.cos, &mut cx)
-        } else if unshared {
-            doc.sync.as_ref().and_then(|st| annot_sync::without_shared(&editor.cos, &st.shared_names()))
+        } else if let Some(names) = unshared {
+            annot_sync::without_shared(&editor.cos, names)
         } else {
             None
         };

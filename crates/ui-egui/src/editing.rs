@@ -274,6 +274,13 @@ impl PdfCraftApp {
                     self.notify_fmt("Redid {label}", &[("label", &label)]);
                 }
             }
+            // Held back while editing with others (a step that rewrites the whole document waits for this side's
+            // changes to be confirmed): the step stays where it is.
+            Err(pdfcraft_engine::EditError::Invalid(w))
+                if matches!(self.session.sync_hold_now(id), pdfcraft_engine::SyncHold::Rewrites(h) | pdfcraft_engine::SyncHold::Everything(h) if h == w) =>
+            {
+                self.notify_fmt("Can't undo or redo this right now: {why}", &[("why", &w)]);
+            }
             // The sharing rules' refusals are said in the UI language.
             Err(e) => self.notify_error(crate::i18n::refusal(&e.to_string())),
         }

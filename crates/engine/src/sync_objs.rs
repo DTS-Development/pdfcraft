@@ -105,9 +105,13 @@ pub(crate) struct Blobs<'a> {
     /// The content hashes of the pictures the file was opened with: the room has them.
     pub base: &'a BTreeSet<String>,
     pub hashes: &'a mut Hashes,
+    /// The registers as last told, when reading this side's changes: a picture whose content changed (a replace, or
+    /// the undo of one) goes with its blob even when the file came with it, since whoever opened a later copy of the
+    /// room's may not have it.
+    pub told: Option<&'a BTreeMap<String, String>>,
 }
 
-fn value(cos: &Cos, page: usize, img: &PageImage, blobs: &mut Blobs) -> String {
+fn value(cos: &Cos, page: usize, img: &PageImage, blobs: &mut Blobs, key: &str) -> String {
     let x = content_hash(cos, img, blobs.hashes);
     // A crop the picture has of its own; an uncropped one shows the page's box, which is the page's, not the picture's.
     let crop = img.clip_rect.filter(|c| page_box(cos, page).is_none_or(|b| !near(c, &b)));
@@ -116,7 +120,11 @@ fn value(cos: &Cos, page: usize, img: &PageImage, blobs: &mut Blobs) -> String {
         "c": crop.map(|c| c.map(r4)),
         "x": x,
     });
-    if !x.is_empty() && !blobs.base.contains(&x) {
+    let changed = || {
+        let was = blobs.told.and_then(|t| t.get(key)).and_then(|v| serde_json::from_str::<serde_json::Value>(v).ok());
+        was.is_some_and(|w| w.get("x").and_then(|x| x.as_str()) != Some(x.as_str()))
+    };
+    if !x.is_empty() && (!blobs.base.contains(&x) || changed()) {
         let blob = match blobs.made.get(&x) {
             Some(b) => Some(b.clone()),
             None => img.object.and_then(|r| crate::sync_fonts::export_font(cos, &Object::Ref(r))).map(|bytes| {
@@ -154,7 +162,9 @@ pub(crate) fn read(cos: &Cos, pages: &BTreeMap<ObjRef, u64>, blobs: &mut Blobs, 
             continue;
         };
         for (id, (_, img)) in ids.iter().zip(&pics) {
-            out.insert(format!("{PREFIX}{pid}:{id}"), value(cos, i, img, blobs));
+            let key = format!("{PREFIX}{pid}:{id}");
+            let v = value(cos, i, img, blobs, &key);
+            out.insert(key, v);
         }
         if let Some(p) = pdfcraft_model::pages(cos).get(i) {
             for id in int_list(cos, p, GONE) {

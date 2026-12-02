@@ -2412,3 +2412,4 @@ animation effects	Off	Изключени
 	Simultaneous editing is catching up with the server.	Съвместното редактиране се синхронизира със сървъра.
 	Simultaneous editing stopped: {why}. Reopen the document.	Съвместното редактиране спря: {why}. Отворете документа отново.
 	Changing the whole document for everyone…	Целият документ се променя за всички…
+	Can't undo or redo this right now: {why}	В момента не може да се отмени или повтори: {why}

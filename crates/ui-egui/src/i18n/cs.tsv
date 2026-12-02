@@ -2523,3 +2523,4 @@ animation effects	Off	Vypnuto
 	Simultaneous editing is catching up with the server.	Souběžné úpravy se znovu synchronizují se serverem.
 	Simultaneous editing stopped: {why}. Reopen the document.	Souběžné úpravy se zastavily: {why}. Otevřete dokument znovu.
 	Changing the whole document for everyone…	Mění se celý dokument pro všechny…
+	Can't undo or redo this right now: {why}	Teď to nelze vrátit ani zopakovat: {why}

@@ -32,6 +32,8 @@ pub enum SyncOp {
 /// What the document handed out so far, per key, and the generation it was compared at.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct KeySync {
+    /// The confirmed copy a page keeps beside the one shown (nobody looks at it): changes skip the refresh.
+    pub(crate) mirror: bool,
     pub(crate) last: BTreeMap<String, String>,
     pub(crate) seen: u64,
     /// Ids of the pages the file came with, by page object; they never change and are never reused.
@@ -183,11 +185,14 @@ fn drop_stand_in(editor: &mut crate::Editor, base: &BTreeMap<pdfcraft_cos::ObjRe
 
 /// An undo or redo of `label`: a step that rewrote the document is a rewrite again. `before` is the document
 /// the step left (the lines' ids are carried over to the one it brought back).
+/// The end of the reason [`Session::sync_take_rewrite`] gives for an undo or redo that rewrites the whole document.
+pub const HISTORY_REWRITE: &str = " was undone or redone";
+
 pub(crate) fn note_history_rewrite(doc: &mut Document, label: &crate::Label, before: Option<&pdfcraft_cos::Document>) {
     if let Some(st) = doc.keysync.as_mut() {
         let text = label.to_string();
         if st.rewrite_labels.contains(&text) {
-            st.rewrite.get_or_insert_with(|| format!("{text} was undone or redone"));
+            st.rewrite.get_or_insert_with(|| format!("{text}{HISTORY_REWRITE}"));
             if let (Some(before), Some(editor)) = (before, doc.editor.as_ref()) {
                 crate::sync_lines::carry_over(st, before, &editor.cos);
             }
@@ -383,6 +388,11 @@ impl Session {
         std::mem::take(&mut st.outgoing).into_iter().filter_map(|h| st.blobs.get(&h).map(|b| (h, b.clone()))).collect()
     }
 
+    /// The bytes of a blob this document has (made here or come from the room).
+    pub fn sync_blob(&self, id: DocId, hash: &str) -> Option<std::sync::Arc<Vec<u8>>> {
+        self.docs.iter().find(|d| d.id == id)?.keysync.as_ref()?.blobs.get(hash).cloned()
+    }
+
     /// A blob the host fetched (`blob-get`). Refused when the bytes do not hash to `hash`.
     pub fn sync_blob_put(&mut self, id: DocId, hash: &str, bytes: Vec<u8>) -> Result<(), EditError> {
         let st = self.doc_mut(id)?.keysync.as_mut().ok_or_else(|| EditError::Invalid("the document is not tracked for concurrent editing".into()))?;
@@ -437,6 +447,22 @@ impl Session {
     /// the user does stays in the document and is told once ids are here.
     pub fn sync_keys_open(&mut self, id: DocId, meta: Option<&str>) -> Result<(), EditError> {
         self.sync_keys_track(id, Ids::default(), meta)
+    }
+
+    /// Make `id` the confirmed copy a page keeps beside the one shown: it only takes the server's changes and is never
+    /// shown, so they go in without reading the document again for the view (its pages, fields and links).
+    pub fn sync_mirror(&mut self, id: DocId) {
+        if let Some(st) = self.docs.iter_mut().find(|d| d.id == id).and_then(|d| d.keysync.as_mut()) {
+            st.mirror = true;
+        }
+    }
+
+    /// The refresh after a change from the room: none for a mirror (see [`Self::sync_mirror`]).
+    pub(crate) fn sync_refresh(doc: &mut Document, scope: Scope) -> Result<(), EditError> {
+        if doc.keysync.as_ref().is_some_and(|st| st.mirror) {
+            return Ok(());
+        }
+        Session::refresh_scoped(doc, scope)
     }
 
     /// Hold back edits for now (see [`SyncHold`]); [`SyncHold::Nothing`] lets them through again.
@@ -514,10 +540,11 @@ impl Session {
         last.extend(crate::sync_objs::read(
             &editor.cos,
             &base_ids,
-            &mut crate::sync_objs::Blobs { blobs: &mut blobs, made: &mut obj_blobs, base: &obj_base, hashes: &mut obj_hashes },
+            &mut crate::sync_objs::Blobs { blobs: &mut blobs, made: &mut obj_blobs, base: &obj_base, hashes: &mut obj_hashes, told: None },
             &mut Vec::new(),
         ));
         doc.keysync = Some(KeySync {
+            mirror: false,
             last,
             seen: doc.generation,
             base_ids,
@@ -678,7 +705,7 @@ impl Session {
         now.extend(crate::sync_objs::read(
             &editor.cos,
             &st.base_ids,
-            &mut crate::sync_objs::Blobs { blobs: &mut st.blobs, made: &mut st.obj_blobs, base: &st.obj_base, hashes: &mut st.obj_hashes },
+            &mut crate::sync_objs::Blobs { blobs: &mut st.blobs, made: &mut st.obj_blobs, base: &st.obj_base, hashes: &mut st.obj_hashes, told: Some(&st.last) },
             &mut unnamed,
         ));
         if let Some(i) = unnamed.first() {
@@ -901,7 +928,7 @@ impl Session {
                 after.extend(crate::sync_objs::read(
                     &editor.cos,
                     &base,
-                    &mut crate::sync_objs::Blobs { blobs: &mut st.blobs, made: &mut st.obj_blobs, base: &st.obj_base, hashes: &mut st.obj_hashes },
+                    &mut crate::sync_objs::Blobs { blobs: &mut st.blobs, made: &mut st.obj_blobs, base: &st.obj_base, hashes: &mut st.obj_hashes, told: None },
                     &mut Vec::new(),
                 ));
                 for op in &ops {
@@ -925,7 +952,7 @@ impl Session {
         {
             st.seen = doc.generation;
         }
-        if let Err(e) = Session::refresh_scoped(doc, if turned || notes_done || items_done || decos_done || objs_done { Scope::Full } else { Scope::Form }) {
+        if let Err(e) = Session::sync_refresh(doc, if turned || notes_done || items_done || decos_done || objs_done { Scope::Full } else { Scope::Form }) {
             Session::show_released(doc);
             return Err(e);
         }
@@ -939,7 +966,7 @@ impl Session {
         let now = crate::sync_objs::read(
             &editor.cos,
             &st.base_ids,
-            &mut crate::sync_objs::Blobs { blobs: &mut st.blobs, made: &mut st.obj_blobs, base: &st.obj_base, hashes: &mut st.obj_hashes },
+            &mut crate::sync_objs::Blobs { blobs: &mut st.blobs, made: &mut st.obj_blobs, base: &st.obj_base, hashes: &mut st.obj_hashes, told: None },
             &mut Vec::new(),
         );
         st.last.retain(|k, _| !k.starts_with(crate::sync_objs::PREFIX));
@@ -1058,7 +1085,7 @@ impl Session {
         if was_seen && !own {
             st.seen = doc.generation;
         }
-        if let Err(e) = Session::refresh_scoped(doc, Scope::Full) {
+        if let Err(e) = Session::sync_refresh(doc, Scope::Full) {
             Session::show_released(doc);
             return Err(e);
         }

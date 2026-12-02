@@ -2732,3 +2732,4 @@ compare viewer	Couldn't build the overlay.	비교하지 못했습니다.
 	the server gave ids that the document already uses	서버가 문서에서 이미 쓰는 id를 주었습니다
 	the whole document is being changed for everyone	모두의 문서 전체를 바꾸는 중입니다
 	wait until the others have your last changes	방금 바꾼 내용이 다른 사람에게 전해질 때까지 기다리세요
+	Can't undo or redo this right now: {why}	지금은 실행 취소하거나 다시 실행할 수 없습니다: {why}
