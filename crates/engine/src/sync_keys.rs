@@ -261,7 +261,7 @@ pub fn blob_hash(bytes: &[u8]) -> String {
 pub fn blob_refs(ops: &[SyncOp]) -> Vec<String> {
     let mut out: Vec<String> = ops
         .iter()
-        .map(|o| match o {
+        .flat_map(|o| match o {
             SyncOp::Pages(craft_collab_ot::seq::SeqOp::Ins { v, .. }) => v.as_str().map(str::to_string).into_iter().collect::<Vec<_>>(),
             SyncOp::Text(t) => crate::sync_lines::blobs_of(t),
             SyncOp::Reg(r) if r.key.starts_with(crate::sync_items::PREFIX) => {
@@ -269,7 +269,6 @@ pub fn blob_refs(ops: &[SyncOp]) -> Vec<String> {
             }
             _ => Vec::new(),
         })
-        .flatten()
         .collect();
     out.sort();
     out.dedup();

@@ -9520,7 +9520,7 @@ fn line_edits_on_a_page_with_added_text_leave_the_boxes_alone() {
 /// One step of a fuzz round, as it was taken (so a failing round can be replayed and cut down).
 #[derive(Clone, Debug)]
 enum Step {
-    Apply(usize, Edit),
+    Apply(usize, Box<Edit>),
     Undo(usize),
     Redo(usize),
     Send(usize),
@@ -9532,7 +9532,7 @@ fn take(rig: &mut Rig, step: &Step) {
     match step {
         Step::Apply(w, e) => {
             let id = rig.peers[*w].id;
-            let _ = rig.peers[*w].s.apply(id, e.clone());
+            let _ = rig.peers[*w].s.apply(id, (**e).clone());
         }
         Step::Undo(w) => {
             let id = rig.peers[*w].id;
@@ -9607,7 +9607,7 @@ fn sync_items_and_styles_converge_under_random_concurrent_edits() {
             };
             let step = match rnd(12) {
                 // The page's own lines and paragraphs (an added box is edited as a box; a line edit of one is refused).
-                0 => Step::Apply(who, Edit::EditTextLine { page: 0, line: rnd(n) as usize, text: format!("l{}", rnd(50)) }),
+                0 => Step::Apply(who, Box::new(Edit::EditTextLine { page: 0, line: rnd(n) as usize, text: format!("l{}", rnd(50)) })),
                 1 => {
                     let own = own_blocks(s, id);
                     if own.is_empty() {
@@ -9620,22 +9620,22 @@ fn sync_items_and_styles_converge_under_random_concurrent_edits() {
                         _ => BlockStyle { char_spacing: Some(rnd(3) as f64), ..Default::default() },
                     };
                     let text = (0..1 + rnd(8)).map(|k| format!("s{}x{k}", rnd(9))).collect::<Vec<_>>().join(" ");
-                    Step::Apply(who, Edit::EditTextBlock { page: 0, block, text, style })
+                    Step::Apply(who, Box::new(Edit::EditTextBlock { page: 0, block, text, style }))
                 }
                 2 => Step::Apply(
                     who,
-                    Edit::AddText { page: 0, text: AddedText { rect: rect(&mut rnd), text: format!("box{}", rnd(50)), size: 8.0 + rnd(6) as f64, ..Default::default() } },
+                    Box::new(Edit::AddText { page: 0, text: AddedText { rect: rect(&mut rnd), text: format!("box{}", rnd(50)), size: 8.0 + rnd(6) as f64, ..Default::default() } }),
                 ),
-                3 => Step::Apply(who, Edit::AddImage { page: 0, rect: Some(rect(&mut rnd)), name: "q.png".into(), bytes: quadrant_png() }),
+                3 => Step::Apply(who, Box::new(Edit::AddImage { page: 0, rect: Some(rect(&mut rnd)), name: "q.png".into(), bytes: quadrant_png() })),
                 4 if !items.is_empty() => {
                     let index = rnd(items.len() as u64) as usize;
                     let content = match &items[index] {
                         AddedContent::Text(t) => AddedContent::Text(AddedText { text: format!("moved{}", rnd(50)), ..t.clone() }).with_rect(rect(&mut rnd)),
                         image => image.with_rect(rect(&mut rnd)),
                     };
-                    Step::Apply(who, Edit::UpdateContent { page: 0, index, content })
+                    Step::Apply(who, Box::new(Edit::UpdateContent { page: 0, index, content }))
                 }
-                5 if !items.is_empty() => Step::Apply(who, Edit::DeleteContent { page: 0, index: rnd(items.len() as u64) as usize }),
+                5 if !items.is_empty() => Step::Apply(who, Box::new(Edit::DeleteContent { page: 0, index: rnd(items.len() as u64) as usize })),
                 6 => Step::Undo(who),
                 7 => Step::Redo(who),
                 8 | 9 => Step::Send(who),

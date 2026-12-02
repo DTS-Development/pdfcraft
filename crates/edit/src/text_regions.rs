@@ -873,6 +873,7 @@ pub(super) fn rewrite_styled_block(
 /// given: the font, size, spacing, colour, glyph codes and matrix of every run are written as they came, and
 /// nothing about them is chosen again here. `names` turns the font resource a run names into the one this page
 /// holds, and `install` adds fonts to the page's resources first. No rows deletes the lines.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn place_runs(
     doc: &mut Document,
     page: usize,

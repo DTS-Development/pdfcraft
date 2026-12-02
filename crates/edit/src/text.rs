@@ -1341,8 +1341,14 @@ fn compatible_word(line: &TextLine, shown: &Shown) -> bool {
         && same(&line.origin.tm[..4], &shown.tm.0[..4])
         && same(&line.origin.ctm, &shown.state.ctm.0)
         && same(&[a.char_spacing, a.word_spacing, a.scale, a.rise], &[b.char_spacing, b.word_spacing, b.scale, b.rise])
-        && a.fill.len() == b.fill.len()
-        && a.fill.iter().zip(&b.fill).all(|(a, b)| a.op == b.op && a.operands == b.operands)
+        && same_fill(&a.fill, &b.fill)
+}
+
+/// Whether two fills are set by the same operators. No fill set is black, the same as `0 g`: a line written
+/// elsewhere from its runs (see [`run_of`]) says that black, and must join where the author's page joined.
+fn same_fill(a: &[Op], b: &[Op]) -> bool {
+    let black = |f: &[Op]| f.is_empty() || (f.len() == 1 && f[0].is("g") && f[0].operands.len() == 1 && f[0].num(0) == Some(0.0));
+    (black(a) && black(b)) || (a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.op == b.op && a.operands == b.operands))
 }
 
 /// The line `s` continues, or a new one: `last` is the previous run of the same stream

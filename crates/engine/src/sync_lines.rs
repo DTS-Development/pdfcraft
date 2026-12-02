@@ -236,8 +236,10 @@ fn look_of(runs: &[pdfcraft_edit::Run]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for r in runs {
         r.font.hash(&mut h);
+        // The operator and its operands only (an `Op` also says where in the stream it was read).
         for op in r.ops.iter().filter(|o| o.op != b"Tm") {
-            format!("{op:?}").hash(&mut h);
+            op.op.hash(&mut h);
+            format!("{:?}", op.operands).hash(&mut h);
         }
     }
     h.finish()
@@ -360,7 +362,7 @@ fn to_hex(b: &[u8]) -> String {
 }
 
 fn from_hex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
@@ -759,7 +761,9 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
                         }
                     }
                     let (bi, bj) = span.ok_or_else(|| pdfcraft_edit::EditError::Invalid("the lines are not in order".into()))?;
-                    let (first, last) = (tbl.blocks[bi][0], *tbl.blocks[bj].last().unwrap());
+                    let (Some(&first), Some(&last)) = (tbl.blocks[bi].first(), tbl.blocks[bj].last()) else {
+                        return Err(pdfcraft_edit::EditError::Invalid("a paragraph has no lines".into()));
+                    };
                     // One row per line, each kept as it is: the width only has to be more than any row needs.
                     let style = pdfcraft_edit::BlockStyle { width: Some(14_000.0), ..Default::default() };
                     let mut all: Vec<&str> = tbl.texts[first..x].iter().map(|t| t.as_str()).collect();
