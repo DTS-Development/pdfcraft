@@ -2441,3 +2441,16 @@ animation effects	Off	Izklopljeni
 	Pages selected	Izbrane strani
 	Page properties	Lastnosti strani
 	Page {p} · x {x} · y {y} pt	Stran {p} · x {x} · y {y} pt
+	the document has no more ids to give out	dokument nima več ID-jev za dodelitev
+	you have used up your share of ids in this document	porabili ste svoj delež ID-jev v tem dokumentu
+	this page is view-only	ta stran je samo za ogled
+	the document's ids are too far ahead for the server to give out more	ID-ji dokumenta so previsoki, da bi strežnik dodelil nove
+	the server gave ids that the document already uses	strežnik je dodelil ID-je, ki jih dokument že uporablja
+	the whole document is being changed for everyone	celoten dokument se spreminja za vse
+	wait until the others have your last changes	počakajte, da drugi prejmejo vaše zadnje spremembe
+	Someone else changed the whole document first: your change to the whole document was cancelled.	Nekdo drug je prej spremenil celoten dokument: vaša sprememba celotnega dokumenta je bila preklicana.
+	The change to the whole document was not taken: {why}.	Sprememba celotnega dokumenta ni bila sprejeta: {why}.
+	Some of your changes the server had not confirmed could not be kept.	Nekaterih sprememb, ki jih strežnik še ni potrdil, ni bilo mogoče ohraniti.
+	Simultaneous editing is catching up with the server.	Sočasno urejanje se znova usklajuje s strežnikom.
+	Simultaneous editing stopped: {why}. Reopen the document.	Sočasno urejanje se je ustavilo: {why}. Znova odprite dokument.
+	Changing the whole document for everyone…	Celoten dokument se spreminja za vse…

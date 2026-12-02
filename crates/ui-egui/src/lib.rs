@@ -62,6 +62,7 @@ mod host_lock;
 mod host_pointer;
 mod host_popup;
 mod host_stamp;
+mod host_sync;
 mod host_view;
 mod js_ui;
 mod marks_ui;
@@ -73,6 +74,7 @@ mod sign_ui;
 mod stamps_ui;
 pub use host_annots::{is_annot_sync_message, AnnotCommand, AnnotEvent, AnnotInbox, HostAnnotFn};
 pub use host_bytes::{BytesInbox, BytesPurpose, BytesReply, BytesRequest, HostBytesFn};
+pub use host_sync::{HostSyncFn, SyncInbox};
 pub use compare_ui::{CompareNames, CompareView};
 pub use host_compare::{
     ChangeItem, ChangeList, ChangeSide, CompareCommand, CompareEvent, CompareInbox, CompareOp, HostCompareFn, MAX_COMPARE_BYTES, SideColors, names_from_json, overlay_style_from_json, side_colors_from_json,
@@ -714,6 +716,10 @@ pub struct PdfCraftApp {
     /// The embedding page's requests for the document's bytes, and where to answer (web, see [`BytesRequest`]).
     pub bytes_inbox: BytesInbox,
     pub host_bytes: Option<HostBytesFn>,
+    /// Simultaneous editing (`pdfcraft:open` `sync`): the host's messages, and how this side's go to it.
+    pub sync_inbox: SyncInbox,
+    pub host_sync: Option<HostSyncFn>,
+    sync: host_sync::HostSync,
     /// Stamp requests from the embedding page, and where to report them (web, see [`StampCommand`]).
     pub stamp_inbox: StampInbox,
     pub host_stamp: Option<HostStampFn>,
@@ -1132,6 +1138,9 @@ impl PdfCraftApp {
             host_cursor_last: None,
             remote_cursors: Default::default(),
             bytes_inbox: Default::default(),
+            sync_inbox: Default::default(),
+            host_sync: None,
+            sync: Default::default(),
             host_bytes: None,
             stamp_inbox: Default::default(),
             compare_inbox: Default::default(),
@@ -3499,6 +3508,7 @@ impl eframe::App for PdfCraftApp {
         self.host_stamp_tick(ctx);
         self.host_view_tick(ctx);
         self.host_compare_tick();
+        self.host_sync_tick();
         self.host_bytes_tick();
         // The host hid this interface's comments panel, or turned off the command that opens a
         // panel: whatever way it was opened (a menu, a direct write), it closes again.

@@ -4379,6 +4379,7 @@ dependencies = [
  "arboard",
  "base64 0.22.1",
  "bytemuck",
+ "craft-collab-ot",
  "craft-quit",
  "craft-ui",
  "eframe",

@@ -2450,3 +2450,16 @@ animation effects	Off	Desativados
 	Pages selected	Páginas selecionadas
 	Page properties	Propriedades da página
 	Page {p} · x {x} · y {y} pt	Página {p} · x {x} · y {y} pt
+	the document has no more ids to give out	o documento não tem mais IDs para atribuir
+	you have used up your share of ids in this document	você esgotou sua cota de IDs neste documento
+	this page is view-only	esta página é somente leitura
+	the document's ids are too far ahead for the server to give out more	os IDs do documento estão altos demais para o servidor atribuir mais
+	the server gave ids that the document already uses	o servidor atribuiu IDs que o documento já usa
+	the whole document is being changed for everyone	o documento inteiro está sendo alterado para todos
+	wait until the others have your last changes	aguarde até que os outros recebam suas últimas alterações
+	Someone else changed the whole document first: your change to the whole document was cancelled.	Outra pessoa alterou o documento inteiro primeiro: sua alteração no documento inteiro foi cancelada.
+	The change to the whole document was not taken: {why}.	A alteração no documento inteiro não foi aplicada: {why}.
+	Some of your changes the server had not confirmed could not be kept.	Algumas alterações ainda não confirmadas pelo servidor não puderam ser mantidas.
+	Simultaneous editing is catching up with the server.	A edição simultânea está se sincronizando com o servidor.
+	Simultaneous editing stopped: {why}. Reopen the document.	A edição simultânea parou: {why}. Abra o documento novamente.
+	Changing the whole document for everyone…	Alterando o documento inteiro para todos…

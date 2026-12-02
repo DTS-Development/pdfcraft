@@ -2725,3 +2725,16 @@ compare viewer	Only the first {n} pages were compared ({an} {a}, {bn} {b}).	Ch�
 compare viewer	{name} + overlay	{name} + chồng lớp
 compare viewer	Couldn't build the overlay.	Không thể tạo bản chồng lớp.
 	Page {p} · x {x} · y {y} pt	Trang {p} · x {x} · y {y} pt
+	the document has no more ids to give out	tài liệu không còn ID nào để cấp
+	you have used up your share of ids in this document	bạn đã dùng hết phần ID của mình trong tài liệu này
+	this page is view-only	trang này chỉ để xem
+	the document's ids are too far ahead for the server to give out more	ID của tài liệu quá lớn để máy chủ cấp thêm
+	the server gave ids that the document already uses	máy chủ đã cấp ID mà tài liệu đang dùng
+	the whole document is being changed for everyone	toàn bộ tài liệu đang được thay đổi cho mọi người
+	wait until the others have your last changes	hãy đợi đến khi người khác nhận được thay đổi gần nhất của bạn
+	Someone else changed the whole document first: your change to the whole document was cancelled.	Người khác đã thay đổi toàn bộ tài liệu trước: thay đổi toàn bộ tài liệu của bạn đã bị hủy.
+	The change to the whole document was not taken: {why}.	Không áp dụng được thay đổi toàn bộ tài liệu: {why}.
+	Some of your changes the server had not confirmed could not be kept.	Không thể giữ một số thay đổi mà máy chủ chưa xác nhận.
+	Simultaneous editing is catching up with the server.	Chỉnh sửa đồng thời đang đồng bộ lại với máy chủ.
+	Simultaneous editing stopped: {why}. Reopen the document.	Chỉnh sửa đồng thời đã dừng: {why}. Hãy mở lại tài liệu.
+	Changing the whole document for everyone…	Đang thay đổi toàn bộ tài liệu cho mọi người…

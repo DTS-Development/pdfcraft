@@ -2432,3 +2432,16 @@ animation effects	Off	Kapalı
 	Pages selected	Seçilen sayfalar
 	Page properties	Sayfa özellikleri
 	Page {p} · x {x} · y {y} pt	Sayfa {p} · x {x} · y {y} pt
+	the document has no more ids to give out	belgede verilecek başka kimlik kalmadı
+	you have used up your share of ids in this document	bu belgedeki kimlik payınızı tükettiniz
+	this page is view-only	bu sayfa yalnızca görüntüleme içindir
+	the document's ids are too far ahead for the server to give out more	belgenin kimlikleri sunucunun daha fazla vermesi için çok yüksek
+	the server gave ids that the document already uses	sunucu, belgenin zaten kullandığı kimlikleri verdi
+	the whole document is being changed for everyone	belgenin tamamı herkes için değiştiriliyor
+	wait until the others have your last changes	son değişikliklerinizin diğerlerine ulaşmasını bekleyin
+	Someone else changed the whole document first: your change to the whole document was cancelled.	Başka biri belgenin tamamını önce değiştirdi: belgenin tamamına yaptığınız değişiklik iptal edildi.
+	The change to the whole document was not taken: {why}.	Belgenin tamamındaki değişiklik alınmadı: {why}.
+	Some of your changes the server had not confirmed could not be kept.	Sunucunun henüz onaylamadığı bazı değişiklikleriniz korunamadı.
+	Simultaneous editing is catching up with the server.	Eşzamanlı düzenleme sunucuyla yeniden eşitleniyor.
+	Simultaneous editing stopped: {why}. Reopen the document.	Eşzamanlı düzenleme durdu: {why}. Belgeyi yeniden açın.
+	Changing the whole document for everyone…	Belgenin tamamı herkes için değiştiriliyor…

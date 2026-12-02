@@ -2349,3 +2349,16 @@ animation effects	Off	Выкл
 	Pages selected	Выделенные страницы
 	Page properties	Свойства страницы
 	Page {p} · x {x} · y {y} pt	Стр. {p} · x {x} · y {y} pt
+	the document has no more ids to give out	в документе больше нет идентификаторов для выдачи
+	you have used up your share of ids in this document	вы исчерпали свою долю идентификаторов в этом документе
+	this page is view-only	эта страница только для просмотра
+	the document's ids are too far ahead for the server to give out more	идентификаторы документа слишком велики, сервер не может выдать новые
+	the server gave ids that the document already uses	сервер выдал идентификаторы, которые документ уже использует
+	the whole document is being changed for everyone	весь документ изменяется для всех
+	wait until the others have your last changes	подождите, пока остальные получат ваши последние изменения
+	Someone else changed the whole document first: your change to the whole document was cancelled.	Кто-то другой первым изменил весь документ: ваше изменение всего документа отменено.
+	The change to the whole document was not taken: {why}.	Изменение всего документа не принято: {why}.
+	Some of your changes the server had not confirmed could not be kept.	Некоторые изменения, не подтверждённые сервером, сохранить не удалось.
+	Simultaneous editing is catching up with the server.	Совместное редактирование синхронизируется с сервером.
+	Simultaneous editing stopped: {why}. Reopen the document.	Совместное редактирование остановлено: {why}. Откройте документ заново.
+	Changing the whole document for everyone…	Весь документ изменяется для всех…

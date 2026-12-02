@@ -266,6 +266,9 @@ pub struct Ownership {
     /// (`collab-cursor`) and draws the places the page sends (`collab-cursors`). Read when the file
     /// arrives; it is no rule of the document.
     pub cursors: bool,
+    /// `pdfcraft:open` `sync`: simultaneous editing of this file (the interface's `host_sync`). Read when the file
+    /// arrives; it is no rule of the document.
+    pub sync: bool,
     /// `pdfcraft:open` `maxAnnotationXfdfLength`: the most UTF-16 units one annotation's XFDF may have
     /// when it goes out to the host (`annots-changed`) or is checked for export. 0 is the default
     /// (`pdfcraft_xfdf::MAX_XFDF_LEN`); the host's value is held to `MAX_XFDF_LEN..=MAX_XFDF_LEN_CEILING`.
@@ -4687,7 +4690,11 @@ impl Session {
     /// [`Self::save_bytes`] for the room's saved copy in shared editing (a snapshot or a rewrite): a document that
     /// shares its annotations leaves them out, since the host's database keeps them and puts them back on every open
     /// (left in the file they would stay there as the file's own, also once deleted in the database).
-    pub fn sync_save_bytes(&self, id: DocId) -> Result<Arc<Vec<u8>>, EditError> {
+    pub fn sync_save_bytes(&mut self, id: DocId) -> Result<Arc<Vec<u8>>, EditError> {
+        // The actor's annotations made since the last look are shared too: bring the list up to date first.
+        if let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) {
+            annot_sync::sync_now(doc);
+        }
         self.save_bytes_inner(id, false, true)
     }
 

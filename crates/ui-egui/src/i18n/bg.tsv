@@ -2399,3 +2399,16 @@ animation effects	Off	Изключени
 	Pages selected	Избрани страници
 	Page properties	Свойства на страницата
 	Page {p} · x {x} · y {y} pt	Страница {p} · x {x} · y {y} pt
+	the document has no more ids to give out	документът няма повече идентификатори за раздаване
+	you have used up your share of ids in this document	изчерпахте своя дял идентификатори в този документ
+	this page is view-only	тази страница е само за преглед
+	the document's ids are too far ahead for the server to give out more	идентификаторите на документа са твърде големи, за да раздаде сървърът още
+	the server gave ids that the document already uses	сървърът даде идентификатори, които документът вече използва
+	the whole document is being changed for everyone	целият документ се променя за всички
+	wait until the others have your last changes	изчакайте другите да получат последните ви промени
+	Someone else changed the whole document first: your change to the whole document was cancelled.	Някой друг промени пръв целия документ: вашата промяна на целия документ е отменена.
+	The change to the whole document was not taken: {why}.	Промяната на целия документ не беше приета: {why}.
+	Some of your changes the server had not confirmed could not be kept.	Някои промени, непотвърдени от сървъра, не можаха да бъдат запазени.
+	Simultaneous editing is catching up with the server.	Съвместното редактиране се синхронизира със сървъра.
+	Simultaneous editing stopped: {why}. Reopen the document.	Съвместното редактиране спря: {why}. Отворете документа отново.
+	Changing the whole document for everyone…	Целият документ се променя за всички…

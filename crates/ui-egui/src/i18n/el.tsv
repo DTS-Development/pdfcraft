@@ -2442,3 +2442,16 @@ animation effects	Off	Ανενεργά
 	Pages selected	Επιλεγμένες σελίδες
 	Page properties	Ιδιότητες σελίδας
 	Page {p} · x {x} · y {y} pt	Σελίδα {p} · x {x} · y {y} pt
+	the document has no more ids to give out	το έγγραφο δεν έχει άλλα αναγνωριστικά για διάθεση
+	you have used up your share of ids in this document	εξαντλήσατε το μερίδιό σας σε αναγνωριστικά σε αυτό το έγγραφο
+	this page is view-only	αυτή η σελίδα είναι μόνο για προβολή
+	the document's ids are too far ahead for the server to give out more	τα αναγνωριστικά του εγγράφου είναι πολύ μεγάλα για να διαθέσει ο διακομιστής κι άλλα
+	the server gave ids that the document already uses	ο διακομιστής έδωσε αναγνωριστικά που το έγγραφο ήδη χρησιμοποιεί
+	the whole document is being changed for everyone	ολόκληρο το έγγραφο αλλάζει για όλους
+	wait until the others have your last changes	περιμένετε μέχρι να λάβουν οι άλλοι τις τελευταίες αλλαγές σας
+	Someone else changed the whole document first: your change to the whole document was cancelled.	Κάποιος άλλος άλλαξε πρώτος ολόκληρο το έγγραφο: η αλλαγή σας σε ολόκληρο το έγγραφο ακυρώθηκε.
+	The change to the whole document was not taken: {why}.	Η αλλαγή σε ολόκληρο το έγγραφο δεν έγινε δεκτή: {why}.
+	Some of your changes the server had not confirmed could not be kept.	Ορισμένες αλλαγές που δεν είχε επιβεβαιώσει ο διακομιστής δεν μπόρεσαν να διατηρηθούν.
+	Simultaneous editing is catching up with the server.	Η ταυτόχρονη επεξεργασία συγχρονίζεται ξανά με τον διακομιστή.
+	Simultaneous editing stopped: {why}. Reopen the document.	Η ταυτόχρονη επεξεργασία σταμάτησε: {why}. Ανοίξτε ξανά το έγγραφο.
+	Changing the whole document for everyone…	Αλλαγή ολόκληρου του εγγράφου για όλους…

@@ -892,7 +892,8 @@ pub(crate) fn lines_from_meta(
     let Some(v) = serde_json::from_str::<serde_json::Value>(meta).ok().filter(serde_json::Value::is_object) else {
         return (out, vec!["the meta does not read".to_string()]);
     };
-    let Some(pages) = v.get("lines").map(|l| l.as_object().cloned()).unwrap_or_default() else {
+    // A meta without `lines` (`{}`, the room's copy of a file whose lines keep their places) holds none.
+    let Some(pages) = v.get("lines").map_or(Some(serde_json::Map::new()), |l| l.as_object().cloned()) else {
         return (out, vec!["the meta does not read".to_string()]);
     };
     let mut bad: Vec<String> = Vec::new();

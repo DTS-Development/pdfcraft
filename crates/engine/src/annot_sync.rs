@@ -509,7 +509,7 @@ fn diff(cos: &Cos, actor: &str, st: &mut SyncState) {
 }
 
 /// Bring the cache up to date with the document's current state.
-fn sync_now(doc: &mut Document) {
+pub(crate) fn sync_now(doc: &mut Document) {
     let (Some(st), Some(actor), Some(editor)) = (doc.sync.as_mut(), doc.ownership.actor.as_deref(), doc.editor.as_ref()) else { return };
     if st.seen == doc.generation {
         return;

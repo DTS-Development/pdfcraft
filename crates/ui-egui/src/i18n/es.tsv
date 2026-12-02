@@ -2576,3 +2576,16 @@ animation effects	Off	Desactivados
 	You are viewing the signed version of “{from}” (revision {rev}). It is a snapshot: changes here won't affect the original.	Estás viendo la versión firmada de «{from}» (revisión {rev}). Es una instantánea: los cambios aquí no afectarán al original.
 	You are viewing revision {rev} of “{from}”. It is a snapshot: changes here won't affect the original.	Estás viendo la revisión {rev} de «{from}». Es una instantánea: los cambios aquí no afectarán al original.
 	Page {p} · x {x} · y {y} pt	Página {p} · x {x} · y {y} pt
+	the document has no more ids to give out	el documento no tiene más identificadores que asignar
+	you have used up your share of ids in this document	has agotado tu cuota de identificadores en este documento
+	this page is view-only	esta página es de solo lectura
+	the document's ids are too far ahead for the server to give out more	los identificadores del documento son demasiado altos para que el servidor asigne más
+	the server gave ids that the document already uses	el servidor asignó identificadores que el documento ya usa
+	the whole document is being changed for everyone	se está cambiando el documento completo para todos
+	wait until the others have your last changes	espera a que los demás reciban tus últimos cambios
+	Someone else changed the whole document first: your change to the whole document was cancelled.	Otra persona cambió primero el documento completo: se canceló tu cambio del documento completo.
+	The change to the whole document was not taken: {why}.	No se aplicó el cambio del documento completo: {why}.
+	Some of your changes the server had not confirmed could not be kept.	No se pudieron conservar algunos cambios que el servidor no había confirmado.
+	Simultaneous editing is catching up with the server.	La edición simultánea se está poniendo al día con el servidor.
+	Simultaneous editing stopped: {why}. Reopen the document.	La edición simultánea se detuvo: {why}. Vuelve a abrir el documento.
+	Changing the whole document for everyone…	Cambiando el documento completo para todos…

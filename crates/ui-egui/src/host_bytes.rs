@@ -49,9 +49,11 @@ pub type BytesInbox = Arc<std::sync::Mutex<Vec<BytesRequest>>>;
 /// The answer to one request.
 #[derive(Clone, Debug)]
 pub enum BytesReply {
-    /// `pages_changed` is only ever `true` for a builder's document (see `Session::pages_changed`).
-    Bytes { id: String, purpose: BytesPurpose, name: String, bytes: Arc<Vec<u8>>, pages_changed: bool },
-    /// `reason`: `not-ready` (no document is open), `edit-pending`, `saving is not allowed` or an error text.
+    /// `pages_changed` is only ever `true` for a builder's document (see `Session::pages_changed`). `collab`: for a
+    /// save of a document in simultaneous editing, the confirmed revision the bytes hold and their meta.
+    Bytes { id: String, purpose: BytesPurpose, name: String, bytes: Arc<Vec<u8>>, pages_changed: bool, collab: Option<(u64, serde_json::Value)> },
+    /// `reason`: `not-ready` (no document is open), `edit-pending`, `unconfirmed` (simultaneous editing: the server
+    /// has not confirmed all of this side's edits yet), `saving is not allowed` or an error text.
     Failed { id: String, purpose: BytesPurpose, reason: String },
 }
 
@@ -89,6 +91,20 @@ impl PdfCraftApp {
         let (id, purpose) = (request.id.clone(), request.purpose);
         let failed = |reason: &str| (BytesReply::Failed { id: id.clone(), purpose, reason: reason.to_string() }, None);
         let Some((_, doc)) = self.active_ids() else { return failed("not-ready") };
+        // Simultaneous editing: the host stores the room's copy, made from what the server confirmed. It is not this
+        // side's save (nothing is marked saved), and the annotations the host's database keeps stay out of it.
+        if purpose == BytesPurpose::Save && self.sync_doc() == Some(doc) {
+            if !self.commit_typing_in(doc) {
+                return failed("edit-pending");
+            }
+            let Some(d) = self.session.get(doc) else { return failed("not-ready") };
+            let name = d.name.clone();
+            return match self.sync_snapshot(doc) {
+                Some(Ok((bytes, rev, meta))) => (BytesReply::Bytes { id: id.clone(), purpose, name, bytes, pages_changed: false, collab: Some((rev, meta)) }, None),
+                Some(Err(reason)) => failed(&reason),
+                None => failed("not-ready"),
+            };
+        }
         if purpose == BytesPurpose::Save {
             // Save in here refuses these too: the page keeps the annotations itself, or the host
             // turned saving off. Nothing is marked saved then.
@@ -111,7 +127,7 @@ impl PdfCraftApp {
         };
         let Some(d) = self.session.get(doc) else { return failed("not-ready") };
         let pages_changed = self.pages_changed_for_host(doc);
-        let reply = BytesReply::Bytes { id: id.clone(), purpose, name: d.name.clone(), bytes: bytes.clone(), pages_changed };
+        let reply = BytesReply::Bytes { id: id.clone(), purpose, name: d.name.clone(), bytes: bytes.clone(), pages_changed, collab: None };
         (reply, (purpose == BytesPurpose::Save).then_some((doc, bytes)))
     }
 }

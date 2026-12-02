@@ -2458,3 +2458,16 @@ animation effects	Off	Вимкнено
 	Pages selected	Вибрані сторінки
 	Page properties	Властивості сторінки
 	Page {p} · x {x} · y {y} pt	Сторінка {p} · x {x} · y {y} pt
+	the document has no more ids to give out	у документі більше немає ідентифікаторів для видачі
+	you have used up your share of ids in this document	ви вичерпали свою частку ідентифікаторів у цьому документі
+	this page is view-only	ця сторінка лише для перегляду
+	the document's ids are too far ahead for the server to give out more	ідентифікатори документа завеликі, сервер не може видати нові
+	the server gave ids that the document already uses	сервер видав ідентифікатори, які документ уже використовує
+	the whole document is being changed for everyone	увесь документ змінюється для всіх
+	wait until the others have your last changes	зачекайте, доки інші отримають ваші останні зміни
+	Someone else changed the whole document first: your change to the whole document was cancelled.	Хтось інший першим змінив увесь документ: вашу зміну всього документа скасовано.
+	The change to the whole document was not taken: {why}.	Зміну всього документа не прийнято: {why}.
+	Some of your changes the server had not confirmed could not be kept.	Деякі зміни, не підтверджені сервером, зберегти не вдалося.
+	Simultaneous editing is catching up with the server.	Спільне редагування синхронізується із сервером.
+	Simultaneous editing stopped: {why}. Reopen the document.	Спільне редагування зупинено: {why}. Відкрийте документ знову.
+	Changing the whole document for everyone…	Увесь документ змінюється для всіх…

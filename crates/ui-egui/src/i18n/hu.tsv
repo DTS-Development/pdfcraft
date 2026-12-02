@@ -2435,3 +2435,16 @@ animation effects	Off	Ki
 	Pages selected	Kijelölt oldalak
 	Page properties	Oldaltulajdonságok
 	Page {p} · x {x} · y {y} pt	{p}. oldal · x {x} · y {y} pt
+	the document has no more ids to give out	a dokumentumnak nincs több kiosztható azonosítója
+	you have used up your share of ids in this document	elfogyott az ebben a dokumentumban használható azonosítóid kerete
+	this page is view-only	ez az oldal csak megtekintésre szolgál
+	the document's ids are too far ahead for the server to give out more	a dokumentum azonosítói túl magasak ahhoz, hogy a kiszolgáló többet osszon ki
+	the server gave ids that the document already uses	a kiszolgáló olyan azonosítókat adott, amelyeket a dokumentum már használ
+	the whole document is being changed for everyone	a teljes dokumentum módosul mindenki számára
+	wait until the others have your last changes	várj, amíg a többiek megkapják a legutóbbi módosításaidat
+	Someone else changed the whole document first: your change to the whole document was cancelled.	Valaki más előbb módosította a teljes dokumentumot: a teljes dokumentumra vonatkozó módosításodat elvetettük.
+	The change to the whole document was not taken: {why}.	A teljes dokumentum módosítása nem lett elfogadva: {why}.
+	Some of your changes the server had not confirmed could not be kept.	A kiszolgáló által még nem megerősített módosítások egy részét nem sikerült megtartani.
+	Simultaneous editing is catching up with the server.	Az egyidejű szerkesztés újra szinkronizál a kiszolgálóval.
+	Simultaneous editing stopped: {why}. Reopen the document.	Az egyidejű szerkesztés leállt: {why}. Nyisd meg újra a dokumentumot.
+	Changing the whole document for everyone…	A teljes dokumentum módosítása mindenki számára…

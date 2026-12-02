@@ -2648,3 +2648,16 @@ certificate	Self-signed	Autofirmato
 certificate	SHA-1 digest	Impronta SHA-1
 certificate	SHA-256 digest	Impronta SHA-256
 	Page {p} · x {x} · y {y} pt	Pagina {p} · x {x} · y {y} pt
+	the document has no more ids to give out	il documento non ha più ID da assegnare
+	you have used up your share of ids in this document	hai esaurito la tua quota di ID in questo documento
+	this page is view-only	questa pagina è di sola lettura
+	the document's ids are too far ahead for the server to give out more	gli ID del documento sono troppo alti perché il server ne assegni altri
+	the server gave ids that the document already uses	il server ha assegnato ID che il documento usa già
+	the whole document is being changed for everyone	l’intero documento viene modificato per tutti
+	wait until the others have your last changes	attendi che gli altri ricevano le tue ultime modifiche
+	Someone else changed the whole document first: your change to the whole document was cancelled.	Qualcun altro ha modificato prima l’intero documento: la tua modifica all’intero documento è stata annullata.
+	The change to the whole document was not taken: {why}.	La modifica all’intero documento non è stata applicata: {why}.
+	Some of your changes the server had not confirmed could not be kept.	Non è stato possibile mantenere alcune modifiche non ancora confermate dal server.
+	Simultaneous editing is catching up with the server.	La modifica simultanea si sta riallineando con il server.
+	Simultaneous editing stopped: {why}. Reopen the document.	La modifica simultanea si è interrotta: {why}. Riapri il documento.
+	Changing the whole document for everyone…	Modifica dell’intero documento per tutti…

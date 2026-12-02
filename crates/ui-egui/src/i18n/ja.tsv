@@ -2436,3 +2436,16 @@ animation effects	Off	オフ
 	Pages selected	選択したページ
 	Page properties	ページのプロパティ
 	Page {p} · x {x} · y {y} pt	ページ {p} · x {x} · y {y} pt
+	the document has no more ids to give out	文書にこれ以上割り当てる ID がありません
+	you have used up your share of ids in this document	この文書で使える ID の上限に達しました
+	this page is view-only	このページは閲覧専用です
+	the document's ids are too far ahead for the server to give out more	文書の ID が大きすぎるため、サーバーはこれ以上割り当てられません
+	the server gave ids that the document already uses	サーバーが文書で既に使われている ID を割り当てました
+	the whole document is being changed for everyone	全員の文書全体を変更しています
+	wait until the others have your last changes	最後の変更が他の人に届くまでお待ちください
+	Someone else changed the whole document first: your change to the whole document was cancelled.	他の人が先に文書全体を変更したため、文書全体への変更は取り消されました。
+	The change to the whole document was not taken: {why}.	文書全体の変更は反映されませんでした: {why}。
+	Some of your changes the server had not confirmed could not be kept.	サーバーが確認していない変更の一部を保持できませんでした。
+	Simultaneous editing is catching up with the server.	同時編集をサーバーと再同期しています。
+	Simultaneous editing stopped: {why}. Reopen the document.	同時編集が停止しました: {why}。文書を開き直してください。
+	Changing the whole document for everyone…	全員の文書全体を変更しています…

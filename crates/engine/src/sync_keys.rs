@@ -446,6 +446,11 @@ impl Session {
         }
     }
 
+    /// What [`Self::sync_hold`] holds back now.
+    pub fn sync_hold_now(&self, id: DocId) -> SyncHold {
+        self.docs.iter().find(|d| d.id == id).and_then(|d| d.keysync.as_ref()).map(|st| st.hold.clone()).unwrap_or_default()
+    }
+
     /// A range of ids the server leased (`from`, `count`), used after the ones already given.
     pub fn sync_add_ids(&mut self, id: DocId, from: u64, count: u64) {
         if let Some(st) = self.docs.iter_mut().find(|d| d.id == id).and_then(|d| d.keysync.as_mut()) {
@@ -776,6 +781,8 @@ impl Session {
         let annots = doc.sync.is_none();
         let base = doc.keysync.as_ref().map(|s| s.base_ids.clone()).unwrap_or_default();
         let Some(editor) = doc.editor.as_mut() else { return Ok(applied) };
+        // A turned page changes the page list the view reads, which a form refresh leaves alone.
+        let mut turned = false;
         for op in &ops {
             if let Some((id, "rot")) =
                 op.key.strip_prefix("page:").and_then(|r| r.split_once(':')).and_then(|(i, k)| Some((i.parse::<u64>().ok()?, k)))
@@ -788,6 +795,7 @@ impl Session {
                         set_turn(cos, &base, id, deg);
                     }
                     applied += 1;
+                    turned = true;
                 }
                 continue;
             }
@@ -917,7 +925,7 @@ impl Session {
         {
             st.seen = doc.generation;
         }
-        if let Err(e) = Session::refresh_scoped(doc, if notes_done || items_done || decos_done || objs_done { Scope::Full } else { Scope::Form }) {
+        if let Err(e) = Session::refresh_scoped(doc, if turned || notes_done || items_done || decos_done || objs_done { Scope::Full } else { Scope::Form }) {
             Session::show_released(doc);
             return Err(e);
         }

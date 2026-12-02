@@ -2345,3 +2345,16 @@ animation effects	Off	ఆఫ్
 	Pages selected	ఎంచుకున్న పేజీలు
 	Page properties	పేజీ లక్షణాలు
 	Page {p} · x {x} · y {y} pt	{p}వ పేజీ · x {x} · y {y} pt
+	the document has no more ids to give out	పత్రంలో ఇవ్వడానికి ఇంకా IDలు లేవు
+	you have used up your share of ids in this document	ఈ పత్రంలో మీ వంతు IDలు అయిపోయాయి
+	this page is view-only	ఈ పేజీ చూడటానికి మాత్రమే
+	the document's ids are too far ahead for the server to give out more	పత్రం IDలు చాలా పెద్దవి, సర్వర్ ఇంకా ఇవ్వలేదు
+	the server gave ids that the document already uses	పత్రం ఇప్పటికే వాడుతున్న IDలను సర్వర్ ఇచ్చింది
+	the whole document is being changed for everyone	అందరికీ పూర్తి పత్రం మారుతోంది
+	wait until the others have your last changes	మీ చివరి మార్పులు ఇతరులకు చేరే వరకు వేచి ఉండండి
+	Someone else changed the whole document first: your change to the whole document was cancelled.	మరొకరు ముందుగా పూర్తి పత్రాన్ని మార్చారు: పూర్తి పత్రానికి మీరు చేసిన మార్పు రద్దయింది.
+	The change to the whole document was not taken: {why}.	పూర్తి పత్రం మార్పు స్వీకరించబడలేదు: {why}.
+	Some of your changes the server had not confirmed could not be kept.	సర్వర్ నిర్ధారించని మీ మార్పుల్లో కొన్నింటిని ఉంచలేకపోయాం.
+	Simultaneous editing is catching up with the server.	ఏకకాల సవరణ సర్వర్‌తో మళ్లీ సమకాలీకరిస్తోంది.
+	Simultaneous editing stopped: {why}. Reopen the document.	ఏకకాల సవరణ ఆగిపోయింది: {why}. పత్రాన్ని మళ్లీ తెరవండి.
+	Changing the whole document for everyone…	అందరికీ పూర్తి పత్రం మారుతోంది…

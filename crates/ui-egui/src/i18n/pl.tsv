@@ -2412,3 +2412,16 @@ animation effects	Off	Wyłączone
 	Pages selected	Zaznaczone strony
 	Page properties	Właściwości strony
 	Page {p} · x {x} · y {y} pt	Strona {p} · x {x} · y {y} pt
+	the document has no more ids to give out	dokument nie ma już identyfikatorów do przydzielenia
+	you have used up your share of ids in this document	wykorzystano przydział identyfikatorów w tym dokumencie
+	this page is view-only	ta strona jest tylko do odczytu
+	the document's ids are too far ahead for the server to give out more	identyfikatory dokumentu są za wysokie, by serwer przydzielił kolejne
+	the server gave ids that the document already uses	serwer przydzielił identyfikatory, których dokument już używa
+	the whole document is being changed for everyone	cały dokument jest zmieniany dla wszystkich
+	wait until the others have your last changes	poczekaj, aż inni otrzymają twoje ostatnie zmiany
+	Someone else changed the whole document first: your change to the whole document was cancelled.	Ktoś inny wcześniej zmienił cały dokument: twoja zmiana całego dokumentu została anulowana.
+	The change to the whole document was not taken: {why}.	Zmiana całego dokumentu nie została przyjęta: {why}.
+	Some of your changes the server had not confirmed could not be kept.	Nie udało się zachować części zmian niepotwierdzonych przez serwer.
+	Simultaneous editing is catching up with the server.	Wspólna edycja synchronizuje się ponownie z serwerem.
+	Simultaneous editing stopped: {why}. Reopen the document.	Wspólna edycja została zatrzymana: {why}. Otwórz dokument ponownie.
+	Changing the whole document for everyone…	Zmienianie całego dokumentu dla wszystkich…

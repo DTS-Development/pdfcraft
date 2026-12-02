@@ -2510,3 +2510,16 @@ animation effects	Off	Vypnuto
 	Pages selected	Vybrané stránky
 	Page properties	Vlastnosti stránky
 	Page {p} · x {x} · y {y} pt	Stránka {p} · x {x} · y {y} pt
+	the document has no more ids to give out	dokument už nemá žádná ID k přidělení
+	you have used up your share of ids in this document	vyčerpali jste svůj podíl ID v tomto dokumentu
+	this page is view-only	tato stránka je pouze pro čtení
+	the document's ids are too far ahead for the server to give out more	ID dokumentu jsou příliš vysoká, než aby server přidělil další
+	the server gave ids that the document already uses	server přidělil ID, která dokument už používá
+	the whole document is being changed for everyone	celý dokument se mění pro všechny
+	wait until the others have your last changes	počkejte, až ostatní obdrží vaše poslední změny
+	Someone else changed the whole document first: your change to the whole document was cancelled.	Někdo jiný změnil celý dokument dřív: vaše změna celého dokumentu byla zrušena.
+	The change to the whole document was not taken: {why}.	Změna celého dokumentu nebyla přijata: {why}.
+	Some of your changes the server had not confirmed could not be kept.	Některé změny, které server ještě nepotvrdil, nebylo možné zachovat.
+	Simultaneous editing is catching up with the server.	Souběžné úpravy se znovu synchronizují se serverem.
+	Simultaneous editing stopped: {why}. Reopen the document.	Souběžné úpravy se zastavily: {why}. Otevřete dokument znovu.
+	Changing the whole document for everyone…	Mění se celý dokument pro všechny…

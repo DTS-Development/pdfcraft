@@ -8548,6 +8548,26 @@ fn a_step_that_does_not_fit_is_skipped_and_the_rest_of_the_batch_goes_in() {
     assert!(a.sync_apply(ia, &[]).is_ok());
 }
 
+#[test]
+fn an_empty_meta_opens_like_none() {
+    let mut a = Session::new().with_clock(|| 1_700_000_000);
+    let ia = a.open("p.pdf", None, Arc::new(fixture(2)), None).unwrap();
+    // The host stores `{}` beside a copy whose meta is empty: opening it again must not ask for a resync.
+    a.sync_keys_open(ia, Some("{}")).unwrap();
+    assert_eq!(a.sync_take_gap(ia), None);
+}
+
+#[test]
+fn a_turn_from_the_room_shows_in_the_page_list() {
+    let mut a = Session::new().with_clock(|| 1_700_000_000);
+    let ia = a.open("p.pdf", None, Arc::new(fixture(2)), None).unwrap();
+    a.sync_keys_start(ia).unwrap();
+    assert!(a.take_sync_ops(ia).is_empty());
+    a.sync_apply(ia, &[SyncOp::Reg(SyncReg::set("page:2:rot".to_string(), serde_json::Value::String("270".into())))]).unwrap();
+    // The view reads the turn from the page list, so it must be read again.
+    assert_eq!(a.get(ia).unwrap().info.pages.iter().map(|p| p.rotation).collect::<Vec<_>>(), [0, 270]);
+}
+
 /// One page with two paragraphs of two lines each.
 fn text_fixture() -> Vec<u8> {
     text_fixture_body(

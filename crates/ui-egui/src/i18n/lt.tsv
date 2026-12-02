@@ -2723,3 +2723,16 @@ compare viewer	Only the first {n} pages were compared ({an} {a}, {bn} {b}).	Paly
 compare viewer	{name} + overlay	{name} + sluoksniavimas
 compare viewer	Couldn't build the overlay.	Nepavyko sukurti sutapdinimo.
 	Page {p} · x {x} · y {y} pt	Puslapis {p} · x {x} · y {y} pt
+	the document has no more ids to give out	dokumentas nebeturi ID, kuriuos galėtų išduoti
+	you have used up your share of ids in this document	išnaudojote savo ID dalį šiame dokumente
+	this page is view-only	šis puslapis skirtas tik peržiūrai
+	the document's ids are too far ahead for the server to give out more	dokumento ID per dideli, kad serveris išduotų daugiau
+	the server gave ids that the document already uses	serveris išdavė ID, kuriuos dokumentas jau naudoja
+	the whole document is being changed for everyone	visas dokumentas keičiamas visiems
+	wait until the others have your last changes	palaukite, kol kiti gaus jūsų paskutinius pakeitimus
+	Someone else changed the whole document first: your change to the whole document was cancelled.	Kažkas kitas pirmas pakeitė visą dokumentą: jūsų viso dokumento pakeitimas atšauktas.
+	The change to the whole document was not taken: {why}.	Viso dokumento pakeitimas nepriimtas: {why}.
+	Some of your changes the server had not confirmed could not be kept.	Kai kurių serverio nepatvirtintų pakeitimų išsaugoti nepavyko.
+	Simultaneous editing is catching up with the server.	Bendras redagavimas iš naujo derinamas su serveriu.
+	Simultaneous editing stopped: {why}. Reopen the document.	Bendras redagavimas sustojo: {why}. Atidarykite dokumentą iš naujo.
+	Changing the whole document for everyone…	Visas dokumentas keičiamas visiems…

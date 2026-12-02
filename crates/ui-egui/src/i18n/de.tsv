@@ -2437,3 +2437,16 @@ animation effects	Off	Aus
 	Pages selected	Ausgewählte Seiten
 	Page properties	Seiteneigenschaften
 	Page {p} · x {x} · y {y} pt	Seite {p} · x {x} · y {y} pt
+	the document has no more ids to give out	das Dokument hat keine IDs mehr zu vergeben
+	you have used up your share of ids in this document	du hast dein Kontingent an IDs in diesem Dokument aufgebraucht
+	this page is view-only	diese Seite ist schreibgeschützt
+	the document's ids are too far ahead for the server to give out more	die IDs des Dokuments sind zu hoch, als dass der Server weitere vergeben könnte
+	the server gave ids that the document already uses	der Server hat IDs vergeben, die das Dokument bereits verwendet
+	the whole document is being changed for everyone	das ganze Dokument wird für alle geändert
+	wait until the others have your last changes	warte, bis die anderen deine letzten Änderungen haben
+	Someone else changed the whole document first: your change to the whole document was cancelled.	Jemand anderes hat zuerst das ganze Dokument geändert: deine Änderung am ganzen Dokument wurde verworfen.
+	The change to the whole document was not taken: {why}.	Die Änderung am ganzen Dokument wurde nicht übernommen: {why}.
+	Some of your changes the server had not confirmed could not be kept.	Einige deiner vom Server noch nicht bestätigten Änderungen konnten nicht behalten werden.
+	Simultaneous editing is catching up with the server.	Die gemeinsame Bearbeitung gleicht sich mit dem Server ab.
+	Simultaneous editing stopped: {why}. Reopen the document.	Die gemeinsame Bearbeitung wurde beendet: {why}. Öffne das Dokument erneut.
+	Changing the whole document for everyone…	Das ganze Dokument wird für alle geändert…

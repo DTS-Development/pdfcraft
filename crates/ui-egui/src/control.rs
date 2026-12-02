@@ -55,7 +55,7 @@ pub type Reply = Result<Value, String>;
 const NOT_DRAWN_TIMEOUT: f64 = 5.0;
 
 /// Wall-clock seconds (egui's own clock stops while the window is not drawn).
-fn now_secs() -> f64 {
+pub(crate) fn now_secs() -> f64 {
     #[cfg(not(target_arch = "wasm32"))]
     {
         static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();

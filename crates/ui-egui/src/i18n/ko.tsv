@@ -2719,3 +2719,16 @@ compare viewer	Only the first {n} pages were compared ({an} {a}, {bn} {b}).	앞 
 compare viewer	{name} + overlay	{name} + 겹침
 compare viewer	Couldn't build the overlay.	비교하지 못했습니다.
 	Page {p} · x {x} · y {y} pt	{p}페이지 · x {x} · y {y} pt
+	Someone else changed the whole document first: your change to the whole document was cancelled.	다른 사람이 문서 전체를 바꿔 취소됨
+	The change to the whole document was not taken: {why}.	문서 전체를 바꾸지 못했습니다: {why}.
+	Some of your changes the server had not confirmed could not be kept.	서버가 아직 확인하지 않은 변경 일부를 유지하지 못했습니다.
+	Simultaneous editing is catching up with the server.	동시 편집을 서버와 다시 맞추는 중입니다.
+	Simultaneous editing stopped: {why}. Reopen the document.	동시 편집이 멈췄습니다: {why}. 문서를 다시 여세요.
+	Changing the whole document for everyone…	모두의 문서 전체를 바꾸는 중…
+	the document has no more ids to give out	문서에 더 나눠 줄 id가 없습니다
+	you have used up your share of ids in this document	이 문서에서 쓸 수 있는 id를 다 썼습니다
+	this page is view-only	보기 전용 화면입니다
+	the document's ids are too far ahead for the server to give out more	문서의 id가 너무 커서 서버가 더 나눠 줄 수 없습니다
+	the server gave ids that the document already uses	서버가 문서에서 이미 쓰는 id를 주었습니다
+	the whole document is being changed for everyone	모두의 문서 전체를 바꾸는 중입니다
+	wait until the others have your last changes	방금 바꾼 내용이 다른 사람에게 전해질 때까지 기다리세요

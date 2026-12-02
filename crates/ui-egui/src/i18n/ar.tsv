@@ -2713,3 +2713,16 @@ certificate	Version	الإصدار
 	Pages selected	الصفحات المحددة
 	Page properties	خصائص الصفحة
 	Page {p} · x {x} · y {y} pt	الصفحة {p} · x {x} · y {y} pt
+	the document has no more ids to give out	لم يعد في المستند معرّفات لتوزيعها
+	you have used up your share of ids in this document	استنفدت حصتك من المعرّفات في هذا المستند
+	this page is view-only	هذه الصفحة للعرض فقط
+	the document's ids are too far ahead for the server to give out more	معرّفات المستند كبيرة جدًا بحيث لا يستطيع الخادم توزيع المزيد
+	the server gave ids that the document already uses	أعطى الخادم معرّفات يستخدمها المستند بالفعل
+	the whole document is being changed for everyone	يجري تغيير المستند بأكمله للجميع
+	wait until the others have your last changes	انتظر حتى تصل آخر تغييراتك إلى الآخرين
+	Someone else changed the whole document first: your change to the whole document was cancelled.	غيّر شخص آخر المستند بأكمله أولًا: أُلغي تغييرك على المستند بأكمله.
+	The change to the whole document was not taken: {why}.	لم يُقبل تغيير المستند بأكمله: {why}.
+	Some of your changes the server had not confirmed could not be kept.	تعذّر الاحتفاظ ببعض تغييراتك التي لم يؤكدها الخادم.
+	Simultaneous editing is catching up with the server.	يُعاد ضبط التحرير المتزامن مع الخادم.
+	Simultaneous editing stopped: {why}. Reopen the document.	توقف التحرير المتزامن: {why}. أعد فتح المستند.
+	Changing the whole document for everyone…	يجري تغيير المستند بأكمله للجميع…
