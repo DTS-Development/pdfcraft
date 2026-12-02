@@ -408,6 +408,9 @@ async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
 ///   `snapshot: true` asks for the room's copy: `pdfcraft:bytes` with `collab: { rev, meta }`, made from what the server confirmed
 ///   (this side's unconfirmed edits and the annotations an `annotSync` host keeps are left out), and nothing is marked saved;
 ///   `bytes-failed` `not-ready` when the document does not take part. A `save` without it is the user's save, as without `sync`.
+///   A `save` with `local: true` is the document as shown (this side's unconfirmed edits included, to keep them when
+///   simultaneous editing stopped): `pdfcraft:bytes` without `collab`, and nothing is marked saved. `snapshot` and `local`
+///   together fail with `invalid-argument`.
 /// - `pdfcraft:open` also takes `live` (send `edited`, default false), `cursors` (send and draw places, default false) and `keepView` (also replaces the open documents, as `replace` does, but is refused with `pdfcraft:failed` `{ error: "unsaved-changes: ..." }` while any of them has unsaved work; puts the page, scroll, zoom and layout of the one shown back on the new one as far as it has the places, default false). `ready` lists them in `openOptions`.
 /// - `pdfcraft:failed` (to the parent): `{ error }` when the app couldn't start.
 ///
@@ -550,7 +553,8 @@ mod host {
                             (Some(id), Some(purpose)) => {
                                 if let Ok(mut q) = bytes.lock() {
                                     let snapshot = js_sys::Reflect::get(&data, &JsValue::from_str("snapshot")).ok().and_then(|v| v.as_bool()) == Some(true);
-                                    q.push(pdfcraft_ui_egui::BytesRequest { id, purpose, snapshot });
+                                    let local = js_sys::Reflect::get(&data, &JsValue::from_str("local")).ok().and_then(|v| v.as_bool()) == Some(true);
+                                    q.push(pdfcraft_ui_egui::BytesRequest { id, purpose, snapshot, local });
                                 }
                                 ctx.request_repaint();
                             }

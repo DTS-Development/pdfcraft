@@ -43,6 +43,9 @@ pub struct BytesRequest {
     pub purpose: BytesPurpose,
     /// `snapshot: true`: the server asks for the room's saved copy (simultaneous editing), not the user's save.
     pub snapshot: bool,
+    /// `local: true`: the document as shown, this side's unconfirmed edits included (to keep them when simultaneous
+    /// editing stopped), not the user's save. Asked for together with `snapshot`, it is refused (`invalid-argument`).
+    pub local: bool,
 }
 
 /// Requests from the host, drained every frame.
@@ -92,7 +95,24 @@ impl PdfCraftApp {
     fn bytes_reply(&mut self, request: &BytesRequest) -> (BytesReply, SavedDoc) {
         let (id, purpose) = (request.id.clone(), request.purpose);
         let failed = |reason: &str| (BytesReply::Failed { id: id.clone(), purpose, reason: reason.to_string() }, None);
+        if request.snapshot && request.local {
+            return failed("invalid-argument");
+        }
         let Some((_, doc)) = self.active_ids() else { return failed("not-ready") };
+        // The document as shown, this side's unconfirmed edits included, for the host to keep when simultaneous
+        // editing stopped. It only reads the document, as a check does: nothing is marked saved.
+        if purpose == BytesPurpose::Save && request.local {
+            if !self.commit_typing_in(doc) {
+                return failed("edit-pending");
+            }
+            let bytes = match self.session.save_bytes(doc) {
+                Ok(b) => b,
+                Err(e) => return failed(&e.to_string()),
+            };
+            let Some(d) = self.session.get(doc) else { return failed("not-ready") };
+            let pages_changed = self.pages_changed_for_host(doc);
+            return (BytesReply::Bytes { id: id.clone(), purpose, name: d.name.clone(), bytes, pages_changed, collab: None }, None);
+        }
         // The room's copy for the server (simultaneous editing), made from what the server confirmed. It is not this
         // side's save (nothing is marked saved), and the annotations the host's database keeps stay out of it. A save
         // without the flag is the user's own, while editing with others too.
@@ -194,7 +214,7 @@ mod tests {
     }
 
     fn ask(h: &mut Harness<'static, PdfCraftApp>, id: &str, purpose: BytesPurpose) {
-        h.state().bytes_inbox.lock().unwrap().push(BytesRequest { id: id.into(), purpose, snapshot: false });
+        h.state().bytes_inbox.lock().unwrap().push(BytesRequest { id: id.into(), purpose, snapshot: false, local: false });
         h.run_steps(2);
     }
 
@@ -212,6 +232,41 @@ mod tests {
         // Stored: the pages are now measured from that file.
         ask(&mut h, "r3", BytesPurpose::Check);
         assert!(matches!(&replies.borrow()[2], BytesReply::Bytes { purpose: BytesPurpose::Check, pages_changed: false, .. }));
+    }
+
+    /// `local`: the document as shown with its unsaved edit, and nothing is marked saved. With `snapshot` too it is refused.
+    #[test]
+    fn a_local_save_is_the_document_as_shown_and_marks_nothing_saved() {
+        let (mut h, replies) = app(EditScope::All, true);
+        let (_, doc) = h.state().active_ids().unwrap();
+        assert!(h.state_mut().apply_edit(Edit::RotatePages { pages: vec![0], degrees: 90 }));
+        h.state().bytes_inbox.lock().unwrap().push(BytesRequest { id: "l".into(), purpose: BytesPurpose::Save, snapshot: false, local: true });
+        h.run_steps(2);
+        let r = replies.borrow()[0].clone();
+        let BytesReply::Bytes { bytes, collab: None, .. } = r else { panic!("{r:?}") };
+        let mut s = pdfcraft_engine::Session::new();
+        let opened = s.open("l.pdf", None, bytes, None).unwrap();
+        assert_eq!(s.get(opened).unwrap().info.pages[0].rotation, 90, "the edit is in");
+        assert!(h.state().session.get(doc).unwrap().dirty, "nothing is marked saved");
+        h.state().bytes_inbox.lock().unwrap().push(BytesRequest { id: "b".into(), purpose: BytesPurpose::Save, snapshot: true, local: true });
+        h.run_steps(2);
+        assert!(matches!(&replies.borrow()[1], BytesReply::Failed { id, reason, .. } if id == "b" && reason == "invalid-argument"), "{:?}", replies.borrow()[1]);
+        assert!(h.state().session.get(doc).unwrap().dirty);
+    }
+
+    /// A `readOnly` page still gives the document as shown with `local`.
+    #[test]
+    fn a_local_save_works_on_a_read_only_page() {
+        let (mut h, replies) = app(EditScope::All, false);
+        h.state_mut().session.set_open_ownership(Ownership { read_only: true, ..Default::default() });
+        h.state_mut().open_bytes("r.pdf", None, pdf()).unwrap();
+        h.run_steps(2);
+        let (_, doc) = h.state().active_ids().unwrap();
+        assert!(h.state().session.get(doc).unwrap().ownership().read_only);
+        h.state().bytes_inbox.lock().unwrap().push(BytesRequest { id: "l".into(), purpose: BytesPurpose::Save, snapshot: false, local: true });
+        h.run_steps(2);
+        let r = replies.borrow()[0].clone();
+        assert!(matches!(&r, BytesReply::Bytes { id, collab: None, .. } if id == "l"), "{r:?}");
     }
 
     #[test]

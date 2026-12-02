@@ -1134,7 +1134,7 @@ mod tests {
             Ok(())
         }));
         let ask = |a: &mut Page, id: &str| {
-            a.h.state().bytes_inbox.lock().unwrap().push(BytesRequest { id: id.into(), purpose: BytesPurpose::Save, snapshot: true });
+            a.h.state().bytes_inbox.lock().unwrap().push(BytesRequest { id: id.into(), purpose: BytesPurpose::Save, snapshot: true, local: false });
             a.h.run_steps(2);
         };
         let reply = |i: usize| -> (Vec<u16>, u64, Value) {
@@ -1168,10 +1168,45 @@ mod tests {
         // Not this side's save: nothing is marked saved.
         assert!(a.h.state().session.get(a.doc()).unwrap().dirty);
         // The user's own save (no `snapshot`) is the document as shown, and it counts as saved, while editing with others too.
-        a.h.state().bytes_inbox.lock().unwrap().push(BytesRequest { id: "u1".into(), purpose: BytesPurpose::Save, snapshot: false });
+        a.h.state().bytes_inbox.lock().unwrap().push(BytesRequest { id: "u1".into(), purpose: BytesPurpose::Save, snapshot: false, local: false });
         a.h.run_steps(2);
         assert!(matches!(&replies.borrow()[3], BytesReply::Bytes { collab: None, .. }), "{:?}", replies.borrow()[3]);
         assert!(!a.h.state().session.get(a.doc()).unwrap().dirty);
+    }
+
+    /// `local` while editing with others: the document as shown, this side's unconfirmed edit in, no `collab` and no
+    /// meta sent, nothing marked saved, and what is waiting for the server stays as it was.
+    #[test]
+    fn a_local_save_holds_my_unconfirmed_edit_and_leaves_the_room_as_it_is() {
+        use crate::{BytesPurpose, BytesReply, BytesRequest};
+        let replies: Rc<RefCell<Vec<BytesReply>>> = Rc::default();
+        let mut a = Page::joined(pdf(2), Ownership::default(), 3, 1000);
+        let sink = replies.clone();
+        a.h.state_mut().host_bytes = Some(Box::new(move |r| {
+            sink.borrow_mut().push(r.clone());
+            Ok(())
+        }));
+        assert!(a.edit(Edit::DeletePages { pages: vec![0] }));
+        assert_eq!(a.took("collab-changed").len(), 1);
+        let hold = a.hold();
+        a.h.state().bytes_inbox.lock().unwrap().push(BytesRequest { id: "l".into(), purpose: BytesPurpose::Save, snapshot: false, local: true });
+        a.h.run_steps(2);
+        let r = replies.borrow()[0].clone();
+        let BytesReply::Bytes { bytes, collab: None, .. } = r else { panic!("{r:?}") };
+        let mut s = Session::new();
+        let id = s.open("p.pdf", None, bytes, None).unwrap();
+        assert_eq!(s.get(id).unwrap().info.pages.len(), 1, "my unconfirmed delete is in");
+        assert!(a.took("collab-meta").is_empty(), "no meta goes out");
+        assert!(a.took("collab-changed").is_empty(), "nothing goes out again");
+        assert_eq!(a.hold(), hold, "what waits for the server is as it was");
+        assert!(a.h.state().session.get(a.doc()).unwrap().dirty, "nothing is marked saved");
+        // The server's copy still leaves it out.
+        a.h.state().bytes_inbox.lock().unwrap().push(BytesRequest { id: "r".into(), purpose: BytesPurpose::Save, snapshot: true, local: false });
+        a.h.run_steps(2);
+        let r = replies.borrow()[1].clone();
+        let BytesReply::Bytes { bytes, collab: Some((rev, _)), .. } = r else { panic!("{r:?}") };
+        let id = s.open("r.pdf", None, bytes, None).unwrap();
+        assert_eq!((s.get(id).unwrap().info.pages.len(), rev), (2, 3));
     }
 
     #[test]
