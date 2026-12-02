@@ -14,6 +14,13 @@ use pdfcraft_engine::{EditClass, EditClasses, EditScope, Ownership};
 /// Whether this build is made for an embedding page.
 pub const HOST_LOCK: bool = cfg!(feature = "host-lock");
 
+/// The lock a new app starts with: the build's, except in this crate's unit tests. Those start
+/// unlocked in either build, as the upstream suite expects, and set `host_lock` to try the lock.
+/// Only the start differs: blocked downloads (`editing.rs`), the JavaScript dialogs (`js_ui.rs`)
+/// and the system language (`i18n`) still follow [`HOST_LOCK`], the same value in a real build. No
+/// unit test depends on them following `host_lock`. `tests/host_lock_build.rs` checks the start.
+pub(crate) const STARTS_LOCKED: bool = HOST_LOCK && !cfg!(test);
+
 /// `pdfcraft:open` `mode`: `"builder"` lets everything not locked for every host through, and
 /// anything else, including no mode or a value of another type, is the narrowest, `"viewer"`.
 pub fn parse_mode(mode: Option<&str>) -> EditScope {
@@ -90,6 +97,8 @@ pub(crate) const VIEWER: &[&str] = &[
     "comment.replace",
     "comment.eraser",
     "comment.hide_all",
+    // Makes a new tab from the comments; nothing leaves the page.
+    "comment.summarize",
     "form.fields",
     "form.clear",
     "sign.panel",
@@ -131,7 +140,6 @@ pub(crate) const BUILDER: &[&str] = &[
     "edit.column_select",
     "edit.snapshot",
     "comment.stamp",
-    "comment.summarize",
     "edit.text",
     "edit.edit_text",
     "edit.link",
@@ -404,6 +412,19 @@ impl Grade {
     }
 }
 
+/// Commands the admin screen (`ppm/commands.json`) lists as on for both screens while the editor
+/// keeps its own grade. The host runs them from a panel of its own (export to XFDF, import) and
+/// reads the policy key as that panel's switch, so "on" by default lets turning one off be saved
+/// as `false`. The editor's own menu item and its work stay as [`grade`] says: the export leaves
+/// the page only when the policy turns it on, and a viewer is never offered the import the engine
+/// refuses it.
+pub(crate) const LISTED_ON: &[&str] = &["comment.export", "comment.import"];
+
+/// The grade `ppm/commands.json` shows for `id`: [`grade`], except [`LISTED_ON`].
+pub(crate) fn listed_grade(id: &str, scope: EditScope) -> Grade {
+    if LISTED_ON.contains(&id) { Grade::On } else { grade(id, scope) }
+}
+
 /// The grade of `id` for documents of `scope`. A command in no list is locked.
 pub(crate) fn grade(id: &str, scope: EditScope) -> Grade {
     if VIEWER.contains(&id) {
@@ -517,8 +538,8 @@ pub fn commands_manifest() -> String {
                 "labelKo": crate::i18n::tr(ko, c.label),
                 "location": c.menu.map(|m| vec![m]).unwrap_or_default(),
                 "grades": {
-                    "viewer": grade(c.id, EditScope::Viewer).name(),
-                    "builder": grade(c.id, EditScope::All).name(),
+                    "viewer": listed_grade(c.id, EditScope::Viewer).name(),
+                    "builder": listed_grade(c.id, EditScope::All).name(),
                 },
             })
         })
@@ -528,7 +549,7 @@ pub fn commands_manifest() -> String {
                 "label": p.label,
                 "labelKo": p.label_ko,
                 "location": Vec::<&str>::new(),
-                "grades": { "viewer": grade(p.id, EditScope::Viewer).name(), "builder": grade(p.id, EditScope::All).name() },
+                "grades": { "viewer": listed_grade(p.id, EditScope::Viewer).name(), "builder": listed_grade(p.id, EditScope::All).name() },
             })
         }))
         .collect();
@@ -850,7 +871,6 @@ mod tests {
         const NEEDS_NO_KIND: &[&str] = &[
             "comment.attach",
             "comment.stamp",
-            "comment.summarize",
             "doc.compare",
             "file.properties",
             "edit.column_select",
@@ -961,6 +981,50 @@ mod tests {
         app.session.set_open_ownership(viewer(&[("sign.fill.text", true)]));
         app.open_bytes("q.pdf", None, pdf()).unwrap();
         assert!(app.host_allows("sign.fill.text") && !app.host_allows("page.rotate"));
+    }
+
+    /// The admin screen lists the comments export and import as on (the host's own panel follows
+    /// the key), but the editor keeps its grade: no export to disk by default, no import for a
+    /// viewer whatever the policy says. The summary is on for a viewer in both.
+    #[test]
+    fn listed_on_commands_keep_the_editors_own_grade() {
+        let manifest: serde_json::Value = serde_json::from_str(&commands_manifest()).unwrap();
+        let grades = |id: &str| {
+            let c = manifest["commands"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap();
+            (c["grades"]["builder"].as_str().unwrap().to_string(), c["grades"]["viewer"].as_str().unwrap().to_string())
+        };
+        for id in ["comment.export", "comment.import", "comment.summarize"] {
+            assert_eq!(grades(id), ("on".into(), "on".into()), "{id}");
+        }
+        // Listed on, and only these differ from the editor's grade.
+        for c in COMMANDS {
+            for scope in [EditScope::Viewer, EditScope::All] {
+                assert_eq!(listed_grade(c.id, scope) != grade(c.id, scope), LISTED_ON.contains(&c.id) && grade(c.id, scope) != Grade::On, "{}", c.id);
+            }
+        }
+        assert_eq!((grade("comment.export", EditScope::All), grade("comment.export", EditScope::Viewer)), (Grade::Off, Grade::Off));
+        assert_eq!((grade("comment.import", EditScope::All), grade("comment.import", EditScope::Viewer)), (Grade::On, Grade::Locked));
+        assert_eq!(grade("comment.summarize", EditScope::Viewer), Grade::On);
+
+        // In the editor: nothing named, as the host sends a default it didn't change.
+        let mut app = locked();
+        let own = |scope, o: &[(&str, bool)]| with_policy(Ownership { scope, ..Default::default() }, o.iter().map(|(k, v)| (k.to_string(), *v)).collect());
+        app.session.set_open_ownership(own(EditScope::Viewer, &[]));
+        app.open_bytes("v.pdf", None, pdf()).unwrap();
+        assert!(!app.host_allows("comment.export") && !app.host_any(&["comment.export"]), "no export to disk");
+        assert!(!app.host_allows("comment.import"), "no import a viewer could never finish");
+        assert!(app.host_allows("comment.summarize"));
+        // A viewer's import stays shut even when the policy names it.
+        app.session.set_open_ownership(own(EditScope::Viewer, &[("comment.import", true)]));
+        app.open_bytes("v2.pdf", None, pdf()).unwrap();
+        assert!(!app.host_allows("comment.import"));
+        // A builder imports as before, and turning it off still hides it.
+        app.session.set_open_ownership(own(EditScope::All, &[]));
+        app.open_bytes("b.pdf", None, pdf()).unwrap();
+        assert!(app.host_allows("comment.import") && !app.host_allows("comment.export"));
+        app.session.set_open_ownership(own(EditScope::All, &[("comment.import", false), ("comment.summarize", false)]));
+        app.open_bytes("b2.pdf", None, pdf()).unwrap();
+        assert!(!app.host_allows("comment.import") && !app.host_allows("comment.summarize"));
     }
 
     /// One tool's file may leave only when a command of its own is on.
@@ -1297,10 +1361,12 @@ mod tests {
     /// another; the upstream build keeps the saved choice.
     #[test]
     fn a_saved_language_is_not_restored_in_a_host_build() {
-        let mut app = PdfCraftApp::new();
-        app.restore(r#"{"language":"en"}"#);
-        let expected = if HOST_LOCK { crate::i18n::AUTO } else { "en" };
-        assert_eq!(app.language, expected);
+        for (locked, expected) in [(true, crate::i18n::AUTO), (false, "en")] {
+            let mut app = PdfCraftApp::new();
+            app.host_lock = locked;
+            app.restore(r#"{"language":"en"}"#);
+            assert_eq!(app.language, expected, "locked: {locked}");
+        }
     }
 
     /// Every command in the manifest carries a Korean label, so the admin screen never shows an
@@ -1671,6 +1737,42 @@ mod tests {
         assert_eq!(h.state().right, None);
     }
 
+    /// The Comments panel's "…" menu shows only the commands the lock and policy let run, like
+    /// the other menus: a viewer has no export or import, a policy `false` hides its command, and
+    /// a build without the lock shows them all whatever the policy says.
+    #[test]
+    fn the_comments_menu_shows_only_the_commands_the_policy_lets_run() {
+        use egui_kittest::kittest::Queryable;
+        const HIDE: &str = "Hide all comments";
+        const SUMMARY: &str = "Create PDF comment summary…";
+        const EXPORT: &str = "Export all to data file…";
+        const IMPORT: &str = "Import comments…";
+        let menu = |lock: bool, scope: EditScope, policy: &[(&str, bool)]| {
+            let mut app = PdfCraftApp::new();
+            app.host_lock = lock;
+            app.host_save = Some(Box::new(|_, _, _, _| Ok(())));
+            app.set_option("language", "en").unwrap();
+            let own = Ownership { scope, ..Default::default() };
+            app.session.set_open_ownership(with_policy(own, policy.iter().map(|(k, v)| (k.to_string(), *v)).collect()));
+            app.open_bytes("a.pdf", None, pdf()).unwrap();
+            app.choose_right_panel(Some(crate::RightPanel::Comments));
+            let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_| app);
+            h.run_steps(3);
+            h.get_by_label("More options").click();
+            h.run_steps(2);
+            [HIDE, SUMMARY, EXPORT, IMPORT].into_iter().filter(|l| h.query_by_label(l).is_some()).collect::<Vec<_>>()
+        };
+        assert_eq!(menu(true, EditScope::Viewer, &[]), [HIDE, SUMMARY], "a viewer: hide all and summary");
+        assert_eq!(menu(true, EditScope::Viewer, &[("comment.import", true)]), [HIDE, SUMMARY], "a viewer's import stays shut");
+        assert_eq!(menu(true, EditScope::Viewer, &[("comment.summarize", false)]), [HIDE]);
+        assert_eq!(menu(true, EditScope::Viewer, &[("comment.hide_all", false)]), [SUMMARY], "hide all goes too");
+        assert_eq!(menu(true, EditScope::All, &[]), [HIDE, SUMMARY, IMPORT], "a builder imports, export stays off");
+        assert_eq!(menu(true, EditScope::All, &[("comment.import", false), ("comment.summarize", false)]), [HIDE]);
+        assert_eq!(menu(true, EditScope::All, &[("comment.export", true)]), [HIDE, SUMMARY, EXPORT, IMPORT], "an explicit true turns export on");
+        let off = [("comment.hide_all", false), ("comment.summarize", false), ("comment.export", false), ("comment.import", false)];
+        assert_eq!(menu(false, EditScope::Viewer, &off), [HIDE, SUMMARY, EXPORT, IMPORT], "no lock: no policy");
+    }
+
     /// With the policy untouched (and without the lock at all) the panels open as they did.
     #[test]
     fn the_default_policy_opens_the_panels_as_before() {
@@ -1866,7 +1968,7 @@ mod tests {
         assert_eq!(menu(true, false, &[]).0, [true, true, true, true, true, true], "default policy: as before");
         assert_eq!(menu(true, true, &[]), ([false, false, false, false, false, true], true), "read-only: the text copy stays");
         assert_eq!(menu(true, true, &[("edit.copy", false)]), ([false; 6], false), "nothing left: no empty box");
-        assert_eq!(menu(true, false, &[("comment.list", false)]).0[1], false, "no Comments panel, no Reply");
+        assert!(!menu(true, false, &[("comment.list", false)]).0[1], "no Comments panel, no Reply");
         assert_eq!(menu(false, true, &[("edit.copy", false)]).0, [true, true, true, true, true, true], "no lock: every item stays");
     }
 
@@ -1908,5 +2010,55 @@ mod tests {
     /// `parse_mode`, whatever the build: the document gets what the host said.
     fn open_scope_for_test(mode: &str) -> EditScope {
         parse_mode(Some(mode))
+    }
+
+    /// The View menu's Page display and the rail's Page display menu leave out what the host's
+    /// policy turned off (the heading too, when nothing is left); a plain build keeps everything.
+    #[test]
+    fn the_view_menus_leave_out_commands_the_policy_turned_off() {
+        use crate::chrome::{ViewMenuAllow, rail_view_menu};
+        use egui_kittest::kittest::Queryable;
+        let shown = |lock: bool, policy: &[(&str, bool)]| {
+            let app = with_policy_app(lock, false, policy);
+            let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(400.0, 600.0)).build_ui_state(
+                |ui, app: &mut PdfCraftApp| {
+                    let allow = ViewMenuAllow::of(app);
+                    rail_view_menu(ui, &mut app.views[0], &allow);
+                },
+                app,
+            );
+            h.run_steps(2);
+            ["Fit to width scrolling", "Fit visible", "Page display", "Single page", "Continuous scrolling", "Read mode", "Full screen mode", "Actual size"]
+                .map(|l| h.query_by_label(l).is_some())
+        };
+        let all = shown(true, &[]);
+        assert!(all.iter().all(|on| *on), "default policy: as before {all:?}");
+        let off = [
+            ("view.fit_width_scrolling", false),
+            ("view.fit_visible", false),
+            ("view.layout.single", false),
+            ("view.layout.two_up", false),
+            ("view.continuous", false),
+            ("view.layout.cover", false),
+            ("view.read_mode", false),
+            ("view.full_screen", false),
+        ];
+        let gone = shown(true, &off);
+        assert_eq!(gone, [false, false, false, false, false, false, false, true], "everything off but the zoom the policy cannot switch");
+        assert_eq!(shown(false, &off), all, "no lock: the policy is not applied");
+        // Only the continuous checkbox left: the heading stays, the layouts go.
+        let some = shown(true, &[("view.layout.single", false), ("view.layout.two_up", false), ("view.layout.cover", false)]);
+        assert!(some[2] && !some[3] && some[4]);
+    }
+
+    /// A top-level submenu whose commands are all off is not offered.
+    #[test]
+    fn a_submenu_with_every_command_off_is_not_offered() {
+        let help: Vec<(&str, bool)> = pdfcraft_engine::commands::menu("Help").map(|s| (s.id, false)).collect();
+        let app = with_policy_app(true, false, &help);
+        assert!(!crate::commands::menu_shown(&app, "Help"));
+        assert!(crate::commands::menu_shown(&app, "Edit"), "other menus keep their commands");
+        let plain = with_policy_app(false, false, &help);
+        assert!(crate::commands::menu_shown(&plain, "Help"), "no lock: as before");
     }
 }

@@ -1,5 +1,8 @@
 //! The title bar's theme button: a click cycles System, Light and Dark; a right-click opens the
 //! menu with the appearance settings.
+// These drive the upstream app on the user's own files; a host-lock build opens nothing without
+// its embedding page (host_lock.rs), so they run only in the upstream build.
+#![cfg(not(feature = "host-lock"))]
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;

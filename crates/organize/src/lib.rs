@@ -116,6 +116,11 @@ pub fn page_rotation(doc: &Document, index: usize) -> Result<i64, OrganizeError>
     Ok(resolved_rotation(doc, attrs).rem_euclid(360))
 }
 
+/// [`page_rotation`] of every page, from one walk of the page tree.
+pub fn page_rotations(doc: &Document) -> Result<Vec<i64>, OrganizeError> {
+    Ok(walk(doc)?.iter().map(|(_, attrs)| resolved_rotation(doc, attrs).rem_euclid(360)).collect())
+}
+
 pub fn page_count(doc: &Document) -> Result<usize, OrganizeError> {
     Ok(walk(doc)?.len())
 }

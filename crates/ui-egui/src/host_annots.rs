@@ -49,6 +49,9 @@ pub enum AnnotEvent {
     /// A button the host put on the selected annotation's bar was clicked: the action's `id`, the annotation, its page (from 0)
     /// and its place on the page as shown (`[x, y, width, height]`, like `SignBoxSelected`).
     PopupAction { id: String, annot_id: String, subject: Option<String>, page: usize, rect: [f64; 4] },
+    /// The user clicked this annotation on the page: told on every click, also when it was already
+    /// selected (`Selected` only tells a change). Not for a drag, nor for the program's choice.
+    Clicked(String),
 }
 
 /// Requests from the host, drained every frame once the shared document is open.
@@ -186,6 +189,7 @@ impl AnnotEvent {
                 }
                 vec![("pdfcraft:annotation-popup-action", msg)]
             }
+            Self::Clicked(id) => vec![("pdfcraft:annot-clicked", json!({ "annotId": id, "source": "user" }))],
         }
     }
 }
@@ -237,6 +241,9 @@ impl PdfCraftApp {
     /// annotation messages, and report which annotation is selected. The user's changes go first so
     /// the page sees them before it sees its own news acted on.
     pub(crate) fn host_annots_tick(&mut self) {
+        // This frame's clicks are taken from every view, so one on a document the page doesn't follow
+        // (or made while it opens) is never told later as if it were new.
+        let clicks: Vec<(DocId, (usize, usize))> = self.views.iter_mut().filter_map(|v| v.comments.clicked.take().map(|c| (v.id, c))).collect();
         // The messages wait for the document they belong to (the page sends them right behind
         // `pdfcraft:open`): not for an earlier one, nor while a password is still asked for.
         if self.annot_open_waiting {
@@ -257,11 +264,21 @@ impl PdfCraftApp {
         if self.host_open_pending() {
             return;
         }
+        // Name the clicked annotations now: the host's messages below may reorder the page's
+        // annotations, and a place in `/Annots` would then name another one.
+        let clicked: Vec<String> =
+            clicks.iter().filter(|(d, _)| *d == doc).filter_map(|&(_, (page, index))| self.annot_name(doc, page, index)).collect();
         self.post_annot_changes(doc);
         let commands: Vec<AnnotCommand> = self.annot_inbox.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
         self.run_annot_commands(doc, commands);
         if self.host_annots.is_some() {
             self.report_annot_selection(doc);
+            // After the selection the click made was told.
+            if let Some(report) = self.host_annots.as_ref() {
+                for name in clicked {
+                    report(&AnnotEvent::Clicked(name));
+                }
+            }
             self.report_popup_click(doc);
         }
     }
@@ -1312,9 +1329,214 @@ mod tests {
         assert!(heard.contains(&AnnotEvent::Selected(Some("big".into()))), "selected by the click in a read-only document: {heard:?}");
     }
 
+    /// A shared document (`read_only` for a viewer) holding `squares` (name, author, rect) in that
+    /// order, with what the page hears.
+    #[allow(clippy::type_complexity)]
+    fn open_with_squares(
+        read_only: bool,
+        squares: &[(&str, &str, &str)],
+    ) -> (egui_kittest::Harness<'static, PdfCraftApp>, std::rc::Rc<std::cell::RefCell<Vec<AnnotEvent>>>) {
+        let (h, heard, _) = open_shared(read_only, pdf(), squares.iter().map(|(name, author, rect)| remote_square(name, author, rect)).collect());
+        (h, heard)
+    }
+
+    /// A remote square annotation `name` by `author` at `rect`.
+    fn remote_square(name: &str, author: &str, rect: &str) -> RemoteAnnot {
+        RemoteAnnot {
+            annot_id: name.into(),
+            author_id: author.into(),
+            xfdf: format!(
+                r##"<?xml version="1.0" encoding="UTF-8" ?><xfdf xmlns="http://ns.adobe.com/xfdf/" xml:space="preserve"><annots><square page="0" name="{name}" rect="{rect}" title="Kim" flags="print" interior-color="#FF0000"/></annots></xfdf>"##
+            ),
+        }
+    }
+
+    /// `bytes` opened as a shared document (`read_only` for a viewer) holding `items`, with what the
+    /// page hears and the host's inbox.
+    #[allow(clippy::type_complexity)]
+    fn open_shared(
+        read_only: bool,
+        bytes: Vec<u8>,
+        items: Vec<RemoteAnnot>,
+    ) -> (egui_kittest::Harness<'static, PdfCraftApp>, std::rc::Rc<std::cell::RefCell<Vec<AnnotEvent>>>, AnnotInbox) {
+        let heard: std::rc::Rc<std::cell::RefCell<Vec<AnnotEvent>>> = Default::default();
+        let sink = heard.clone();
+        let mut app = PdfCraftApp::new();
+        app.ownership_inbox.lock().unwrap().push(pdfcraft_engine::Ownership { read_only, ..share() });
+        app.startup_inbox.lock().unwrap().push(("a.pdf".into(), bytes));
+        app.host_annots = Some(Box::new(move |e| sink.borrow_mut().push(e.clone())));
+        let inbox = app.annot_inbox.clone();
+        let mut h = egui_kittest::Harness::builder().build_eframe(move |_| app);
+        for _ in 0..20 {
+            h.run_steps(2);
+        }
+        inbox.lock().unwrap().push(AnnotCommand::Reset { seq: 0, items });
+        h.run_steps(4);
+        (h, heard, inbox)
+    }
+
+    fn press_release(h: &mut egui_kittest::Harness<'static, PdfCraftApp>, down: egui::Pos2, up: egui::Pos2) {
+        h.hover_at(down);
+        h.event(egui::Event::PointerButton { pos: down, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.run_steps(2);
+        if up != down {
+            for k in 1..=4 {
+                h.hover_at(down + (up - down) * (k as f32 / 4.0));
+                h.run_steps(1);
+            }
+        }
+        h.event(egui::Event::PointerButton { pos: up, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+        h.run_steps(3);
+    }
+
+    /// The annotations selected and clicked that the page heard, in order (not the "nothing
+    /// selected" told when the document opens).
+    fn selections_and_clicks(heard: &[AnnotEvent]) -> Vec<AnnotEvent> {
+        heard.iter().filter(|e| matches!(e, AnnotEvent::Selected(Some(_)) | AnnotEvent::Clicked(_))).cloned().collect()
+    }
+
+    /// `annot-clicked` comes on every click, the selected annotation's again too, while
+    /// `annots-selected` still comes only when the selection changes; in a viewer's read-only document.
+    #[test]
+    fn every_click_on_an_annotation_is_told_even_when_it_is_already_selected() {
+        let (mut h, heard) = open_with_squares(true, &[("big", "u-kim", "5,5,195,295")]);
+        let center = h.state().views[0].viewport_rect().center();
+        for _ in 0..3 {
+            press_release(&mut h, center, center);
+        }
+        let big = || "big".to_string();
+        assert_eq!(
+            selections_and_clicks(&heard.borrow()),
+            vec![AnnotEvent::Selected(Some(big())), AnnotEvent::Clicked(big()), AnnotEvent::Clicked(big()), AnnotEvent::Clicked(big())],
+            "{:?}",
+            heard.borrow()
+        );
+        assert_eq!(
+            AnnotEvent::Clicked(big()).to_messages(),
+            vec![("pdfcraft:annot-clicked", serde_json::json!({"annotId": "big", "source": "user"}))]
+        );
+    }
+
+    /// A host message handled in the frame of the click, here one that takes the clicked annotation
+    /// away so another one takes its place in `/Annots`, does not change which annotation is named.
+    #[test]
+    fn a_click_names_its_annotation_even_when_a_host_message_reorders_the_page_in_that_frame() {
+        let (mut h, heard, inbox) = open_shared(true, pdf(), vec![remote_square("big", "u-kim", "5,5,195,295")]);
+        let center = h.state().views[0].viewport_rect().center();
+        h.hover_at(center);
+        h.event(egui::Event::PointerButton { pos: center, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.run_steps(2);
+        inbox.lock().unwrap().push(AnnotCommand::Reset { seq: 1, items: vec![remote_square("other", "u-kim", "5,5,40,40")] });
+        h.event(egui::Event::PointerButton { pos: center, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+        h.run_steps(3);
+        let clicks: Vec<_> = heard.borrow().iter().filter(|e| matches!(e, AnnotEvent::Clicked(_))).cloned().collect();
+        assert_eq!(clicks, vec![AnnotEvent::Clicked("big".into())], "{:?}", heard.borrow());
+    }
+
+    /// A plain click on text highlighting over a link follows the link: it selects nothing, so it is
+    /// no annotation click either.
+    #[test]
+    fn a_click_on_highlighting_over_a_link_is_no_annotation_click() {
+        let bytes = {
+            let objs = [
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>",
+                "<< /Type /Page /Parent 2 0 R /Annots [4 0 R] >>",
+                "<< /Type /Annot /Subtype /Link /Rect [5 5 195 295] /Border [0 0 0] /A << /S /URI /URI (https://example.com/) >> >>",
+            ];
+            let mut out = b"%PDF-1.7\n".to_vec();
+            let mut offsets = Vec::new();
+            for (i, o) in objs.iter().enumerate() {
+                offsets.push(out.len());
+                out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+            }
+            let xref = out.len();
+            out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+            for offset in offsets {
+                out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+            }
+            out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+            out
+        };
+        let highlight = RemoteAnnot {
+            annot_id: "hl".into(),
+            author_id: "u-kim".into(),
+            xfdf: r##"<?xml version="1.0" encoding="UTF-8" ?><xfdf xmlns="http://ns.adobe.com/xfdf/" xml:space="preserve"><annots><highlight page="0" name="hl" rect="20,20,180,280" coords="20,280,180,280,20,20,180,20" title="Kim" flags="print" color="#FFFF00"/></annots></xfdf>"##.into(),
+        };
+        let (mut h, heard, _) = open_shared(true, bytes, vec![highlight]);
+        assert!(
+            h.state().session.get(h.state().views[0].id).unwrap().info.annotations.iter().any(|a| a.subtype == "Highlight"),
+            "the highlight is there"
+        );
+        let center = h.state().views[0].viewport_rect().center();
+        press_release(&mut h, center, center);
+        assert!(h.state().pending_link.is_some(), "the click followed the link");
+        assert!(!heard.borrow().iter().any(|e| matches!(e, AnnotEvent::Clicked(_) | AnnotEvent::Selected(Some(_)))), "{:?}", heard.borrow());
+    }
+
+    /// Where annotations overlap, the click names the one it selects: the one drawn on top.
+    #[test]
+    fn a_click_where_annotations_overlap_names_the_one_on_top() {
+        let (mut h, heard) = open_with_squares(true, &[("under", "u-kim", "5,5,195,295"), ("over", "u-kim", "50,50,150,250")]);
+        let center = h.state().views[0].viewport_rect().center();
+        press_release(&mut h, center, center);
+        assert_eq!(selections_and_clicks(&heard.borrow()), vec![AnnotEvent::Selected(Some("over".into())), AnnotEvent::Clicked("over".into())]);
+    }
+
+    /// With `pointer-coords` on, a click on an annotation is told as `annot-clicked` first and then
+    /// as `page-clicked`, in the same frame.
+    #[test]
+    fn a_click_on_an_annotation_is_told_before_the_page_click() {
+        use crate::host_view::ViewEvent;
+        let told: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+        let (annots, view) = (told.clone(), told.clone());
+        let mut app = PdfCraftApp::new();
+        app.ownership_inbox.lock().unwrap().push(pdfcraft_engine::Ownership { read_only: true, ..share() });
+        app.startup_inbox.lock().unwrap().push(("a.pdf".into(), pdf()));
+        app.host_annots = Some(Box::new(move |e| {
+            if let AnnotEvent::Clicked(name) = e {
+                annots.borrow_mut().push(format!("annot-clicked {name}"));
+            }
+        }));
+        app.host_view = Some(Box::new(move |e| {
+            if let ViewEvent::PageClicked { at } = e {
+                view.borrow_mut().push(format!("page-clicked {}", at.page));
+            }
+        }));
+        app.pointer_coords.enabled = true;
+        let inbox = app.annot_inbox.clone();
+        let mut h = egui_kittest::Harness::builder().build_eframe(move |_| app);
+        for _ in 0..20 {
+            h.run_steps(2);
+        }
+        inbox.lock().unwrap().push(AnnotCommand::Reset { seq: 0, items: vec![remote_square("big", "u-kim", "5,5,195,295")] });
+        h.run_steps(4);
+        let center = h.state().views[0].viewport_rect().center();
+        press_release(&mut h, center, center);
+        assert_eq!(*told.borrow(), vec!["annot-clicked big".to_string(), "page-clicked 0".to_string()]);
+    }
+
+    /// Moving an annotation by dragging it is no click; the program selecting one is none either.
+    #[test]
+    fn a_drag_or_the_programs_choice_is_no_click() {
+        let (mut h, heard) = open_with_squares(false, &[("mine", "alice", "50,50,150,250")]);
+        let center = h.state().views[0].viewport_rect().center();
+        press_release(&mut h, center, center + egui::vec2(40.0, 30.0));
+        let heard_now = heard.borrow().clone();
+        assert!(
+            heard_now.iter().any(|e| matches!(e, AnnotEvent::Changed { changes, .. } if changes.upserts.iter().any(|u| u.annot_id == "mine"))),
+            "the drag moved it: {heard_now:?}"
+        );
+        assert!(!heard_now.iter().any(|e| matches!(e, AnnotEvent::Clicked(_))), "{heard_now:?}");
+        let doc = h.state().views[0].id;
+        h.state_mut().select_annot(doc, "mine", false);
+        h.run_steps(3);
+        assert!(!heard.borrow().iter().any(|e| matches!(e, AnnotEvent::Clicked(_))), "{:?}", heard.borrow());
+    }
+
     /// Five pages, a note near the bottom of page 3 and one near the top of page 1, selected in a read-only document.
     fn open_for_select() -> (egui_kittest::Harness<'static, PdfCraftApp>, std::sync::Arc<std::sync::Mutex<Vec<AnnotCommand>>>) {
-        let mut app = PdfCraftApp::new();
+        let app = PdfCraftApp::new();
         app.ownership_inbox.lock().unwrap().push(pdfcraft_engine::Ownership { read_only: true, ..share() });
         app.startup_inbox.lock().unwrap().push(("a.pdf".into(), pdf_pages(5)));
         let inbox = app.annot_inbox.clone();
@@ -1620,7 +1842,7 @@ mod tests {
         click(&mut h, "bare", true);
         assert!(h.state().views[0].comments.selected.is_none(), "closeOnClick deselects");
         let heard = heard.borrow();
-        let at = |f: &dyn Fn(&AnnotEvent) -> bool| heard.iter().position(|e| f(e));
+        let at = |f: &dyn Fn(&AnnotEvent) -> bool| heard.iter().position(f);
         let action = at(&|e| matches!(e, AnnotEvent::PopupAction { annot_id, .. } if annot_id == "bare")).expect("the action is told");
         let gone = at(&|e| matches!(e, AnnotEvent::Selected(None))).expect("the deselection is told");
         assert!(action < gone, "action first, then the selection going: {heard:?}");
@@ -1630,7 +1852,7 @@ mod tests {
 
     #[test]
     fn close_on_click_keeps_a_selection_that_moved_to_another_annotation() {
-        let mut app = PdfCraftApp::new();
+        let app = PdfCraftApp::new();
         app.ownership_inbox.lock().unwrap().push(pdfcraft_engine::Ownership { read_only: true, ..share() });
         app.startup_inbox.lock().unwrap().push(("a.pdf".into(), pdf()));
         let inbox = app.annot_inbox.clone();

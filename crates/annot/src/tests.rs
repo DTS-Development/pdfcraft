@@ -1677,7 +1677,12 @@ fn a_sign_box_is_a_centred_dashed_text_box_with_its_role() {
     let bs = d.get(b"BS").unwrap().as_dict().unwrap();
     assert_eq!((bs.name(b"S"), appearance::nums(bs, b"D")), (Some(&b"D"[..]), Some(vec![4.0, 3.0])));
     let content = ap_content(&doc, &d);
-    assert!(content.contains("[4 3] 0 d") && content.contains("0 0 0 RG") && content.contains("1 0 0 rg"), "black dashed border, red text: {content}");
+    // A new box is quiet: light gray (#9CA3AF) 1 pt dashes, mid gray (#6B7280) 10 pt text. Each
+    // part on its own, so neither the operator order nor the font's resource name matters.
+    for part in ["0.612 0.639 0.686 RG", "1 w", "[4 3] 0 d", " 10 Tf", "0.42 0.447 0.502 rg"] {
+        assert!(content.contains(part), "gray dashed border, gray text: no `{part}` in {content}");
+    }
+    assert!(!content.contains("1 0 0 rg") && !content.contains("0 0 0 RG"), "no red text, no black border: {content}");
     assert!(d.get(b"C").is_none(), "no fill");
     // The Korean face (when this build bundles one) draws the label, in the screen and in the file.
     if pdfcraft_fonts::subset::face().is_some() {
@@ -1901,4 +1906,39 @@ fn a_thread_under_a_signature_takes_no_reply_status_or_mark_and_a_cycle_ends() {
     doc.update_dict(c1_ref, |d| d.set(b"IRT".to_vec(), Object::Ref(c1_ref))).unwrap();
     assert!(!takes_no_reply(&doc, 0, c1));
     add_reply(&mut doc, 0, c1, "b", "Bob", &meta("c2")).unwrap();
+}
+
+/// Held pages answer for a file whose `/Count` is wrong (a common damage) without the debug check
+/// taking them for another document's: it checks them against a walk of the page tree.
+#[test]
+fn held_pages_answer_for_a_file_with_a_wrong_page_count() {
+    let doc = document_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 5 /MediaBox [0 0 612 792] >>",
+        b"<< /Type /Page /Parent 2 0 R >>",
+        b"<< /Type /Page /Parent 2 0 R >>",
+    ]);
+    let refs = page_refs(&doc).unwrap();
+    assert_eq!(refs.len(), 2);
+    let held = with_page_refs(refs.clone(), || (page_refs(&doc).unwrap(), page_ref(&doc, 1).unwrap()));
+    assert_eq!(held, (refs.clone(), refs[1]));
+}
+
+/// Another document's pages held by mistake stop a debug build at the first lookup.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "held pages belong to another document")]
+fn held_pages_of_another_document_stop_a_debug_build() {
+    // Same page count as `fixture`, other page objects (5 and 6, not 3 and 4).
+    let other = document_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [5 0 R 6 0 R] /Count 2 /MediaBox [0 0 612 792] >>",
+        b"null",
+        b"null",
+        b"<< /Type /Page /Parent 2 0 R >>",
+        b"<< /Type /Page /Parent 2 0 R >>",
+    ]);
+    let doc = fixture();
+    let held = page_refs(&other).unwrap();
+    with_page_refs(held, || page_ref(&doc, 0).ok());
 }

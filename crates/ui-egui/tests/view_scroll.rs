@@ -1,4 +1,7 @@
 //! Wheel scrolling after the View commands, whether they come from the palette or run directly.
+// These drive the upstream app on the user's own files; a host-lock build opens nothing without
+// its embedding page (host_lock.rs), so they run only in the upstream build.
+#![cfg(not(feature = "host-lock"))]
 
 use egui_kittest::Harness;
 use pdfcraft_ui_egui::PdfCraftApp;

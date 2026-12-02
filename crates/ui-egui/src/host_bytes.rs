@@ -288,8 +288,7 @@ mod tests {
         let (_, id) = h.state().active_ids().unwrap();
         let bytes = h.state().session.save_bytes(id).unwrap();
         assert_eq!(h.state().deliver_to_host(id, "a.pdf", &bytes, false), Some(Ok(())));
-        let flags = flags.borrow().clone();
-        flags
+        flags.borrow().clone()
     }
 
     #[test]

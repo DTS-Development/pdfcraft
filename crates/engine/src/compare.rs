@@ -175,7 +175,7 @@ pub fn overlay_page_styled_into(
     let (sc, sh) = (style.strength_current.clamp(0.0, 1.0), style.strength_chosen.clamp(0.0, 1.0));
     out.clear();
     out.resize(width as usize * height as usize * 4, 255);
-    fn row<'a>(img: (&'a [u8], u32, u32), y: u32) -> &'a [u8] {
+    fn row(img: (&[u8], u32, u32), y: u32) -> &[u8] {
         if y >= img.2 {
             return &[];
         }
@@ -520,7 +520,7 @@ mod overlay_tests {
     #[test]
     fn different_sizes_align_at_the_corner_and_the_canvas_covers_both() {
         let small = strip(&[0]);
-        let big = vec![0, 0, 0, 255].repeat(8);
+        let big = [0, 0, 0, 255].repeat(8);
         let out = overlay_page((&small, 4, 1), (&big, 4, 2), 4, 2);
         assert_eq!(out.len(), 4 * 2 * 4);
         assert_eq!(px(&out, 0), OVERLAY_SAME);

@@ -510,22 +510,17 @@ impl PdfCraftApp {
             (Edit::SetFieldValue { name, .. }, Some(draft)) => *name == draft.name,
             _ => false,
         };
-        // A host-armed stamp is only "placed" if the edit is accepted.
-        let host_stamp = match &edit {
-            Edit::AddCustomStamp { page, extra: Some(_), .. } => Some(*page),
-            _ => None,
-        };
-        let accepted = self.apply_edit(edit.clone());
-        if let Some(page) = host_stamp {
-            let outcome = if accepted {
-                Ok(page)
-            } else {
-                Err(self.toast.as_ref().map(|(m, _)| m.clone()).unwrap_or_else(|| "the stamp could not be placed".to_string()))
-            };
+        // A host-armed stamp is only "placed" if the edit is accepted, and the host hears where it landed.
+        let accepted = if matches!(&edit, Edit::AddCustomStamp { extra: Some(_), .. }) {
+            let outcome = self.apply_placing_one(edit.clone(), "the stamp could not be placed");
+            let accepted = outcome.is_ok();
             if let Some(view) = self.views.get_mut(i) {
                 view.host_stamp_outcome = Some(outcome);
             }
-        }
+            accepted
+        } else {
+            self.apply_edit(edit.clone())
+        };
         if accepted {
             // Tab can wrap to the same field (including another widget of that field).
             // Its new editor was opened before this edit ran, so it still holds the old
@@ -1104,6 +1099,7 @@ fn is_form_edit(edit: &Edit) -> bool {
 /// email and are deleted with the cache. Apple Mail opens one from `Mail Downloads/<UUID>/` in
 /// its sandbox container, where other apps can't write, so saving there fails (#2751). Matched on
 /// either separator and in any case, so it can be tested on every platform.
+#[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) fn is_mail_temp_copy(path: &str) -> bool {
     let p = path.replace('\\', "/").to_ascii_lowercase();
     p.contains("/inetcache/content.outlook/")

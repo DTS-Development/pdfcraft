@@ -136,7 +136,7 @@ fn main() {
 /// Whether a keydown is one the editor uses itself (Cmd/Ctrl+F find, Cmd/Ctrl+G and Shift+G next/previous)
 /// and eframe leaves to the browser, which would open its own find bar next to the editor's. Copy, paste
 /// and the rest are not blocked.
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(any(all(target_arch = "wasm32", feature = "host-lock"), test))]
 fn blocks_browser_default(ctrl: bool, meta: bool, alt: bool, key: &str, code: &str) -> bool {
     // `key` follows the layout (a Korean layout reports "ㄹ" or "Process"), `code` is the physical key.
     // Ctrl+Cmd together is left alone: Chrome on a Mac uses Ctrl+Cmd+F for full screen.
@@ -271,9 +271,20 @@ async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
 ///   the page as shown (turned by its `/Rotate`, origin top-left) and must lie inside the page.
 ///   `width` and `height` come together or not at all; without them the PNG's pixels are points
 ///   and the longer side is cut to 200 pt, the ratio kept. `meta` is stored as `/PpmStamp`. The
-///   stamp is one undoable edit. Reported with `pdfcraft:stamp-placed` `{ id, page }`, or
+///   stamp is one undoable edit. Reported with `pdfcraft:stamp-placed` `{ id, page, x, y, width, height }`
+///   (where it landed, in the same space), or
 ///   `pdfcraft:stamp-failed` `{ id, error }` when it is refused (no document, comments not
 ///   allowed, page out of range, bad numbers, start outside the page, or the `stamp-add` checks).
+/// - `pdfcraft:stamps-place` (from the parent): `{ id, pages, x, y, width?, height?, fit?, name, bytes, meta }`
+///   stamps the same PNG on many pages at once, as `stamp-place` does on one: `pages` is a list of pages
+///   counted from 0 (1 to 5000, no page twice) or `"all"` (a document of at most 5000 pages). The picture is
+///   embedded once for all, and all the stamps are one undoable edit: one page that fails stamps none. With
+///   `fit: true` a stamp larger than a page is shrunk to it (ratio kept) and moved to lie inside it, instead of
+///   refusing a page it doesn't start on. Reported with `pdfcraft:stamps-placed`
+///   `{ id, stamps: [{ page, x, y, width, height }] }` in page order, or `pdfcraft:stamp-failed` `{ id, error }`
+///   (pages named in it count from 1). Pages x (PNG + meta) may come to at most 64 MB: every stamp goes to
+///   `annots-changed` with its own copy of the picture. A `pdfcraft:stamp-cancel` `{ id }` that arrives before
+///   the batch is taken drops it (answered with `stamp-failed`).
 /// - `pdfcraft:sign-in-box` (from the parent): `{ id, annotId, page, x, y, width?, height?, name, bytes, meta }`
 ///   signs in the sign box `annotId` (its `/NM`; it must be a FreeText with `/PpmSignRole` on `page`, and
 ///   not locked): the same as `stamp-place`, but in one edit the sign box is removed and the stamp put
@@ -326,7 +337,7 @@ async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
 ///   `/Subj`, else its XFDF tag name such as `square`, cut to 100 UTF-16 units: the same value as an `annots-changed` upsert's
 ///   `subtype`; absent for a kind with no XFDF form; `page` from 0, `rect` `{ x, y, width,
 ///   height }` in points on the page as shown, top-left origin, like `sign-box-selected`).
-/// - `pdfcraft:stamp-armed` `{ id }`, `pdfcraft:stamp-placed` `{ id, page }`,
+/// - `pdfcraft:stamp-armed` `{ id }`, `pdfcraft:stamp-placed` `{ id, page, x, y, width, height }` (where the stamp or sign box landed, as in `stamp-place`),
 ///   `pdfcraft:stamp-cancelled` `{ id }` and `pdfcraft:stamp-failed` `{ id, error }` (to the
 ///   parent) report how a stamp request went.
 /// - `pdfcraft:compare` (from the parent): `{ id, old: { name, bytes }, new: { name, bytes }, mode?, policy?, overlay?, side?, view?, lockView? }`
@@ -370,6 +381,15 @@ async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
 ///   rects of `goto`) or `pdfcraft:page-info-failed` `{ id, error }` (no document).
 ///   `pdfcraft:page-changed` `{ page }` (to the parent, page from 0) follows the page being read: once when the
 ///   first page of a document is drawn, then whenever it changes or another document comes to the front.
+/// - `pdfcraft:pointer-coords` (from the parent): `{ enabled, show? }` turns on (`true`) or off telling where the
+///   pointer is on a page and where a page is clicked, for every document, also those opened later, until it is sent
+///   again; off at start. While on, `pdfcraft:pointer-moved` `{ page, x, y }` (to the parent) says where the pointer is:
+///   page from 0, `x`, `y` in points on the page as shown (the space of `stamp-place`, the crop box's top-left corner at
+///   0, 0, upright whatever the page's `/Rotate` or the view's turn), or `{ page: null }` off every page (between pages,
+///   outside the document area, or with a dialog, menu or popup over it). At most one a frame, only when it changed.
+///   `pdfcraft:page-clicked` `{ page, x, y }` follows every click (no drag) of the primary button on a page, also on a
+///   comment (after its `annot-clicked`), a link or with a tool armed; the click still does what it does. With
+///   `show: true` the place is also written next to the pointer.
 /// - `pdfcraft:opened` (to the parent): once for each `pdfcraft:open`, when a page of that document was first drawn
 ///   (`ready` only says the app listens).
 /// - `pdfcraft:dirty` (to the parent): `{ dirty }` whenever unsaved work appears or goes away.
@@ -438,6 +458,7 @@ mod host {
         }
 
         /// Hear `pdfcraft:open` from the parent and queue the file like a `?file=` download.
+        #[allow(clippy::too_many_arguments)]
         pub fn listen(
             &self,
             inbox: pdfcraft_ui_egui::Inbox,
@@ -548,6 +569,19 @@ mod host {
                     Some("pdfcraft:stamp-place") => {
                         let id = string(&data, "id").unwrap_or_default();
                         match stamp_place(&data) {
+                            Ok(command) => {
+                                if let Ok(mut q) = stamps.lock() {
+                                    q.push(command);
+                                }
+                                ctx.request_repaint();
+                            }
+                            Err(error) => bridge.post_stamp(&pdfcraft_ui_egui::StampEvent::Failed { id, error }),
+                        }
+                        return;
+                    }
+                    Some("pdfcraft:stamps-place") => {
+                        let id = string(&data, "id").unwrap_or_default();
+                        match stamps_place(&data) {
                             Ok(command) => {
                                 if let Ok(mut q) = stamps.lock() {
                                     q.push(command);
@@ -722,8 +756,16 @@ mod host {
             use pdfcraft_ui_egui::StampEvent as E;
             let fields = match event {
                 E::Armed { id } => vec![("type", "pdfcraft:stamp-armed".into()), ("id", id.as_str().into())],
-                E::Placed { id, page } => {
-                    vec![("type", "pdfcraft:stamp-placed".into()), ("id", id.as_str().into()), ("page", JsValue::from_f64(*page as f64))]
+                E::Placed { id, at } => {
+                    let mut fields = vec![("type", "pdfcraft:stamp-placed".into()), ("id", id.as_str().into())];
+                    fields.extend(placement_fields(at));
+                    fields
+                }
+                E::PlacedMany { id, stamps } => {
+                    let list: js_sys::Array = stamps.iter().filter_map(|at| message(&placement_fields(at))).collect();
+                    // A stamp left out would read as a shorter batch; building a plain object doesn't fail.
+                    debug_assert_eq!(list.length() as usize, stamps.len());
+                    vec![("type", "pdfcraft:stamps-placed".into()), ("id", id.as_str().into()), ("stamps", list.into())]
                 }
                 E::Cancelled { id } => vec![("type", "pdfcraft:stamp-cancelled".into()), ("id", id.as_str().into())],
                 E::Failed { id, error } => {
@@ -834,7 +876,7 @@ mod host {
             Box::new(move |event| bridge.post_view(event))
         }
 
-        /// Hear `pdfcraft:goto`, `pdfcraft:highlight`, `pdfcraft:highlight-clear` and `pdfcraft:page-info` from the parent. A request that
+        /// Hear `pdfcraft:goto`, `pdfcraft:highlight`, `pdfcraft:highlight-clear`, `pdfcraft:page-info` and `pdfcraft:pointer-coords` from the parent. A request that
         /// can't be read is answered with its `-failed` message when it has an `id`.
         pub fn listen_view(&self, views: pdfcraft_ui_egui::ViewInbox, ctx: egui::Context) {
             let bridge = self.clone();
@@ -846,7 +888,7 @@ mod host {
                 }
                 let data = event.data();
                 let Some(kind) = string(&data, "type") else { return };
-                let Some(name) = kind.strip_prefix("pdfcraft:").filter(|n| matches!(*n, "goto" | "highlight" | "highlight-clear" | "page-info"))
+                let Some(name) = kind.strip_prefix("pdfcraft:").filter(|n| matches!(*n, "goto" | "highlight" | "highlight-clear" | "page-info" | "pointer-coords"))
                 else {
                     return;
                 };
@@ -880,7 +922,7 @@ mod host {
             }
         }
 
-        /// Tell the parent about the view: `pdfcraft:opened`, `goto-done`, `goto-failed`, `highlight-done`, `highlight-failed`, `page-info-done`, `page-info-failed`, `page-changed`.
+        /// Tell the parent about the view: `pdfcraft:opened`, `goto-done`, `goto-failed`, `highlight-done`, `highlight-failed`, `page-info-done`, `page-info-failed`, `page-changed`, `pointer-moved`, `page-clicked`.
         pub fn post_view(&self, event: &pdfcraft_ui_egui::ViewEvent) {
             let (name, fields) = event.to_message();
             let mut pairs: Vec<(&str, JsValue)> = vec![("type", format!("pdfcraft:{name}").into())];
@@ -889,10 +931,16 @@ mod host {
                     pairs.push((key, text.into()));
                 }
             }
-            // Numbers (`current`, `page`) and the page list of `page-info-done`.
-            for key in ["current", "page"] {
-                if let Some(n) = fields.get(key).and_then(|v| v.as_f64()) {
-                    pairs.push((key, n.into()));
+            // Numbers (`current`, `page`, `x`, `y`), a `page` of null (`pointer-moved` off every page) and the page list of `page-info-done`.
+            for key in ["current", "page", "x", "y"] {
+                match fields.get(key) {
+                    Some(serde_json::Value::Null) => pairs.push((key, JsValue::NULL)),
+                    Some(v) => {
+                        if let Some(n) = v.as_f64() {
+                            pairs.push((key, n.into()));
+                        }
+                    }
+                    None => {}
                 }
             }
             if let Some(list) = fields.get("pages").and_then(|v| v.as_array()) {
@@ -1011,6 +1059,12 @@ mod host {
                 }
             })
         }
+    }
+
+    /// `page` (from 0) and `x`, `y`, `width`, `height` (points on the page as shown) of a placed stamp.
+    fn placement_fields(at: &pdfcraft_ui_egui::StampPlacement) -> Vec<(&'static str, JsValue)> {
+        let [x, y, width, height] = at.rect;
+        vec![("page", JsValue::from_f64(at.page as f64)), ("x", x.into()), ("y", y.into()), ("width", width.into()), ("height", height.into())]
     }
 
     fn message(fields: &[(&str, JsValue)]) -> Option<js_sys::Object> {
@@ -1185,6 +1239,61 @@ mod host {
             bytes: array.to_vec(),
             meta: text("meta")?,
         })
+    }
+
+    /// Read a `pdfcraft:stamps-place` message: a `stamp-place` with `pages` (whole numbers from 0, or
+    /// `"all"`) for `page` and an optional `fit`; the error is what the parent is told.
+    fn stamps_place(data: &JsValue) -> Result<pdfcraft_ui_egui::StampCommand, String> {
+        let get = |key: &str| js_sys::Reflect::get(data, &JsValue::from_str(key)).unwrap_or(JsValue::UNDEFINED);
+        let text = |key: &str| get(key).as_string().ok_or_else(|| format!("{key} must be a string"));
+        let number = |key: &str| get(key).as_f64().ok_or_else(|| format!("{key} must be a number"));
+        let given = |key: &str| !get(key).is_undefined() && !get(key).is_null();
+        let size = match (given("width"), given("height")) {
+            (true, true) => Some((number("width")?, number("height")?)),
+            (false, false) => None,
+            _ => return Err("width and height must be given together".into()),
+        };
+        let fit = match get("fit") {
+            v if v.is_undefined() || v.is_null() => false,
+            v => v.as_bool().ok_or("fit must be a boolean")?,
+        };
+        let pages = get("pages");
+        let pages = if pages.as_string().as_deref() == Some("all") {
+            None
+        } else if let Some(list) = pages.dyn_ref::<js_sys::Array>() {
+            // Look at the length before reading the items.
+            if list.length() as usize > pdfcraft_ui_egui::MAX_BATCH_PAGES {
+                return Err(format!("at most {} pages at once", pdfcraft_ui_egui::MAX_BATCH_PAGES));
+            }
+            let whole =
+                |v: JsValue| v.as_f64().filter(|p| p.is_finite() && *p >= 0.0 && p.fract() == 0.0 && *p <= f64::from(u32::MAX)).map(|p| p as usize);
+            Some(list.iter().map(whole).collect::<Option<Vec<_>>>().ok_or("pages must be whole numbers from 0")?)
+        } else {
+            return Err("pages must be a list of pages or \"all\"".into());
+        };
+        let bytes = get("bytes");
+        let array = if let Some(array) = bytes.dyn_ref::<js_sys::Uint8Array>() {
+            array.clone()
+        } else if bytes.is_instance_of::<js_sys::ArrayBuffer>() {
+            js_sys::Uint8Array::new(&bytes)
+        } else {
+            return Err("bytes must be a Uint8Array or ArrayBuffer".into());
+        };
+        // Look at the length before copying anything into wasm memory.
+        if array.length() as usize > pdfcraft_ui_egui::MAX_PNG_BYTES {
+            return Err(format!("the stamp is too large (at most {} MB)", pdfcraft_ui_egui::MAX_PNG_BYTES >> 20));
+        }
+        Ok(pdfcraft_ui_egui::StampCommand::PlaceMany(pdfcraft_ui_egui::StampBatch {
+            id: text("id")?,
+            pages,
+            x: number("x")?,
+            y: number("y")?,
+            size,
+            fit,
+            name: text("name")?,
+            bytes: array.to_vec(),
+            meta: text("meta")?,
+        }))
     }
 
     /// Read a `pdfcraft:sign-in-box` message: a `stamp-place` plus the `annotId` of the sign box it signs.

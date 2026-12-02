@@ -443,12 +443,12 @@ fn an_export_stops_writing_at_its_total_budget() {
     let src = note_with_attachment(300_000);
     let index = list_annotations(&src).into_iter().find(|e| e.nm.as_deref() == Some("att")).unwrap().index;
     let req = ExportRequest { page: 0, index, name: "att", in_reply_to: None };
-    let one = utf16_len(&export_positions_with(&src, &[req.clone()], 2_000_000).remove(0).unwrap().xfdf);
-    let out = export_positions_within(&src, &[req.clone(), req.clone(), req.clone()], 2_000_000, one);
+    let one = utf16_len(&export_positions_with(&src, std::slice::from_ref(&req), 2_000_000).remove(0).unwrap().xfdf);
+    let out = export_positions_within(&src, &[req, req, req], 2_000_000, one);
     // The budget is checked before each one: the second still fits (one written is not over one), the third doesn't.
     assert!(out[0].is_ok() && out[1].is_ok(), "{:?}", out.iter().map(|r| r.is_ok()).collect::<Vec<_>>());
     assert!(matches!(out[2], Err(DataError::OverBudget { max }) if max == one));
-    let out = export_positions_within(&src, &[req.clone(), req.clone()], 2_000_000, one - 1);
+    let out = export_positions_within(&src, &[req, req], 2_000_000, one - 1);
     assert!(out[0].is_ok() && matches!(out[1], Err(DataError::OverBudget { .. })));
 }
 
@@ -524,14 +524,48 @@ fn an_added_sign_box_exports_the_viewer_form() {
     assert!(x.contains("ppmSignRole") && x.contains("reviewer"), "{x}");
     assert!(!x.contains("ppmSigner"), "no signer key without a signer: {x}");
     assert!(x.contains("style=\"dash\"") && x.contains("dashes=\"4,3\""), "{x}");
-    assert!(x.contains("justification=\"center\"") && x.contains("text-align: center") && x.contains("Helvetica 12pt") && x.contains("reviewer 서명란"), "{x}");
-    // The web viewer's own row has no fill (`color`) and a red text colour.
+    assert!(x.contains("justification=\"center\"") && x.contains("text-align: center") && x.contains("Helvetica 10pt") && x.contains("reviewer 서명란"), "{x}");
+    // No fill (`color`), like the web viewer's own row; a new box has quiet gray text.
     assert!(!x.contains(" color=\""), "no fill colour attribute: {x}");
-    assert!(x.contains("TextColor=\"#FF0000\"") && x.contains("FontSize=\"12\"") && x.contains("color: #FF0000"), "{x}");
+    assert!(x.contains("TextColor=\"#6B7280\"") && x.contains("FontSize=\"10\"") && x.contains("color: #6B7280"), "{x}");
     // And back in: the role and the look survive a round trip.
     let mut dst = blank();
     let again = round_trip(&src, &mut dst, "sb");
     assert!(again.xfdf.contains("ppmSignRole"), "{}", again.xfdf);
+}
+
+#[test]
+fn a_new_sign_box_is_gray_text_in_a_light_gray_dashed_border_and_keeps_it_through_xfdf() {
+    let mut src = blank();
+    pdfcraft_annot::add_sign_box(&mut src, 0, [20.0, 200.0, 200.0, 260.0], "reviewer", Some("u-kim"), "reviewer 서명란", "Ada", &meta("sb")).unwrap();
+    let look = |doc: &Document| {
+        let d = doc.get(find_by_name(doc, "sb").unwrap()).as_dict().unwrap().clone();
+        let bs = d.get(b"BS").and_then(|b| b.as_dict()).cloned().unwrap();
+        assert!(d.get(b"C").is_none(), "no fill");
+        assert_eq!(bs.get(b"W").and_then(|w| w.as_f64()), Some(1.0));
+        assert_eq!(bs.name(b"S"), Some(&b"D"[..]));
+        assert_eq!(d.int(b"Q"), Some(1), "centred");
+        let hex = |c: [f64; 3]| c.map(|v| (v * 255.0).round() as u8);
+        assert_eq!(hex(pdfcraft_annot::appearance::text_color(&d)), [0x6B, 0x72, 0x80], "text #6B7280");
+        let (border, size) = pdfcraft_annot::appearance::parse_da(&d);
+        assert_eq!(hex(border), [0x9C, 0xA3, 0xAF], "border #9CA3AF");
+        assert_eq!(size, 10.0);
+        // Drawn: the dashed border in the border gray, the text in the text gray.
+        let ap = ap_text(doc, "sb");
+        assert!(ap.contains("[4 3] 0 d") && ap.contains(" RG") && ap.contains(" rg") && !ap.contains("1 0 0 rg") && !ap.contains("0 0 0 RG"), "{ap}");
+    };
+    look(&src);
+    // Through XFDF and back (twice): the look and the saved form (role, signer) stay.
+    let mut dst = blank();
+    let again = round_trip(&src, &mut dst, "sb");
+    look(&dst);
+    let x = &again.xfdf;
+    assert!(x.contains("TextColor=\"#6B7280\"") && x.contains("FontSize=\"10\"") && x.contains("style=\"dash\"") && x.contains("dashes=\"4,3\""), "{x}");
+    assert!(x.contains("ppmSignRole") && x.contains("ppmSigner") && x.contains("u-kim") && !x.contains(" color=\""), "{x}");
+    let mut third = blank();
+    let back = round_trip(&dst, &mut third, "sb");
+    look(&third);
+    assert_eq!(back.xfdf, again.xfdf, "a second round trip changes nothing");
 }
 
 /// A sign box row as the web viewer stores it: no `color`, a red `TextColor`, a black `/DA`.

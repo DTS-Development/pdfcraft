@@ -787,6 +787,12 @@ fn tab_after(current: Option<usize>, count: usize, forward: bool) -> Option<usiz
     })
 }
 
+/// Whether top-level menu `menu` has a command the host leaves on, so it is worth opening.
+/// Always true without the host lock.
+pub(crate) fn menu_shown(app: &PdfCraftApp, menu: &str) -> bool {
+    commands::menu(menu).any(|spec| app.host_allows(spec.id))
+}
+
 /// Render a top-level menu's registered commands (with live labels, shortcuts and enablement).
 pub(crate) fn registry_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui, menu: &str) {
     for spec in commands::menu(menu) {

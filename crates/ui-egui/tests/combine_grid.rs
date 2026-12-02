@@ -1,5 +1,8 @@
 //! Headless UI tests for the Combine files grid: a thumbnail card per file, selected, moved and
 //! undone like the list's rows; thumbnails rendered lazily, a few at a time, and never stale.
+// These drive the upstream app on the user's own files; a host-lock build opens nothing without
+// its embedding page (host_lock.rs), so they run only in the upstream build.
+#![cfg(not(feature = "host-lock"))]
 
 use std::time::Duration;
 

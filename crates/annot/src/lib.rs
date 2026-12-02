@@ -658,8 +658,60 @@ impl ReviewState {
 
 // ── pages and /Annots ───────────────────────────────────────────────────────────────────────
 
+thread_local! {
+    /// The pages [`with_page_refs`] holds while its edits run.
+    static HELD_PAGES: std::cell::RefCell<Option<std::rc::Rc<[ObjRef]>>> = const { std::cell::RefCell::new(None) };
+    /// Debug builds: the document the held pages were last checked against (its address), so the walk is done once.
+    #[cfg(debug_assertions)]
+    static HELD_CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` with the page lookups answered from `refs` instead of a walk of the page tree each.
+/// Only for edits that cannot add, remove or reorder pages (a batch of stamps: each stamp would
+/// otherwise walk every page several times, making the batch quadratic in its pages).
+///
+/// The held pages answer every lookup on this thread, whatever the document: inside `f`, look up
+/// no other document's pages through this crate (debug builds check them against a walk of the page tree).
+pub fn with_page_refs<R>(refs: Vec<ObjRef>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<std::rc::Rc<[ObjRef]>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HELD_PAGES.with(|h| *h.borrow_mut() = self.0.take());
+            #[cfg(debug_assertions)]
+            HELD_CHECKED.with(|c| c.set(0));
+        }
+    }
+    #[cfg(debug_assertions)]
+    HELD_CHECKED.with(|c| c.set(0));
+    let _restore = Restore(HELD_PAGES.with(|h| h.borrow_mut().replace(refs.into())));
+    f()
+}
+
+/// The held pages, if any. Debug builds check they are `doc`'s against a walk of its page tree, once per document:
+/// not by `/Count`, which a damaged file can have wrong.
+fn held_pages(doc: &Document) -> Option<std::rc::Rc<[ObjRef]>> {
+    let held = HELD_PAGES.with(|h| h.borrow().clone())?;
+    #[cfg(debug_assertions)]
+    {
+        let at = std::ptr::from_ref(doc) as usize;
+        if HELD_CHECKED.with(|c| c.get()) != at {
+            debug_assert!(walk_page_refs(doc).is_ok_and(|walked| *walked == *held), "held pages belong to another document");
+            HELD_CHECKED.with(|c| c.set(at));
+        }
+    }
+    Some(held)
+}
+
 /// The page object of each leaf page, in order.
 pub fn page_refs(doc: &Document) -> Result<Vec<ObjRef>, AnnotError> {
+    if let Some(held) = held_pages(doc) {
+        return Ok(held.to_vec());
+    }
+    walk_page_refs(doc)
+}
+
+/// The page object of each leaf page, in order, from the page tree.
+fn walk_page_refs(doc: &Document) -> Result<Vec<ObjRef>, AnnotError> {
     let root = doc.root().ok_or(AnnotError::NoPageTree)?;
     let pages = doc.get(root).as_dict().and_then(|d| d.reference(b"Pages")).ok_or(AnnotError::NoPageTree)?;
     let mut out = Vec::new();
@@ -684,6 +736,9 @@ pub fn page_refs(doc: &Document) -> Result<Vec<ObjRef>, AnnotError> {
 }
 
 fn page_ref(doc: &Document, page: usize) -> Result<ObjRef, AnnotError> {
+    if let Some(held) = held_pages(doc) {
+        return held.get(page).copied().ok_or(AnnotError::NoSuchPage(page));
+    }
     page_refs(doc)?.get(page).copied().ok_or(AnnotError::NoSuchPage(page))
 }
 
@@ -1959,15 +2014,22 @@ fn no_sign_box_reply(doc: &Document, r: ObjRef) -> Result<(), AnnotError> {
     }
 }
 
-const SIGN_BOX_TEXT: [f64; 3] = [1.0, 0.0, 0.0];
+/// A new sign box's text colour: mid gray (#6B7280). Whole 255ths, so the hex round-trips.
+const SIGN_BOX_TEXT: [f64; 3] = [107.0 / 255.0, 114.0 / 255.0, 128.0 / 255.0];
+/// A new sign box's dashed border colour (the `/DA` colour): light gray (#9CA3AF).
+const SIGN_BOX_BORDER: [f64; 3] = [156.0 / 255.0, 163.0 / 255.0, 175.0 / 255.0];
+/// A new sign box's text size in points (a little smaller than a plain text box's 12).
+const SIGN_BOX_FONT_SIZE: f64 = 10.0;
 
-/// A sign box the way the PPM web viewer draws one: a centred, black, 1 pt dashed (4,3) text box
+/// A sign box in the PPM web viewer's form (FreeText, centred, 1 pt dashed (4,3) border, no fill)
 /// whose text and subject are `label`, with `role` kept in `/PpmSignRole` and, when given, the
-/// assigned `signer` in `/PpmSigner`. `rect` is in user space.
+/// assigned `signer` in `/PpmSigner`. `rect` is in user space. A new box gets a quiet look: gray
+/// (#6B7280) 10 pt text in a light gray (#9CA3AF) border.
+/// Boxes already saved keep the colours they carry (often the web viewer's red text).
 #[allow(clippy::too_many_arguments)]
 pub fn add_sign_box(doc: &mut Document, page: usize, rect: [f64; 4], role: &str, signer: Option<&str>, label: &str, author: &str, meta: &Meta) -> Result<usize, AnnotError> {
-    let shape = Shape::TextBox { rect, font_size: 12.0 };
-    let style = Style { color: [0.0, 0.0, 0.0], opacity: 1.0, width: 1.0, fill: None };
+    let shape = Shape::TextBox { rect, font_size: SIGN_BOX_FONT_SIZE };
+    let style = Style { color: SIGN_BOX_BORDER, opacity: 1.0, width: 1.0, fill: None };
     let index = add_annotation(doc, &NewAnnotation { page, shape, style, contents: label.to_string(), author: author.to_string() }, meta)?;
     let (_, r) = annot_ref(doc, page, index)?;
     doc.update_dict(r, |d| {
@@ -1978,7 +2040,7 @@ pub fn add_sign_box(doc: &mut Document, page: usize, rect: [f64; 4], role: &str,
         d.set(b"BS".to_vec(), Object::Dict(bs));
         d.set(b"Q".to_vec(), Object::Int(1));
         d.set(b"Subj".to_vec(), PdfString::text(label));
-        // Red text in a black box, as the web viewer draws a sign field.
+        // Gray text in a lighter gray box: present but quieter than the page's own content.
         d.set(appearance::TEXT_COLOR_KEY.to_vec(), num_array(&SIGN_BOX_TEXT));
         d.set(SIGN_ROLE_KEY.as_bytes().to_vec(), PdfString::text(role));
         if let Some(s) = signer {
@@ -1996,8 +2058,19 @@ pub const PICTURE_SOURCE_KEY: &str = "PpmImageSrc";
 
 /// Keep `bytes`, the image file behind the picture stamp at `(page, index)`, with the annotation.
 pub fn set_picture_source(doc: &mut Document, page: usize, index: usize, bytes: &[u8]) -> Result<(), AnnotError> {
+    annot_ref(doc, page, index)?;
+    let src = add_picture_source(doc, bytes);
+    link_picture_source(doc, page, index, src)
+}
+
+/// A picture file kept as it came, for [`link_picture_source`]; several stamps may share one.
+pub fn add_picture_source(doc: &mut Document, bytes: &[u8]) -> ObjRef {
+    doc.add(Object::Stream(pdfcraft_cos::Stream::from_raw(Dict::new(), bytes.to_vec())))
+}
+
+/// Point a stamp at a picture file [`add_picture_source`] kept (`/PpmImageSrc`).
+pub fn link_picture_source(doc: &mut Document, page: usize, index: usize, src: ObjRef) -> Result<(), AnnotError> {
     let (_, r) = annot_ref(doc, page, index)?;
-    let src = doc.add(Object::Stream(pdfcraft_cos::Stream::from_raw(Dict::new(), bytes.to_vec())));
     doc.update_dict(r, |d| d.set(PICTURE_SOURCE_KEY.as_bytes().to_vec(), Object::Ref(src)))?;
     Ok(())
 }

@@ -7,9 +7,12 @@
 
 use std::sync::Arc;
 
+#[cfg(not(target_arch = "wasm32"))]
 use egui::{Align, Layout};
 
-use crate::{PdfCraftApp, theme, widgets};
+use crate::PdfCraftApp;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{theme, widgets};
 
 /// Where every PdfCraft release is listed.
 pub const RELEASES_PAGE: &str = "https://github.com/storytold/pdfcraft/releases";
@@ -45,18 +48,19 @@ fn parse(v: &str) -> Option<(u64, u64, u64)> {
     parts.next().is_none().then_some(version)
 }
 
-/// Where a check is.
+/// Where a check is. The web build never checks (it opens the releases page), so it has no state.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) enum Check {
     #[default]
     Idle,
-    #[cfg(not(target_arch = "wasm32"))]
     Running(std::sync::mpsc::Receiver<Result<Release, String>>),
     Done(Result<Release, String>),
 }
 
 #[derive(Default)]
 pub(crate) struct Updates {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) check: Check,
     /// The Updates dialog is showing.
     pub(crate) open: bool,
@@ -107,7 +111,12 @@ impl PdfCraftApp {
     }
 }
 
+/// The Updates dialog. The web build never opens it (Help ▸ Check for updates opens the releases page).
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn dialog(_app: &mut PdfCraftApp, _ctx: &egui::Context) {}
+
 /// The Updates dialog.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn dialog(app: &mut PdfCraftApp, ctx: &egui::Context) {
     if !app.updates.open {
         return;
