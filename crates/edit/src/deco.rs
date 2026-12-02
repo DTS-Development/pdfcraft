@@ -94,6 +94,11 @@ pub fn decos(doc: &Document, page: usize) -> Vec<Deco> {
     spans(doc, &p).2.into_iter().map(|(d, _)| d).collect()
 }
 
+/// [`decos`] of every page, walking the page list once (not once per page).
+pub fn decos_all(doc: &Document) -> Vec<Vec<Deco>> {
+    pdfcraft_model::pages(doc).iter().map(|p| spans(doc, p).2.into_iter().map(|(d, _)| d).collect()).collect()
+}
+
 /// Remove the decorations at these places of [`decos`]' list.
 pub fn remove_decos(doc: &mut Document, page: usize, which: &[usize]) -> Result<(), EditError> {
     let p = pdfcraft_model::pages(doc).into_iter().nth(page).ok_or(EditError::NoSuchPage(page))?;

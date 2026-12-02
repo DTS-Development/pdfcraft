@@ -53,7 +53,15 @@ struct Reset {
 struct Mirror {
     session: Session,
     id: DocId,
+    /// Changes waiting to go in, in order, and when the first of them came (seconds). Putting a change in reads the
+    /// whole file, so they go in together on a frame with nothing else to do, before a save, or after
+    /// [`MIRROR_WAIT_SECS`].
+    queue: Vec<Vec<SyncOp>>,
+    since: f64,
 }
+
+/// Longest a change waits before it goes in the confirmed copy, when no frame is free.
+const MIRROR_WAIT_SECS: f64 = 2.0;
 
 #[derive(Default)]
 pub(crate) struct HostSync {
@@ -116,8 +124,10 @@ impl PdfCraftApp {
             return;
         }
         self.take_unordered();
+        let mut busy = false;
         // The guard is dropped inside the closure: the inbox is not locked while a message is handled.
         while let Some(m) = self.sync_inbox.lock().ok().and_then(|mut q| q.pop_front()) {
+            busy = true;
             if !self.handle_sync(&m) {
                 // It waits (for ids or a page's content): back to the front, in order.
                 if let Ok(mut q) = self.sync_inbox.lock() {
@@ -127,6 +137,7 @@ impl PdfCraftApp {
             }
         }
         self.flush_sync();
+        self.sync_mirror_idle(busy);
     }
 
     /// Ids and blobs are not ordered with the changes: handle the ones that came before the next open now, so a change
@@ -338,7 +349,7 @@ impl PdfCraftApp {
             Ok(id)
         });
         match made {
-            Ok(id) => Some(Mirror { session, id }),
+            Ok(id) => Some(Mirror { session, id, queue: Vec::new(), since: 0.0 }),
             Err(e) => {
                 log::warn!("sync: the confirmed copy could not be opened: {e}");
                 None
@@ -346,19 +357,50 @@ impl PdfCraftApp {
         }
     }
 
-    /// Put a change the server ordered in the confirmed copy. A copy that cannot take it is dropped (saves then wait
-    /// for nothing to be unconfirmed) until the next reset opens a new one.
-    fn sync_mirror_apply(&mut self, doc: DocId, ops: &[SyncOp]) {
+    /// Queue a change the server ordered for the confirmed copy (see [`Mirror::queue`]), with the page content it
+    /// needs.
+    fn sync_mirror_queue(&mut self, doc: DocId, ops: &[SyncOp]) {
         let Some(m) = self.sync.mirror.as_mut() else { return };
+        if ops.is_empty() {
+            return;
+        }
         for hash in m.session.sync_missing_blobs(m.id, ops) {
             if let Some(bytes) = self.session.sync_blob(doc, &hash) {
                 let _ = m.session.sync_blob_put(m.id, &hash, bytes.as_ref().clone());
             }
         }
-        let _ = m.session.take_sync_ops(m.id);
-        if let Err(e) = m.session.sync_apply(m.id, ops) {
+        if m.queue.is_empty() {
+            m.since = now_secs();
+        }
+        m.queue.push(ops.to_vec());
+    }
+
+    /// Put the queued changes in the confirmed copy. A copy that cannot take them is dropped (saves then wait for
+    /// nothing to be unconfirmed) until the next reset opens a new one.
+    fn sync_mirror_drain(&mut self) {
+        let Some(m) = self.sync.mirror.as_mut() else { return };
+        if m.queue.is_empty() {
+            return;
+        }
+        let queue = std::mem::take(&mut m.queue);
+        if let Err(e) = m.session.sync_mirror_apply(m.id, &queue) {
             log::warn!("sync: the confirmed copy fell out of step: {e}");
             self.sync.mirror = None;
+        }
+    }
+
+    /// Once a frame: the queued changes go in when nothing else is going on (no change came this frame and no button
+    /// is held), or once the first has waited [`MIRROR_WAIT_SECS`]; otherwise look again shortly.
+    fn sync_mirror_idle(&mut self, busy: bool) {
+        let Some(m) = self.sync.mirror.as_ref() else { return };
+        if m.queue.is_empty() {
+            return;
+        }
+        let held = self.ctx.as_ref().is_some_and(|c| c.input(|i| i.pointer.any_down()));
+        if (!busy && !held) || now_secs() - m.since >= MIRROR_WAIT_SECS {
+            self.sync_mirror_drain();
+        } else if let Some(ctx) = &self.ctx {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
 
@@ -417,7 +459,7 @@ impl PdfCraftApp {
                 }
             };
             if !got.old {
-                self.sync_mirror_apply(doc, &got.confirmed);
+                self.sync_mirror_queue(doc, &got.confirmed);
             }
             if got.local.is_empty() {
                 continue;
@@ -548,6 +590,8 @@ impl PdfCraftApp {
             return None;
         }
         let rev = self.sync.client.as_ref().map(SyncClient::rev);
+        // The copy holds every confirmed change first.
+        self.sync_mirror_drain();
         let names = self.session.sync_shared_names(doc);
         let made = match (self.sync.mirror.as_mut(), rev) {
             (Some(m), Some(rev)) => {
@@ -1031,6 +1075,51 @@ mod tests {
         a.send(json!({ "type": "pdfcraft:collab-apply", "changes": [{ "rev": 1, "baseRev": 0, "own": true, "seq": sent["seq"], "data": sent["data"] }] }));
         assert_eq!(a.pictures(), 0);
         assert!(a.took("collab-rewrite").is_empty());
+    }
+
+    #[test]
+    fn confirmed_changes_go_in_the_copy_together_on_a_free_frame_or_before_a_save() {
+        let queued = |a: &Page| a.h.state().sync.mirror.as_ref().map(|m| m.queue.len());
+        let mut a = Page::joined(pdf(3), Ownership::default(), 3, 1000);
+        let mut b = Page::joined(pdf(3), Ownership::default(), 3, 100_000);
+        // b turns a page and has it confirmed: the change as the room hands it to a.
+        let turn = |b: &mut Page, page: usize, rev: u64| {
+            assert!(b.edit(Edit::RotatePages { pages: vec![page], degrees: 90 }));
+            let c = b.took("collab-changed").remove(0).0;
+            b.send(json!({ "type": "pdfcraft:collab-apply", "changes": [{ "rev": rev, "baseRev": rev - 1, "own": true, "seq": c["seq"], "data": c["data"] }] }));
+            json!({ "rev": rev, "baseRev": rev - 1, "seq": c["seq"], "data": c["data"] })
+        };
+        let changes = vec![turn(&mut b, 0, 4), turn(&mut b, 2, 5)];
+        // The frame that takes the changes leaves them queued; the shown document has them at once.
+        a.h.state().sync_inbox.lock().unwrap().push_back(json!({ "type": "pdfcraft:collab-apply", "changes": changes }));
+        a.h.step();
+        assert_eq!(queued(&a), Some(2));
+        assert_eq!((a.rotation(0), a.rotation(2)), (90, 90));
+        // The next frame with nothing to do puts them in.
+        a.h.step();
+        assert_eq!(queued(&a), Some(0));
+
+        // A save asked for in the same frame finds them in.
+        let c = turn(&mut b, 1, 6);
+        a.h.state().sync_inbox.lock().unwrap().push_back(json!({ "type": "pdfcraft:collab-apply", "changes": [c] }));
+        a.h.step();
+        assert_eq!(queued(&a), Some(1));
+        let doc = a.doc();
+        let (bytes, rev, _) = a.h.state_mut().sync_snapshot(doc).unwrap().unwrap();
+        assert_eq!(queued(&a), Some(0));
+        let mut s = Session::new();
+        let id = s.open("p.pdf", None, bytes, None).unwrap();
+        assert_eq!((s.get(id).unwrap().info.pages.iter().map(|p| p.rotation).collect::<Vec<_>>(), rev), (vec![90, 90, 90], 6));
+
+        // A busy room: changes that keep coming go in once the first has waited long enough.
+        let c = turn(&mut b, 0, 7);
+        a.h.state().sync_inbox.lock().unwrap().push_back(json!({ "type": "pdfcraft:collab-apply", "changes": [c] }));
+        a.h.step();
+        assert_eq!(queued(&a), Some(1));
+        a.h.state_mut().sync.mirror.as_mut().unwrap().since -= MIRROR_WAIT_SECS;
+        a.h.state().sync_inbox.lock().unwrap().push_back(json!({ "type": "pdfcraft:collab-sync-state-noop" }));
+        a.h.step();
+        assert_eq!(queued(&a), Some(0));
     }
 
     #[test]

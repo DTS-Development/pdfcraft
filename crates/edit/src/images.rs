@@ -218,7 +218,11 @@ impl ImageState {
 /// The images and Form artwork page `page` (0-based) draws, in drawing order.
 /// Forms stay intact: no traversal or rewriting of their internal objects is needed.
 pub fn page_images(doc: &Document, page: usize) -> Result<Vec<PageImage>, EditError> {
-    let p = page_of(doc, page)?;
+    page_images_in(doc, &page_of(doc, page)?)
+}
+
+/// [`page_images`] of a page already found (the page list is not walked again).
+fn page_images_in(doc: &Document, p: &pdfcraft_model::Page) -> Result<Vec<PageImage>, EditError> {
     let xo = xobjects(doc, &p.dict);
     let mut out = Vec::new();
     // The streams are one stream in pieces, so the graphics state and operators carry over.
@@ -502,9 +506,12 @@ pub(crate) fn selectable_images(
     page: usize,
     excluded: &std::collections::BTreeSet<ObjRef>,
 ) -> Result<Vec<(usize, PageImage)>, EditError> {
-    let p = page_of(doc, page)?;
+    selectable_images_in(doc, &page_of(doc, page)?, excluded)
+}
+
+fn selectable_images_in(doc: &Document, p: &pdfcraft_model::Page, excluded: &std::collections::BTreeSet<ObjRef>) -> Result<Vec<(usize, PageImage)>, EditError> {
     let all = streams(doc, &p.dict);
-    Ok(page_images(doc, page)?
+    Ok(page_images_in(doc, p)?
         .into_iter()
         .enumerate()
         .filter(|(_, image)| !all.get(image.stream).and_then(|(o, _)| o.as_ref()).is_some_and(|r| excluded.contains(&r)))
@@ -515,6 +522,19 @@ pub(crate) fn selectable_images(
 pub fn own_images(doc: &Document, page: usize) -> Result<Vec<(usize, PageImage)>, EditError> {
     let excluded = crate::list_added(doc).into_iter().filter(|a| a.page == page).map(|a| a.obj).collect();
     selectable_images(doc, page, &excluded)
+}
+
+/// [`own_images`] of every page, walking the page list and the added items once (not once per page).
+pub fn own_images_all(doc: &Document) -> Vec<Vec<(usize, PageImage)>> {
+    let added = crate::list_added(doc);
+    pdfcraft_model::pages(doc)
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let excluded = added.iter().filter(|a| a.page == i).map(|a| a.obj).collect();
+            selectable_images_in(doc, p, &excluded).unwrap_or_default()
+        })
+        .collect()
 }
 
 /// Find the saved graphics-state scope containing just this image and its crop. Applying

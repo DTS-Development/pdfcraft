@@ -20,10 +20,12 @@ fn name_of(value: &str) -> String {
 /// Every decoration on the pages that have an id, by register key.
 pub(crate) fn read(cos: &Cos, pages: &BTreeMap<ObjRef, u64>) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    for (i, pid) in page_ids(cos, pages).into_iter().enumerate() {
+    // Every page's decorations at once: per page, each would walk the page tree again.
+    let all = pdfcraft_edit::decos_all(cos);
+    for (pid, decos) in page_ids(cos, pages).into_iter().zip(all) {
         let Some(pid) = pid else { continue };
         let mut seen: BTreeMap<String, usize> = BTreeMap::new();
-        for d in pdfcraft_edit::decos(cos, i) {
+        for d in decos {
             let v = d.value();
             let n = seen.entry(name_of(&v)).or_insert(0);
             out.insert(format!("{PREFIX}{pid}:{}:{n}", name_of(&v)), v);

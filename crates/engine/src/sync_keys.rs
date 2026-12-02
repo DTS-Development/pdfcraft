@@ -171,6 +171,19 @@ pub(crate) fn page_ids(cos: &pdfcraft_cos::Document, base: &BTreeMap<pdfcraft_co
     pdfcraft_model::pages(cos).iter().map(|p| page_id(cos, p, base)).collect()
 }
 
+/// Where a step is applied in `sync_put_inner`'s order of passes.
+fn pass_rank(op: &SyncOp) -> u8 {
+    match op {
+        SyncOp::Pages(_) => 0,
+        SyncOp::Text(_) => 1,
+        SyncOp::Reg(r) if r.key.starts_with(crate::sync_annots::PREFIX) => 3,
+        SyncOp::Reg(r) if r.key.starts_with(crate::sync_items::PREFIX) => 4,
+        SyncOp::Reg(r) if r.key.starts_with(crate::sync_deco::PREFIX) => 5,
+        SyncOp::Reg(r) if r.key.starts_with(crate::sync_objs::PREFIX) => 6,
+        SyncOp::Reg(_) => 2,
+    }
+}
+
 /// Remove the stand-in page once another page is there. Every side does the same, so the sides agree: when
 /// two people delete the last pages between them, all end with the same one blank page, and it goes as soon
 /// as a page comes (the list the steps work on never holds it).
@@ -754,6 +767,37 @@ impl Session {
     /// `local_edit`) first; a change found here instead is an error. Returns how many changes took effect.
     pub fn sync_apply(&mut self, id: DocId, ops: &[SyncOp]) -> Result<usize, EditError> {
         self.sync_put_ops(id, ops, false)
+    }
+
+    /// Put several confirmed changes, in order, in a confirmed copy ([`Self::sync_mirror`]), in as few passes as gives
+    /// the same result as one at a time: a pass reads every page (its cost grows with the file, not the change), and
+    /// applies page steps, then text, then the registers kind by kind. Changes share a pass while none has a step of a
+    /// kind the pass applies before a kind an earlier change in it had; otherwise a new pass starts. What a pass leaves
+    /// to take is dropped (a copy has no edits of its own). Returns how many steps took effect.
+    pub fn sync_mirror_apply(&mut self, id: DocId, changes: &[Vec<SyncOp>]) -> Result<usize, EditError> {
+        if !self.doc_mut(id)?.keysync.as_ref().is_some_and(|st| st.mirror) {
+            return Err(EditError::Invalid("not a confirmed copy".into()));
+        }
+        let pass_of = |s: &mut Self, ops: &[SyncOp]| {
+            let _ = s.take_sync_ops(id);
+            s.sync_apply(id, ops)
+        };
+        let mut done = 0;
+        let mut pass: Vec<SyncOp> = Vec::new();
+        let mut highest = 0;
+        for ops in changes.iter().filter(|o| !o.is_empty()) {
+            let (low, high) = ops.iter().map(pass_rank).fold((u8::MAX, 0), |(l, h), r| (l.min(r), h.max(r)));
+            if !pass.is_empty() && low < highest {
+                done += pass_of(self, &std::mem::take(&mut pass))?;
+                highest = 0;
+            }
+            pass.extend(ops.iter().cloned());
+            highest = highest.max(high);
+        }
+        if !pass.is_empty() {
+            done += pass_of(self, &pass)?;
+        }
+        Ok(done)
     }
 
     /// After a reset (the document was opened again from a saved copy), put back the edits the client

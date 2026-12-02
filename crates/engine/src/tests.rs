@@ -8028,6 +8028,13 @@ struct Rig {
     broken: bool,
     /// Why (the last time).
     why: String,
+    /// Confirmed copies as the host keeps them, taking the server's order as peer 0 receives it: one change at a
+    /// time, and in batches ([`Session::sync_mirror_apply`], at [`Rig::settle`]). They must end the same.
+    one: (Session, DocId),
+    many: (Session, DocId),
+    queued: Vec<Vec<SyncOp>>,
+    /// The copy taking one change at a time was told to resync: the copies are not compared.
+    mirror_broken: bool,
 }
 
 impl Rig {
@@ -8042,7 +8049,54 @@ impl Rig {
                 Peer { s, id, client: craft_collab_ot::client::SyncClient::new(0, 0), cursor: 0, model }
             })
             .collect();
-        Rig { peers, log: Vec::new(), blobs: Default::default(), stand_ins: 0, broken: false, why: String::new() }
+        let mirror = || {
+            let mut s = Session::new().with_clock(|| 1_700_000_000);
+            let id = s.open("p.pdf", None, Arc::new(bytes.to_vec()), None).unwrap();
+            s.sync_keys_open(id, None).unwrap();
+            s.sync_mirror(id);
+            (s, id)
+        };
+        Rig {
+            peers,
+            log: Vec::new(),
+            blobs: Default::default(),
+            stand_ins: 0,
+            broken: false,
+            why: String::new(),
+            one: mirror(),
+            many: mirror(),
+            queued: Vec::new(),
+            mirror_broken: false,
+        }
+    }
+    /// A confirmed change for the copies: one goes in now, the other waits for the batch.
+    fn confirmed(&mut self, ops: &[SyncOp]) {
+        for (s, id) in [&mut self.one, &mut self.many] {
+            for h in s.sync_missing_blobs(*id, ops) {
+                s.sync_blob_put(*id, &h, self.blobs[&h].to_vec()).unwrap();
+            }
+        }
+        if !self.mirror_broken {
+            let (s, id) = &mut self.one;
+            let _ = s.take_sync_ops(*id);
+            if s.sync_apply(*id, ops).is_err() {
+                self.mirror_broken = true;
+            }
+        }
+        self.queued.push(ops.to_vec());
+    }
+    /// The batch goes in; both copies hold the same file.
+    fn mirrors_agree(&mut self) {
+        let queued = std::mem::take(&mut self.queued);
+        let (s, id) = &mut self.many;
+        let batched = s.sync_mirror_apply(*id, &queued);
+        if self.broken || self.mirror_broken {
+            return;
+        }
+        batched.unwrap();
+        let (a, ai) = &mut self.one;
+        let (b, bi) = &mut self.many;
+        assert!(a.sync_save_bytes_without(*ai, &Default::default()).unwrap() == b.sync_save_bytes_without(*bi, &Default::default()).unwrap(), "the batched copy differs");
     }
     /// The page ids the document holds, without the stand-in page that keeps a document from being empty.
     fn tables_match(&self, who: usize, what: &str) {
@@ -8123,6 +8177,11 @@ impl Rig {
             let p = &mut self.peers[who];
             let entry = craft_collab_ot::client::Entry { rev, base, own: from == who, ops };
             let r = p.client.receive(&entry).unwrap();
+            if who == 0 && !r.old {
+                let confirmed = r.confirmed.clone();
+                self.confirmed(&confirmed);
+            }
+            let p = &mut self.peers[who];
             if r.old || r.own {
                 continue;
             }
@@ -8155,6 +8214,7 @@ impl Rig {
                 self.deliver(who);
             }
         }
+        self.mirrors_agree();
     }
 }
 

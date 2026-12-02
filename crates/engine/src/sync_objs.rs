@@ -63,17 +63,20 @@ fn pictures(cos: &Cos, page: usize) -> Vec<(usize, PageImage)> {
 }
 
 /// The names the page keeps for its pictures, when it keeps as many as it draws.
-fn kept_ids(cos: &Cos, page: usize, count: usize) -> Option<Vec<u64>> {
-    let p = pdfcraft_model::pages(cos).into_iter().nth(page)?;
+fn kept_ids(cos: &Cos, p: &pdfcraft_model::Page, count: usize) -> Option<Vec<u64>> {
     let ids: Vec<u64> = cos.resolve(p.dict.get(IDS)?).as_array()?.iter().map(|o| o.as_int().and_then(|v| u64::try_from(v).ok())).collect::<Option<_>>()?;
     (ids.len() == count).then_some(ids)
 }
 
 /// The names of page `page`'s pictures: kept ones, or their places (1, 2, …) when the page keeps none.
 fn ids_of(cos: &Cos, page: usize, count: usize) -> Option<Vec<u64>> {
-    let p = pdfcraft_model::pages(cos).into_iter().nth(page)?;
+    ids_in(cos, &pdfcraft_model::pages(cos).into_iter().nth(page)?, count)
+}
+
+/// [`ids_of`] of a page already found.
+fn ids_in(cos: &Cos, p: &pdfcraft_model::Page, count: usize) -> Option<Vec<u64>> {
     match p.dict.get(IDS) {
-        Some(_) => kept_ids(cos, page, count),
+        Some(_) => kept_ids(cos, p, count),
         None => Some((1..=count as u64).collect()),
     }
 }
@@ -111,10 +114,11 @@ pub(crate) struct Blobs<'a> {
     pub told: Option<&'a BTreeMap<String, String>>,
 }
 
-fn value(cos: &Cos, page: usize, img: &PageImage, blobs: &mut Blobs, key: &str) -> String {
+fn value(cos: &Cos, page: &pdfcraft_model::Page, img: &PageImage, blobs: &mut Blobs, key: &str) -> String {
     let x = content_hash(cos, img, blobs.hashes);
     // A crop the picture has of its own; an uncropped one shows the page's box, which is the page's, not the picture's.
-    let crop = img.clip_rect.filter(|c| page_box(cos, page).is_none_or(|b| !near(c, &b)));
+    let page_box = page.crop(cos);
+    let crop = img.clip_rect.filter(|c| !near(c, &page_box));
     let mut v = serde_json::json!({
         "m": img.matrix.map(r4),
         "c": crop.map(|c| c.map(r4)),
@@ -143,7 +147,7 @@ fn value(cos: &Cos, page: usize, img: &PageImage, blobs: &mut Blobs, key: &str) 
 
 /// The content hashes of every picture the pages draw.
 pub(crate) fn base_contents(cos: &Cos, hashes: &mut Hashes) -> BTreeSet<String> {
-    (0..pdfcraft_model::pages(cos).len()).flat_map(|i| pictures(cos, i)).map(|(_, img)| content_hash(cos, &img, hashes)).collect()
+    pdfcraft_edit::own_images_all(cos).into_iter().flatten().map(|(_, img)| content_hash(cos, &img, hashes)).collect()
 }
 
 /// The blob a register value points at (a replaced picture's).
@@ -154,22 +158,23 @@ pub(crate) fn blob_of(value: &str) -> Option<String> {
 /// Every picture register of the pages that have an id. A page whose pictures cannot all be named is in `unnamed`.
 pub(crate) fn read(cos: &Cos, pages: &BTreeMap<ObjRef, u64>, blobs: &mut Blobs, unnamed: &mut Vec<usize>) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
+    // The page list and the pictures are found once for all pages: per page, each would walk the page tree again.
+    let all = pdfcraft_model::pages(cos);
+    let mut pics_of = pdfcraft_edit::own_images_all(cos);
     for (i, pid) in page_ids(cos, pages).into_iter().enumerate() {
-        let Some(pid) = pid else { continue };
-        let pics = pictures(cos, i);
-        let Some(ids) = ids_of(cos, i, pics.len()) else {
+        let (Some(pid), Some(p)) = (pid, all.get(i)) else { continue };
+        let pics = pics_of.get_mut(i).map(std::mem::take).unwrap_or_default();
+        let Some(ids) = ids_in(cos, p, pics.len()) else {
             unnamed.push(i);
             continue;
         };
         for (id, (_, img)) in ids.iter().zip(&pics) {
             let key = format!("{PREFIX}{pid}:{id}");
-            let v = value(cos, i, img, blobs, &key);
+            let v = value(cos, p, img, blobs, &key);
             out.insert(key, v);
         }
-        if let Some(p) = pdfcraft_model::pages(cos).get(i) {
-            for id in int_list(cos, p, GONE) {
-                out.insert(format!("{PREFIX}{pid}:{id}{GONE_KEY}"), "1".into());
-            }
+        for id in int_list(cos, p, GONE) {
+            out.insert(format!("{PREFIX}{pid}:{id}{GONE_KEY}"), "1".into());
         }
     }
     out
