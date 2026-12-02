@@ -404,9 +404,10 @@ async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
 ///   `{ seq, region: "doc", kind: "ops", data: { v: 1, ops, blobs }, baseRev }`, `pdfcraft:collab-id-lease` `{ n, minFrom }`,
 ///   `pdfcraft:collab-resync` `{ reason }`, `pdfcraft:collab-meta` `{ meta }`, `pdfcraft:collab-rewrite` `{ bytes, rev, meta }` (the
 ///   whole document rewritten here, a transferred `ArrayBuffer`; sent only with nothing unconfirmed, edits wait for the result),
-///   `pdfcraft:collab-blob-out` `{ hash, b64 }` and `pdfcraft:collab-need-blob` `{ hash }` go to it. A `request-bytes` `save` of such a
-///   document is the room's copy: `pdfcraft:bytes` with `collab: { rev, meta }` (annotations an `annotSync` host keeps are left out),
-///   or `bytes-failed` with reason `unconfirmed` while the server has not confirmed all of this side's edits.
+///   `pdfcraft:collab-blob-out` `{ hash, b64 }` and `pdfcraft:collab-need-blob` `{ hash }` go to it. A `request-bytes` `save` with
+///   `snapshot: true` asks for the room's copy: `pdfcraft:bytes` with `collab: { rev, meta }`, made from what the server confirmed
+///   (this side's unconfirmed edits and the annotations an `annotSync` host keeps are left out), and nothing is marked saved;
+///   `bytes-failed` `not-ready` when the document does not take part. A `save` without it is the user's save, as without `sync`.
 /// - `pdfcraft:open` also takes `live` (send `edited`, default false), `cursors` (send and draw places, default false) and `keepView` (also replaces the open documents, as `replace` does, but is refused with `pdfcraft:failed` `{ error: "unsaved-changes: ..." }` while any of them has unsaved work; puts the page, scroll, zoom and layout of the one shown back on the new one as far as it has the places, default false). `ready` lists them in `openOptions`.
 /// - `pdfcraft:failed` (to the parent): `{ error }` when the app couldn't start.
 ///
@@ -548,7 +549,8 @@ mod host {
                         match (id, purpose) {
                             (Some(id), Some(purpose)) => {
                                 if let Ok(mut q) = bytes.lock() {
-                                    q.push(pdfcraft_ui_egui::BytesRequest { id, purpose });
+                                    let snapshot = js_sys::Reflect::get(&data, &JsValue::from_str("snapshot")).ok().and_then(|v| v.as_bool()) == Some(true);
+                                    q.push(pdfcraft_ui_egui::BytesRequest { id, purpose, snapshot });
                                 }
                                 ctx.request_repaint();
                             }

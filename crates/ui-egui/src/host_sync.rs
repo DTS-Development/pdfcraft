@@ -63,6 +63,9 @@ pub(crate) struct HostSync {
     stale_at: Option<u64>,
     /// The rewrite waiting or on its way is an undo or redo (of a step the others cannot be told as steps).
     rewrite_history: bool,
+    /// An undo (`true`) or redo that rewrites the whole document, asked for while this side had unconfirmed edits: it
+    /// is done once they are confirmed, unless that takes past the deadline (seconds). Every edit waits meanwhile.
+    history_wanted: Option<(bool, f64)>,
     /// The open document takes part in simultaneous editing.
     on: bool,
     /// The document the sync state belongs to.
@@ -89,6 +92,9 @@ pub(crate) struct HostSync {
     /// The blobs of this side's unconfirmed edits: put in again after a reset.
     own_blobs: BTreeMap<String, Arc<Vec<u8>>>,
 }
+
+/// How long an undo or redo waits for this side's edits to be confirmed.
+const HISTORY_WAIT_SECS: f64 = 10.0;
 
 fn now_secs() -> f64 {
     crate::control::now_secs()
@@ -263,6 +269,7 @@ impl PdfCraftApp {
         s.asked.clear();
         s.stale_at = None;
         s.mirror = None;
+        let waiting = s.history_wanted.take().is_some();
         let reload = s.reset_pending.is_some();
         s.on = sync || reload;
         s.doc = if s.on { active } else { None };
@@ -270,6 +277,10 @@ impl PdfCraftApp {
             // A new document (not the room's copy opened again) starts afresh with its sync state.
             self.sync.client = None;
             self.sync.own_blobs.clear();
+        }
+        if waiting {
+            // The document was opened again: the step waited for is not there to take.
+            self.sync_history_cancelled();
         }
         if let Some(r) = self.sync.reset_pending.take() {
             self.sync_start(r);
@@ -590,6 +601,21 @@ impl PdfCraftApp {
             self.sync_set_hold(doc);
             return;
         }
+        // An undo or redo waiting for this side's edits to be confirmed: done now, or given up at the deadline.
+        if let Some((undo, deadline)) = self.sync.history_wanted {
+            let pending = self.sync.client.as_ref().is_some_and(SyncClient::has_pending);
+            if !pending && !self.sync.rewriting && self.sync.rewrite_wanted.is_none() {
+                self.sync.history_wanted = None;
+                self.session.sync_hold(doc, SyncHold::Nothing);
+                self.history_step(undo);
+            } else if now_secs() >= deadline {
+                self.sync.history_wanted = None;
+                self.sync_history_cancelled();
+            } else if let Some(ctx) = &self.ctx {
+                // Look again at the deadline even when nothing comes in.
+                ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            }
+        }
         if let Some(why) = self.session.sync_take_rewrite(doc) {
             self.sync.rewrite_history = why.ends_with(pdfcraft_engine::HISTORY_REWRITE);
             self.sync.rewrite_wanted = Some(why);
@@ -637,12 +663,31 @@ impl PdfCraftApp {
         self.sync_set_hold(doc);
     }
 
+    /// An undo or redo of a step that rewrites the whole document, refused while this side has unconfirmed edits: it
+    /// waits (every edit with it) until they are confirmed, which takes one trip to the server. `false` when the
+    /// refusal is not that one.
+    pub(crate) fn sync_defer_history(&mut self, undo: bool, refusal: &str) -> bool {
+        let Some(doc) = self.sync_doc() else { return false };
+        let held = matches!(self.session.sync_hold_now(doc), SyncHold::Rewrites(h) if h == refusal);
+        if !held || self.sync.history_wanted.is_some() {
+            return false;
+        }
+        self.sync.history_wanted = Some((undo, now_secs() + HISTORY_WAIT_SECS));
+        self.sync_set_hold(doc);
+        self.notify_tr("wait until the others have your last changes");
+        true
+    }
+
+    fn sync_history_cancelled(&mut self) {
+        self.notify_fmt("Can't undo or redo this right now: {why}", &[("why", tl!("wait until the others have your last changes"))]);
+    }
+
     /// Hold back what cannot go now: every edit while a rewrite is on its way or no ids can be had, else rewrites
     /// while something is unconfirmed (a rewrite would carry it into the room's copy before the server took it).
     fn sync_set_hold(&mut self, doc: DocId) {
         let s = &self.sync;
         let pending = s.client.as_ref().is_some_and(SyncClient::has_pending);
-        let hold = if s.rewrite_wanted.is_some() || s.rewriting {
+        let hold = if s.rewrite_wanted.is_some() || s.rewriting || s.history_wanted.is_some() {
             SyncHold::Everything(tl!("the whole document is being changed for everyone").to_string())
         } else if let Some(why) = s.lease_denied.clone().filter(|_| self.session.sync_ids_left(doc) == 0) {
             SyncHold::Everything(why)
@@ -944,14 +989,15 @@ mod tests {
     fn the_undo_of_a_deleted_picture_is_cancelled_when_it_cannot_go_to_everyone() {
         let mut a = Page::joined(picture_pdf(), Ownership::default(), 0, 1000);
         let sent = a.delete_picture();
-        // Unconfirmed: the undo is refused and the user hears why; the picture stays deleted.
+        // Unconfirmed: the undo waits for the delete to be confirmed (one trip), every edit with it.
         a.undo();
         assert_eq!(a.pictures(), 0);
         assert!(a.took("collab-rewrite").is_empty());
-        assert!(a.toast().contains("Can't undo or redo this right now"), "{}", a.toast());
+        assert!(matches!(a.hold(), SyncHold::Everything(_)));
+        assert!(!a.edit(Edit::RotatePages { pages: vec![0], degrees: 90 }));
         a.send(json!({ "type": "pdfcraft:collab-apply", "changes": [{ "rev": 1, "baseRev": 0, "own": true, "seq": sent["seq"], "data": sent["data"] }] }));
-        // Confirmed: the undo goes out, and the server refuses it (someone else rewrote first).
-        a.undo();
+        // Confirmed: the undo is done and goes out; the server refuses it (someone else rewrote first).
+        assert_eq!(a.pictures(), 1);
         assert_eq!(a.took("collab-rewrite").len(), 1);
         a.send(json!({ "type": "pdfcraft:collab-rewrite-result", "ok": false, "reason": "stale-rewrite" }));
         assert!(a.toast().contains("Can't undo or redo this right now: stale-rewrite"), "{}", a.toast());
@@ -969,6 +1015,25 @@ mod tests {
     }
 
     #[test]
+    fn an_undo_that_waits_too_long_for_confirmation_is_given_up_and_said() {
+        let mut a = Page::joined(picture_pdf(), Ownership::default(), 0, 1000);
+        let sent = a.delete_picture();
+        a.undo();
+        assert!(a.h.state().sync.history_wanted.is_some());
+        // The server does not answer in time.
+        a.h.state_mut().sync.history_wanted.as_mut().unwrap().1 = 0.0;
+        a.h.run_steps(2);
+        assert!(a.h.state().sync.history_wanted.is_none());
+        assert!(a.toast().contains("Can't undo or redo this right now"), "{}", a.toast());
+        assert_eq!(a.pictures(), 0, "the picture stays deleted");
+        assert!(matches!(a.hold(), SyncHold::Rewrites(_)), "other edits go on");
+        // A confirmation later does not bring the undo back.
+        a.send(json!({ "type": "pdfcraft:collab-apply", "changes": [{ "rev": 1, "baseRev": 0, "own": true, "seq": sent["seq"], "data": sent["data"] }] }));
+        assert_eq!(a.pictures(), 0);
+        assert!(a.took("collab-rewrite").is_empty());
+    }
+
+    #[test]
     fn a_snapshot_holds_what_the_server_confirmed_even_with_unconfirmed_edits() {
         use crate::{BytesPurpose, BytesReply, BytesRequest};
         let replies: Rc<RefCell<Vec<BytesReply>>> = Rc::default();
@@ -980,7 +1045,7 @@ mod tests {
             Ok(())
         }));
         let ask = |a: &mut Page, id: &str| {
-            a.h.state().bytes_inbox.lock().unwrap().push(BytesRequest { id: id.into(), purpose: BytesPurpose::Save });
+            a.h.state().bytes_inbox.lock().unwrap().push(BytesRequest { id: id.into(), purpose: BytesPurpose::Save, snapshot: true });
             a.h.run_steps(2);
         };
         let reply = |i: usize| -> (Vec<u16>, u64, Value) {
@@ -1013,6 +1078,11 @@ mod tests {
         assert_eq!(metas[2].0["meta"], meta);
         // Not this side's save: nothing is marked saved.
         assert!(a.h.state().session.get(a.doc()).unwrap().dirty);
+        // The user's own save (no `snapshot`) is the document as shown, and it counts as saved, while editing with others too.
+        a.h.state().bytes_inbox.lock().unwrap().push(BytesRequest { id: "u1".into(), purpose: BytesPurpose::Save, snapshot: false });
+        a.h.run_steps(2);
+        assert!(matches!(&replies.borrow()[3], BytesReply::Bytes { collab: None, .. }), "{:?}", replies.borrow()[3]);
+        assert!(!a.h.state().session.get(a.doc()).unwrap().dirty);
     }
 
     #[test]
@@ -1055,6 +1125,26 @@ mod tests {
         let id = s.open("p.pdf", None, bytes.unwrap(), None).unwrap();
         assert_eq!(s.get(id).unwrap().info.annotations.len(), 0, "the copy does not hold the shared annotation");
         assert_eq!(notes(&a), 1, "the working document still shows it");
+    }
+
+    #[test]
+    fn a_rewrite_that_would_take_someone_elses_annotation_is_refused_and_said() {
+        use pdfcraft_engine::{NewAnnotation, RemoteAnnot, Shape, Style};
+        let own = |u: &str| Ownership { actor: Some(u.into()), annot_sync: true, ..Default::default() };
+        let mut a = Page::joined(pdf(1), own("u1"), 0, 1000);
+        let mut b = Page::joined(pdf(1), own("u2"), 0, 100_000);
+        let shape = Shape::Rectangle { rect: [20.0, 20.0, 60.0, 60.0] };
+        assert!(a.edit(Edit::AddAnnotation(NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: String::new(), author: "Ada".into() })));
+        let doc = a.doc();
+        let ch = a.h.state_mut().session.take_annot_changes(doc).unwrap();
+        let theirs = ch.upserts.iter().map(|u| RemoteAnnot { annot_id: u.annot_id.clone(), author_id: "u1".into(), xfdf: u.xfdf.clone() }).collect();
+        let bd = b.doc();
+        b.h.state_mut().session.annots_apply(bd, theirs, vec![]).unwrap();
+        // As alone in /viewer: the edit is refused, the user is told, the annotation stays and nothing goes out.
+        assert!(!b.edit(Edit::Sanitize));
+        assert!(b.toast().contains("comments from someone else"), "{}", b.toast());
+        assert_eq!(b.h.state().session.get(bd).unwrap().info.annotations.len(), 1);
+        assert!(b.took("collab-rewrite").is_empty());
     }
 
     #[test]

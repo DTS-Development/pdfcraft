@@ -41,6 +41,8 @@ impl BytesPurpose {
 pub struct BytesRequest {
     pub id: String,
     pub purpose: BytesPurpose,
+    /// `snapshot: true`: the server asks for the room's saved copy (simultaneous editing), not the user's save.
+    pub snapshot: bool,
 }
 
 /// Requests from the host, drained every frame.
@@ -91,9 +93,10 @@ impl PdfCraftApp {
         let (id, purpose) = (request.id.clone(), request.purpose);
         let failed = |reason: &str| (BytesReply::Failed { id: id.clone(), purpose, reason: reason.to_string() }, None);
         let Some((_, doc)) = self.active_ids() else { return failed("not-ready") };
-        // Simultaneous editing: the host stores the room's copy, made from what the server confirmed. It is not this
-        // side's save (nothing is marked saved), and the annotations the host's database keeps stay out of it.
-        if purpose == BytesPurpose::Save && self.sync_doc() == Some(doc) {
+        // The room's copy for the server (simultaneous editing), made from what the server confirmed. It is not this
+        // side's save (nothing is marked saved), and the annotations the host's database keeps stay out of it. A save
+        // without the flag is the user's own, while editing with others too.
+        if purpose == BytesPurpose::Save && request.snapshot {
             if !self.commit_typing_in(doc) {
                 return failed("edit-pending");
             }
@@ -191,7 +194,7 @@ mod tests {
     }
 
     fn ask(h: &mut Harness<'static, PdfCraftApp>, id: &str, purpose: BytesPurpose) {
-        h.state().bytes_inbox.lock().unwrap().push(BytesRequest { id: id.into(), purpose });
+        h.state().bytes_inbox.lock().unwrap().push(BytesRequest { id: id.into(), purpose, snapshot: false });
         h.run_steps(2);
     }
 

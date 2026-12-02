@@ -258,7 +258,7 @@ impl PdfCraftApp {
         }
     }
 
-    fn history_step(&mut self, undo: bool) {
+    pub(crate) fn history_step(&mut self, undo: bool) {
         let Some((i, id)) = self.active_ids() else { return };
         let result = if undo { self.session.undo(id) } else { self.session.redo(id) };
         match result {
@@ -276,6 +276,8 @@ impl PdfCraftApp {
             }
             // Held back while editing with others (a step that rewrites the whole document waits for this side's
             // changes to be confirmed): the step stays where it is.
+            // Waiting for this side's edits to be confirmed (one trip to the server), then it is done.
+            Err(pdfcraft_engine::EditError::Invalid(w)) if self.sync_defer_history(undo, &w) => {}
             Err(pdfcraft_engine::EditError::Invalid(w))
                 if matches!(self.session.sync_hold_now(id), pdfcraft_engine::SyncHold::Rewrites(h) | pdfcraft_engine::SyncHold::Everything(h) if h == w) =>
             {
