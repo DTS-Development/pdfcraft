@@ -10047,6 +10047,55 @@ fn a_batched_confirmed_copy_ends_as_the_one_taking_changes_one_at_a_time() {
     assert_eq!(items_round(&steps), None);
 }
 
+/// Edits leave nothing behind (an old content stream per edit): the document's changes and its save stay the
+/// same size however many edits were made, undo still brings back what the steps held, and the save opens
+/// with what was shown.
+#[test]
+fn edits_leave_no_old_streams_behind_in_the_document_or_its_save() {
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("p.pdf", None, Arc::new(text_fixture()), None).unwrap();
+    s.sync_keys_start(id).unwrap();
+    let cos = |s: &Session| s.docs.iter().find(|d| d.id == id).unwrap().editor.as_ref().unwrap().cos.clone();
+    let lines = |c: &pdfcraft_cos::Document| pdfcraft_edit::text_lines(c, 0).unwrap().into_iter().map(|l| l.text).collect::<Vec<_>>();
+    let mut sizes = Vec::new();
+    for k in 0..300usize {
+        s.apply(id, Edit::EditTextLine { page: 0, line: k % 3, text: format!("edit {k}") }).unwrap();
+        let _ = s.take_sync_ops(id);
+        if k == 29 || k == 299 {
+            sizes.push((cos(&s).modified_objects().len(), s.save_bytes(id).unwrap().len()));
+        }
+    }
+    let [(changed_30, saved_30), (changed_300, saved_300)] = sizes[..] else { panic!("two looks") };
+    assert_eq!(changed_300, changed_30, "objects changed after 30 and 300 edits");
+    assert!(saved_300 < saved_30 + 200, "save after 30 edits {saved_30} bytes, after 300 {saved_300}");
+    assert_eq!(lines(&cos(&s))[..3], ["edit 297", "edit 298", "edit 299"]);
+    for _ in 0..3 {
+        s.undo(id).unwrap();
+    }
+    assert_eq!(lines(&cos(&s))[..3], ["edit 294", "edit 295", "edit 296"]);
+    let saved = s.save_bytes(id).unwrap();
+    let reopened = pdfcraft_cos::Document::open(saved).unwrap();
+    assert_eq!(lines(&reopened), lines(&cos(&s)));
+}
+
+/// The confirmed copy that takes everyone's changes (and is what the room saves) does not grow with them either.
+#[test]
+fn the_confirmed_copy_keeps_no_old_streams_of_the_changes_it_took() {
+    let mut rig = Rig::new(2, &text_fixture());
+    let i0 = rig.peers[0].id;
+    let mut sizes = Vec::new();
+    for k in 0..120usize {
+        rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line: k % 3, text: format!("edit {k}") }).unwrap();
+        rig.settle();
+        if k == 19 || k == 119 {
+            let (s, id) = &rig.one;
+            sizes.push(s.sync_save_bytes_without(*id, &Default::default()).unwrap().len());
+        }
+    }
+    assert!(sizes[1] < sizes[0] + 200, "the copy saved after 20 changes {} bytes, after 120 {}", sizes[0], sizes[1]);
+    assert_eq!(page_text(&rig.peers[1])[..3], ["edit 117", "edit 118", "edit 119"]);
+}
+
 /// Two pages' lines look the same: the same text, font and colour, and boxes within a hundredth of a point
 /// (a line's matrix is written with a few decimals; a centred line's place may round the other way).
 fn same_looks(a: &[String], b: &[String]) -> bool {

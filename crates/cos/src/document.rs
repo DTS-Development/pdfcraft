@@ -1289,6 +1289,43 @@ impl Document {
         num
     }
 
+    /// Forget the objects made since the file was opened (numbers the file has no entry for) that nothing
+    /// in the document refers to any more, such as the content stream an edit replaced, and return how many.
+    ///
+    /// Without this every edit leaves its old streams behind: the next incremental save writes them all,
+    /// and each later edit copies them along. What stays: everything the file has (changed, freed or not),
+    /// and every new object the trailer or such an object reaches. A file object the overlay does not hold
+    /// is not read, as it cannot name a number the file did not have. Numbers are never handed out again
+    /// (`next_num` stays), so an old reference held elsewhere reads as null, never as another object.
+    pub fn drop_unreferenced_new(&mut self) -> usize {
+        let is_new = |num: u32| self.entries.lookup(num, &self.data).is_none();
+        let mut reached: HashSet<u32> = HashSet::new();
+        let mut queue: Vec<u32> = Vec::new();
+        let new: Vec<u32> = self.overlay.keys().copied().filter(|n| is_new(*n)).collect();
+        if new.is_empty() {
+            return 0;
+        }
+        crate::writer::collect_refs(&Object::Dict(self.trailer.clone()), &mut |r| queue.push(r.num));
+        for (num, slot) in &self.overlay {
+            if let Slot::Set(_, o) = slot
+                && new.binary_search(num).is_err()
+            {
+                crate::writer::collect_refs(o, &mut |r| queue.push(r.num));
+            }
+        }
+        while let Some(num) = queue.pop() {
+            if new.binary_search(&num).is_err() || !reached.insert(num) {
+                continue;
+            }
+            if let Some(Slot::Set(_, o)) = self.overlay.get(&num) {
+                crate::writer::collect_refs(o, &mut |r| queue.push(r.num));
+            }
+        }
+        let before = self.overlay.len();
+        self.overlay.retain(|num, _| new.binary_search(num).is_err() || reached.contains(num));
+        before - self.overlay.len()
+    }
+
     /// Delete an object (its number becomes free with the next generation).
     pub fn free(&mut self, r: ObjRef) {
         self.overlay.insert(r.num, Slot::Freed(r.generation.saturating_add(1)));
@@ -2104,6 +2141,27 @@ mod tests {
         let mut other = Document::new_empty();
         other.add(Object::Int(1));
         assert!(!other.read_state().matches(&snapshot));
+    }
+
+    #[test]
+    fn new_objects_nothing_refers_to_are_dropped_and_their_numbers_not_given_again() {
+        // 1 catalog, 2 an object nothing refers to: the file's own objects all stay.
+        let mut doc = Document::open(Arc::new(build(&["<< /Type /Catalog >>", "<< /Unused true >>"], "/Root 1 0 R"))).unwrap();
+        let kept = doc.add(Object::Int(7));
+        let inner = doc.add(Object::Array(vec![Object::Ref(kept)]));
+        let dropped = doc.add(Object::Int(8));
+        let chain_end = doc.add(Object::Int(9));
+        let chain = doc.add(Object::Array(vec![Object::Ref(chain_end)]));
+        doc.update_dict(ObjRef::new(1, 0), |d| d.set(b"Kept".to_vec(), Object::Ref(inner))).unwrap();
+        doc.free(ObjRef::new(2, 0));
+        assert_eq!(doc.drop_unreferenced_new(), 3);
+        // The changed catalog, the file's freed object and the new objects the catalog reaches stay.
+        assert!([1, 2, inner.num, kept.num].iter().all(|n| doc.is_edited(*n)));
+        assert!(![dropped.num, chain_end.num, chain.num].iter().any(|n| doc.is_edited(*n)));
+        assert_eq!(*doc.get(kept), Object::Int(7));
+        assert_eq!(*doc.get(dropped), Object::Null);
+        assert!(doc.add(Object::Null).num > chain.num, "a dropped number is not given out again");
+        assert_eq!(doc.drop_unreferenced_new(), 1);
     }
 
     /// Build a classic-xref file from object bodies (object i+1 = bodies[i]).

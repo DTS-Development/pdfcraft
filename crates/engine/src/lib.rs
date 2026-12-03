@@ -4313,6 +4313,8 @@ impl Session {
         let signed_boxes = annot_sync::signed_in_names(&editor.cos, &edit);
         let rewrote_all = sync_keys::rewrites_document(&edit);
         let label_text = edit.label().to_string();
+        // What the edit replaced (an old content stream, say) goes now, not with every later edit and save.
+        next.drop_unreferenced_new();
         let previous = std::mem::replace(&mut editor.cos, next);
         let keys = keys_after(&edit).unwrap_or_else(|| editor.keys.clone());
         let previous_keys = std::mem::replace(&mut editor.keys, keys);

@@ -818,7 +818,15 @@ impl Session {
     }
 
     fn sync_put_ops(&mut self, id: DocId, all: &[SyncOp], own: bool) -> Result<usize, EditError> {
-        let done = self.sync_put_inner(id, all, own)?;
+        let done = self.sync_put_inner(id, all, own);
+        // The streams the changes replaced, here and in the undo steps they were also put in, are dropped:
+        // otherwise every confirmed change from anyone stays in the copy and in each save of it.
+        if let Some(editor) = self.doc_mut(id)?.editor.as_mut() {
+            for cos in std::iter::once(&mut editor.cos).chain(editor.undo.iter_mut().map(|s| &mut s.1)).chain(editor.redo.iter_mut().map(|s| &mut s.1)) {
+                cos.drop_unreferenced_new();
+            }
+        }
+        let done = done?;
         // A step that did not fit was skipped and the rest applied; the host is told to open the room's saved
         // copy again, so that no one is left with a document that differs from the others.
         match self.doc_mut(id)?.keysync.as_mut().and_then(|st| st.desync.take()) {
