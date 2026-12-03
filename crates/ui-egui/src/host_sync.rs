@@ -1122,6 +1122,39 @@ mod tests {
         assert_eq!(queued(&a), Some(0));
     }
 
+    /// The room's saved copy comes from the hidden confirmed copy: after a page whose lines were renamed is deleted,
+    /// its meta names only the pages the copy has, and the copy opens with it without a resync (12-03: the deleted
+    /// page stayed in the meta).
+    #[test]
+    fn a_snapshot_meta_leaves_out_a_deleted_page() {
+        let long = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen";
+        let mut a = Page::joined(Session::new().create_from_text("t", "alpha one two\nthree four five").unwrap().to_vec(), Ownership::default(), 0, 1000);
+        let mut rev = 0;
+        let mut confirm = |a: &mut Page| {
+            let sent = a.took("collab-changed");
+            assert_eq!(sent.len(), 1);
+            rev += 1;
+            serve(&mut [a], 0, &sent[0].0, rev);
+        };
+        assert!(a.edit(Edit::DuplicatePages { pages: vec![0], at: None }));
+        confirm(&mut a);
+        assert!(a.edit(Edit::EditTextBlock { page: 1, block: 0, text: long.into(), style: Default::default() }));
+        confirm(&mut a);
+        assert!(a.edit(Edit::EditTextBlock { page: 0, block: 0, text: long.into(), style: Default::default() }));
+        confirm(&mut a);
+        assert!(a.edit(Edit::DeletePages { pages: vec![1] }));
+        confirm(&mut a);
+        let doc = a.doc();
+        let (bytes, at, meta) = a.h.state_mut().sync_snapshot(doc).unwrap().unwrap();
+        assert_eq!(at, 4);
+        let named: Vec<&String> = meta["lines"].as_object().map(|l| l.keys().collect()).unwrap_or_default();
+        assert_eq!(named, vec!["1"], "only the page the copy has: {meta}");
+        let mut s = Session::new();
+        let id = s.open("p.pdf", None, bytes, None).unwrap();
+        s.sync_keys_start_meta(id, pdfcraft_engine::FIRST_LEASED_ID + 9000, Some(&meta.to_string())).unwrap();
+        assert_eq!(s.sync_take_gap(id), None);
+    }
+
     #[test]
     fn a_snapshot_holds_what_the_server_confirmed_even_with_unconfirmed_edits() {
         use crate::{BytesPurpose, BytesReply, BytesRequest};

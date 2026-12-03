@@ -881,7 +881,7 @@ pub(crate) fn pages_from_meta(meta: &str, count: usize, bad: &mut Vec<String>) -
 }
 
 /// The line ids a room's meta holds, with what did not fit: a page the meta names whose text is not the one the
-/// ids were made for (or that is not in the copy at all), or a meta that does not read. Those pages count
+/// ids were made for, or a meta that does not read. Those pages count
 /// from 1 here and so would name lines differently from the others: the caller asks for a resync.
 pub(crate) fn lines_from_meta(
     cos: &pdfcraft_cos::Document,
@@ -897,11 +897,9 @@ pub(crate) fn lines_from_meta(
         return (out, vec!["the meta does not read".to_string()]);
     };
     let mut bad: Vec<String> = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
     for (pi, _) in pdfcraft_model::pages(cos).iter().enumerate() {
         let Some(pid) = page_ids(cos, base).get(pi).copied().flatten() else { continue };
         let Some(entry) = pages.get(&pid.to_string()) else { continue };
-        seen.insert(pid.to_string());
         let ids: Option<Vec<u64>> = entry.get("ids").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()?.parse().ok()).collect());
         match (ids, read_page(cos, pi)) {
             (Some(ids), Some(r)) if ids.len() == r.texts.len() && entry.get("sum").and_then(|x| x.as_str()) == Some(texts_sum(&r.texts).as_str()) => {
@@ -910,7 +908,8 @@ pub(crate) fn lines_from_meta(
             _ => bad.push(format!("page {pid} is not the text its line ids were made for")),
         }
     }
-    bad.extend(pages.keys().filter(|k| !seen.contains(*k)).map(|k| format!("page {k} of the meta is not in the copy")));
+    // A page the meta names that the copy does not have was deleted (a meta saved before deleted pages were left
+    // out of it): its id is never given again, so nothing follows its lines.
     (out, bad)
 }
 

@@ -8102,8 +8102,9 @@ impl Rig {
     fn tables_match(&self, who: usize, what: &str) {
         let p = &self.peers[who];
         let d = p.s.docs.iter().find(|d| d.id == p.id).unwrap();
-        if let Some(t) = d.keysync.as_ref().unwrap().lines.values().next() {
-            // The lines followed: the page's own, without the text of added items.
+        let first = Self::real_ids(p).first().copied();
+        if let Some(t) = first.and_then(|pid| d.keysync.as_ref().unwrap().lines.get(&pid)) {
+            // The lines followed on the first page: its own, without the text of added items.
             let cos = &d.editor.as_ref().unwrap().cos;
             let lines = pdfcraft_edit::text_lines(cos, 0).unwrap();
             let item = pdfcraft_edit::item_lines(cos, 0, &lines);
@@ -8843,6 +8844,105 @@ fn a_copy_opened_with_the_rooms_meta_names_its_lines_as_the_room_does() {
     // A matching meta, and no meta at all (the first document), are not.
     other.sync_keys_start_meta(oid, FIRST_LEASED_ID + 9700, None).unwrap();
     assert!(other.sync_take_gap(oid).is_none());
+}
+
+/// A page deleted while the room edits leaves nothing of it in the meta: the meta tells the pages the saved copy
+/// has, so whoever opens that copy with it follows the lines as the room does (12-03: the deleted page's lines
+/// stayed in the meta, and every copy opened with it asked for a resync).
+#[test]
+fn a_deleted_page_leaves_nothing_in_the_meta_and_the_copy_opens_with_it() {
+    let mut rig = Rig::new(2, &text_fixture());
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    for _ in 0..3 {
+        rig.peers[0].s.apply(i0, Edit::DuplicatePages { pages: vec![0], at: None }).unwrap();
+        rig.peers[0].s.apply(i0, Edit::EditTextBlock { page: 1, block: 0, text: LONG_PARA.into(), style: Default::default() }).unwrap();
+        // The copy's lines are renamed (told) before it goes.
+        rig.send(0);
+        rig.peers[0].s.apply(i0, Edit::DeletePages { pages: vec![1] }).unwrap();
+        rig.send(0);
+        rig.settle();
+    }
+    // The page that stays has its own lines renamed, so the meta is not empty.
+    rig.peers[1].s.apply(i1, Edit::EditTextBlock { page: 0, block: 0, text: LONG_PARA.into(), style: Default::default() }).unwrap();
+    rig.send(1);
+    rig.settle();
+    assert!(!rig.broken, "{}", rig.why);
+    let want = page_text(&rig.peers[0]);
+    // The side that deleted, the side that was told, and the host's confirmed copies (one change at a time, batched).
+    let (p0, rest) = rig.peers.split_first_mut().unwrap();
+    let sides: Vec<(&mut Session, DocId)> = vec![(&mut p0.s, i0), (&mut rest[0].s, i1), (&mut rig.one.0, rig.one.1), (&mut rig.many.0, rig.many.1)];
+    for (k, (s, id)) in sides.into_iter().enumerate() {
+        assert_eq!(s.sync_page_ids(id).len(), 1, "side {k}");
+        let meta = s.sync_meta(id).expect("the page's lines are renamed");
+        let v: serde_json::Value = serde_json::from_str(&meta).unwrap();
+        let named: Vec<&String> = v["lines"].as_object().unwrap().keys().collect();
+        assert_eq!(named, vec!["1"], "side {k}: only the page the copy has ({meta})");
+        let copy = s.save_bytes(id).unwrap();
+        let mut late = Session::new().with_clock(|| 1_700_000_000);
+        let lid = late.open("p.pdf", None, copy, None).unwrap();
+        late.sync_keys_start_meta(lid, FIRST_LEASED_ID + 9000, Some(&meta)).unwrap();
+        assert_eq!(late.sync_take_gap(lid), None, "side {k}");
+        assert_eq!(late.sync_meta(lid).as_deref(), Some(meta.as_str()), "side {k}");
+        assert_eq!(look_at(&late, lid), want, "side {k}");
+    }
+}
+
+/// One side deletes a page while another edits a line on it, in either order at the server: the edit finds no page
+/// and is passed over, nothing asks for a resync, and the meta of every side tells only the page that stays.
+#[test]
+fn a_line_edit_on_a_page_deleted_at_the_same_time_is_passed_over() {
+    for deleter_first in [true, false] {
+        let mut rig = Rig::new(2, &text_fixture());
+        let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+        rig.peers[0].s.apply(i0, Edit::DuplicatePages { pages: vec![0], at: None }).unwrap();
+        rig.peers[0].s.apply(i0, Edit::EditTextBlock { page: 1, block: 0, text: LONG_PARA.into(), style: Default::default() }).unwrap();
+        rig.send(0);
+        rig.settle();
+        rig.peers[0].s.apply(i0, Edit::DeletePages { pages: vec![1] }).unwrap();
+        rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 1, line: 2, text: "EDITED".into() }).unwrap();
+        let order = if deleter_first { [0, 1] } else { [1, 0] };
+        for who in order {
+            rig.send(who);
+        }
+        rig.settle();
+        assert!(!rig.broken, "deleter first {deleter_first}: {}", rig.why);
+        for (s, id) in [(&mut rig.peers[0].s, i0), (&mut rig.many.0, rig.many.1)] {
+            assert_eq!(s.sync_page_ids(id).len(), 1);
+            let meta = s.sync_meta(id).unwrap_or_else(|| "{}".into());
+            let v: serde_json::Value = serde_json::from_str(&meta).unwrap();
+            let named: Vec<&String> = v["lines"].as_object().map(|l| l.keys().collect()).unwrap_or_default();
+            assert!(named.iter().all(|k| *k == "1"), "deleter first {deleter_first}: {meta}");
+        }
+    }
+}
+
+/// A meta saved before the fix above still names the deleted pages: a page the copy does not have is passed over
+/// (a deleted page's id is never given again, so nothing can follow it), and the pages the copy has are read
+/// as the room names them.
+#[test]
+fn an_old_meta_that_still_names_a_deleted_page_opens_without_a_resync() {
+    let mut rig = Rig::new(2, &text_fixture());
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    rig.peers[0].s.apply(i0, Edit::EditTextBlock { page: 0, block: 0, text: LONG_PARA.into(), style: Default::default() }).unwrap();
+    rig.send(0);
+    rig.settle();
+    let meta = rig.peers[1].s.sync_meta(i1).unwrap();
+    let copy = rig.peers[1].s.save_bytes(i1).unwrap();
+    // What the old meta held: the deleted duplicate's lines under its leased id.
+    let mut v: serde_json::Value = serde_json::from_str(&meta).unwrap();
+    let dead = (FIRST_LEASED_ID + 4).to_string();
+    v["lines"][&dead] = serde_json::json!({ "sum": "0".repeat(32), "ids": [(FIRST_LEASED_ID + 5).to_string()] });
+    let old = v.to_string();
+    let mut late = Session::new().with_clock(|| 1_700_000_000);
+    let lid = late.open("p.pdf", None, copy, None).unwrap();
+    late.sync_keys_start_meta(lid, FIRST_LEASED_ID + 9000, Some(&old)).unwrap();
+    assert_eq!(late.sync_take_gap(lid), None);
+    assert_eq!(late.sync_meta(lid).as_deref(), Some(meta.as_str()), "what it saves next names only the page it has");
+    // The lines follow the room's ids.
+    rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line: 2, text: "EDITED".into() }).unwrap();
+    let ops = rig.peers[0].s.take_sync_ops(i0);
+    late.sync_apply(lid, &ops).unwrap();
+    assert_eq!(look_at(&late, lid), page_text(&rig.peers[0]));
 }
 
 /// A copy saved while the side holds edits not yet handed out still comes with the meta that fits its bytes:

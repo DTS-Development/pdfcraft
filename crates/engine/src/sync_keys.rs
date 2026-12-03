@@ -367,6 +367,13 @@ impl craft_collab_ot::core::Transform for SyncOp {
 }
 
 /// The name of a blob: SHA-256 of its bytes, lowercase hex (64 characters).
+/// The lines of a page that is gone are not followed any more: a deleted page's id is never given again (a page back
+/// after it was deleted gets a new one), so nothing can name them, and the meta tells only the pages the document has.
+fn forget_deleted_pages(st: &mut KeySync) {
+    let live: std::collections::BTreeSet<u64> = st.last_order.iter().copied().collect();
+    st.lines.retain(|pid, _| *pid == STAND_IN || live.contains(pid));
+}
+
 pub fn blob_hash(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
@@ -700,6 +707,9 @@ impl Session {
             }
         }
         let before_order = std::mem::replace(&mut st.last_order, order);
+        if before_order != st.last_order {
+            forget_deleted_pages(st);
+        }
         // A picture deleted here: the rest keep their names.
         if let Some(p) = st.obj_pending.take() {
             crate::sync_objs::name_pending(&mut editor.cos, p);
@@ -1121,6 +1131,7 @@ impl Session {
         drop_stand_in(editor, &st.base_ids);
         if !own {
             st.last_order = page_ids(&editor.cos, &st.base_ids).into_iter().flatten().filter(|i| *i != STAND_IN).collect();
+            forget_deleted_pages(st);
             st.known_pages = pdfcraft_model::pages(&editor.cos).iter().map(|p| p.obj).collect();
         }
         st.ever.extend(page_ids(&editor.cos, &st.base_ids).into_iter().flatten().filter(|i| *i != STAND_IN));
