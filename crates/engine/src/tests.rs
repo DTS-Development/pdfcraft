@@ -9982,10 +9982,17 @@ fn take(rig: &mut Rig, step: &Step) {
 /// What is wrong after `steps` and a settle, if anything: a reset, or a side whose items or page differ.
 fn items_round(steps: &[Step]) -> Option<String> {
     let mut rig = Rig::new(3, &picture_fixture());
-    for st in steps {
-        take(&mut rig, st);
+    // A check inside the rig that fails (the confirmed copies differ) is a failing round too, so it can be cut down.
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        for st in steps {
+            take(&mut rig, st);
+        }
+        rig.settle();
+    }));
+    if let Err(e) = ran {
+        let why = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()));
+        return Some(format!("panic: {}", why.unwrap_or_default()));
     }
-    rig.settle();
     if rig.broken {
         return Some(format!("reset: {}", rig.why.chars().take(700).collect::<String>()));
     }
@@ -9998,6 +10005,46 @@ fn items_round(steps: &[Step]) -> Option<String> {
             )
         })
     })
+}
+
+/// The host's confirmed copy that takes the room's changes in batches ends as the one that takes them one at a
+/// time (items fuzz rounds 562 and 2017, cut down): an item deleted and another added in one batch landed in a
+/// different place among the page's streams.
+#[test]
+fn a_batched_confirmed_copy_ends_as_the_one_taking_changes_one_at_a_time() {
+    let style = crate::BlockStyle { color: Some([0.0, 0.0, 0.0]), underline: Some(true), ..Default::default() };
+    let steps = vec![
+        Step::Apply(1, Box::new(Edit::EditPageImage { page: 0, index: 1, change: ImageEdit::Rotate(2) })),
+        Step::Apply(
+            2,
+            Box::new(Edit::AddText { page: 0, text: AddedText { rect: [23.0, 75.0, 116.0, 95.0], text: "box44".into(), size: 10.0, ..Default::default() } }),
+        ),
+        Step::Send(1),
+        Step::Apply(0, Box::new(Edit::EditTextBlock { page: 0, block: 0, text: "s7x0".into(), style })),
+        Step::Send(2),
+        Step::Apply(2, Box::new(Edit::DeleteContent { page: 0, index: 0 })),
+        Step::Apply(1, Box::new(Edit::AddImage { page: 0, rect: Some([75.0, 104.0, 167.0, 124.0]), name: "q.png".into(), bytes: quadrant_png() })),
+    ];
+    assert_eq!(items_round(&steps), None);
+    // Round 2017: a text box added, sent and undone (an item deleted), then another added.
+    let style = crate::BlockStyle { color: Some([0.0, 0.0, 0.0]), underline: Some(true), ..Default::default() };
+    let boxed = |rect: [f64; 4], text: &str| Edit::AddText { page: 0, text: AddedText { rect, text: text.into(), size: 10.0, ..Default::default() } };
+    let steps = vec![
+        Step::Apply(0, Box::new(Edit::EditTextBlock { page: 0, block: 0, text: "s7x0s8x1s8x2s8x3s2x4s8x5s0x6".into(), style })),
+        Step::Apply(2, Box::new(boxed([37.0, 230.0, 108.0, 250.0], "box17"))),
+        Step::Send(2),
+        Step::Undo(2),
+        Step::Apply(
+            2,
+            Box::new(Edit::MoveObjects {
+                page: 0,
+                objects: vec![pdfcraft_edit::ObjectTarget { kind: pdfcraft_edit::ObjectKind::Image, index: 2 }],
+                offset: [5.0, 5.0],
+            }),
+        ),
+        Step::Apply(1, Box::new(boxed([53.0, 155.0, 137.0, 175.0], "box42"))),
+    ];
+    assert_eq!(items_round(&steps), None);
 }
 
 /// Two pages' lines look the same: the same text, font and colour, and boxes within a hundredth of a point
@@ -10353,3 +10400,4 @@ fn a_whole_document_edit_that_takes_annotations_away_deletes_them_in_the_databas
     assert_eq!(deleted, all);
     assert!(gone.upserts.is_empty());
 }
+

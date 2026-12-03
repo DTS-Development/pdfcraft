@@ -198,8 +198,8 @@ fn content_of(cos: &mut Cos, v: &str, current: Option<&Content>, blobs: &BTreeMa
     Ok((content, z))
 }
 
-/// Put the remote registers `ops` (key, value; `None` deletes) in `cos`, then stack each page's items as every
-/// side does. Returns how many items were written or removed; the first that did not fit is the error.
+/// Put the remote registers `ops` (key, value; `None` deletes) in `cos`, stacking the page's items as every side
+/// does after each. Returns how many items were written or removed; the first that did not fit is the error.
 pub(crate) fn apply(
     cos: &mut Cos,
     pages: &BTreeMap<ObjRef, u64>,
@@ -208,7 +208,6 @@ pub(crate) fn apply(
     ops: &[(&str, Option<&str>)],
 ) -> Result<usize, String> {
     let mut done = 0;
-    let mut touched = std::collections::BTreeSet::new();
     let mut failed: Option<String> = None;
     for (key, v) in ops {
         let Some((pid, iid)) = key.strip_prefix(PREFIX).and_then(|r| r.split_once(':')).and_then(|(p, i)| Some((p.parse::<u64>().ok()?, i.parse::<u64>().ok()?)))
@@ -235,15 +234,15 @@ pub(crate) fn apply(
         match r {
             Ok(()) => {
                 done += 1;
-                touched.insert(page);
+                // Stacked after each step, not once at the end: where an item lands among the page's streams
+                // depends on the items there when it is stacked, so the copy that takes the room's changes in a
+                // batch ends as the one taking them one at a time only if both stack at the same steps.
+                let _ = pdfcraft_edit::order_items(cos, page, |d, o| stack_key(d, o, base));
             }
             Err(e) => {
                 failed.get_or_insert(format!("item {key}: {e}"));
             }
         }
-    }
-    for page in touched {
-        let _ = pdfcraft_edit::order_items(cos, page, |d, o| stack_key(d, o, base));
     }
     match failed {
         Some(e) => Err(e),
