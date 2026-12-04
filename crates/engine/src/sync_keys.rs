@@ -234,9 +234,9 @@ pub enum SyncHold {
 /// Refuse an edit (an undo or redo, a signature) when the host holds it back (see [`Session::sync_hold`]);
 /// `rewrites`: it rewrites the whole document.
 pub(crate) fn check_hold(doc: &Document, rewrites: bool) -> Result<(), crate::EditError> {
-    match doc.keysync.as_ref().map(|st| &st.hold) {
-        Some(SyncHold::Everything(why)) => Err(crate::EditError::Invalid(why.clone())),
-        Some(SyncHold::Rewrites(why)) if rewrites => Err(crate::EditError::Invalid(why.clone())),
+    match doc.keysync.as_ref().map_or(&doc.sync_wait, |st| &st.hold) {
+        SyncHold::Everything(why) => Err(crate::EditError::Invalid(why.clone())),
+        SyncHold::Rewrites(why) if rewrites => Err(crate::EditError::Invalid(why.clone())),
         _ => Ok(()),
     }
 }
@@ -491,16 +491,27 @@ impl Session {
         Session::refresh_scoped(doc, scope)
     }
 
-    /// Hold back edits for now (see [`SyncHold`]); [`SyncHold::Nothing`] lets them through again.
+    /// Hold back edits for now (see [`SyncHold`]); [`SyncHold::Nothing`] lets them through again. Also before the
+    /// document is tracked: an edit made before it joins the room would be part of what tracking starts from, and
+    /// never reach the others.
     pub fn sync_hold(&mut self, id: DocId, hold: SyncHold) {
-        if let Some(st) = self.docs.iter_mut().find(|d| d.id == id).and_then(|d| d.keysync.as_mut()) {
-            st.hold = hold;
+        if let Some(d) = self.docs.iter_mut().find(|d| d.id == id) {
+            match d.keysync.as_mut() {
+                Some(st) => st.hold = hold,
+                None => d.sync_wait = hold,
+            }
         }
     }
 
     /// What [`Self::sync_hold`] holds back now.
     pub fn sync_hold_now(&self, id: DocId) -> SyncHold {
-        self.docs.iter().find(|d| d.id == id).and_then(|d| d.keysync.as_ref()).map(|st| st.hold.clone()).unwrap_or_default()
+        self.docs.iter().find(|d| d.id == id).map(|d| d.keysync.as_ref().map_or(&d.sync_wait, |st| &st.hold).clone()).unwrap_or_default()
+    }
+
+    /// A whole-document rewrite (or its undo or redo) was found and the document has not been opened again since:
+    /// until it is, edits are not told as steps (see [`Self::sync_take_rewrite`]).
+    pub fn sync_rewriting(&self, id: DocId) -> bool {
+        self.docs.iter().find(|d| d.id == id).and_then(|d| d.keysync.as_ref()).is_some_and(|st| st.rewriting || st.rewrite.is_some())
     }
 
     /// A range of ids the server leased (`from`, `count`), used after the ones already given.
@@ -585,7 +596,8 @@ impl Session {
             rewrite: None,
             rewriting: false,
             rewrite_labels: Default::default(),
-            hold: SyncHold::Nothing,
+            // What was held before tracking holds on until the host says otherwise.
+            hold: std::mem::take(&mut doc.sync_wait),
             rw_flags: editor.cos.full_save_required() || editor.cos.encryption_changed(),
             lines,
             known_pages: pages.iter().map(|p| p.obj).collect(),

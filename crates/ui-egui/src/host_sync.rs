@@ -85,6 +85,8 @@ pub(crate) struct HostSync {
     reset_pending: Option<Reset>,
     /// The pages fell out of step and `collab-resync` went out: nothing is applied or sent until the reset.
     resyncing: bool,
+    /// Simultaneous editing stopped for this document ([`PdfCraftApp::sync_failed`]): it is no longer waited for.
+    stopped: bool,
     lease_out: bool,
     /// The server refused more ids for good: why.
     lease_denied: Option<String>,
@@ -277,6 +279,7 @@ impl PdfCraftApp {
         s.rewriting = false;
         s.rewrite_wanted = None;
         s.resyncing = false;
+        s.stopped = false;
         s.asked.clear();
         s.stale_at = None;
         s.mirror = None;
@@ -295,6 +298,10 @@ impl PdfCraftApp {
         }
         if let Some(r) = self.sync.reset_pending.take() {
             self.sync_start(r);
+        }
+        // Nothing is edited before the sync state comes (see `sync_set_hold`).
+        if let Some(doc) = self.sync_doc() {
+            self.sync_set_hold(doc);
         }
     }
 
@@ -578,6 +585,7 @@ impl PdfCraftApp {
         log::error!("simultaneous editing stopped: {why}");
         self.sync.client = None;
         self.sync.ready = false;
+        self.sync.stopped = true;
         self.notify_fmt("Simultaneous editing stopped: {why}. Reopen the document.", &[("why", why)]);
     }
 
@@ -728,11 +736,18 @@ impl PdfCraftApp {
 
     /// Hold back what cannot go now: every edit while a rewrite is on its way or no ids can be had, else rewrites
     /// while something is unconfirmed (a rewrite would carry it into the room's copy before the server took it).
+    ///
+    /// Every edit is held too where it could not be told later: before the first sync state (tracking starts from the
+    /// document as it is then), from a rewrite until the room's copy is opened again (the engine tells nothing as steps
+    /// meanwhile, even when the rewrite was refused), and from a reset until its copy is open (what was done is taken
+    /// to lay on it when the reset comes).
     fn sync_set_hold(&mut self, doc: DocId) {
         let s = &self.sync;
         let pending = s.client.as_ref().is_some_and(SyncClient::has_pending);
-        let hold = if s.rewrite_wanted.is_some() || s.rewriting || s.history_wanted.is_some() {
+        let hold = if s.rewrite_wanted.is_some() || s.rewriting || s.history_wanted.is_some() || self.session.sync_rewriting(doc) {
             SyncHold::Everything(tl!("the whole document is being changed for everyone").to_string())
+        } else if (s.client.is_none() && !s.stopped) || s.reset_pending.is_some() {
+            SyncHold::Everything(tl!("Simultaneous editing is catching up with the server.").to_string())
         } else if let Some(why) = s.lease_denied.clone().filter(|_| self.session.sync_ids_left(doc) == 0) {
             SyncHold::Everything(why)
         } else if pending || s.resyncing || !s.ready {
@@ -973,7 +988,33 @@ mod tests {
         assert_eq!(a.took("collab-resync").len(), 1);
         let toast = a.h.state().toast.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
         assert!(toast.contains("whole document"), "{toast}");
-        assert!(!matches!(a.hold(), SyncHold::Everything(_)), "edits are no longer held for the answer");
+        // Until the room's copy is open again every edit is held: this side tells nothing as steps meanwhile, and an
+        // edit made now would be lost with the copy it was made on.
+        assert!(matches!(a.hold(), SyncHold::Everything(_)), "edits are held until the room's copy is open again");
+        assert!(!a.edit(Edit::RotatePages { pages: vec![1], degrees: 90 }));
+        a.send(json!({ "type": "pdfcraft:collab-sync-state", "rev": 1, "reset": true, "floor": 1, "meta": {} }));
+        assert!(matches!(a.hold(), SyncHold::Everything(_)), "and while the copy is on its way");
+        a.open(pdf(2), Ownership::default(), true);
+        a.send(json!({ "type": "pdfcraft:collab-ids", "from": 5000, "count": LEASE }));
+        assert!(a.edit(Edit::RotatePages { pages: vec![1], degrees: 90 }), "edits go once the copy is open");
+        assert_eq!(a.took("collab-changed").len(), 1, "and go out");
+    }
+
+    #[test]
+    fn nothing_is_edited_before_the_sync_state_comes() {
+        let mut a = Page::new();
+        a.open(pdf(2), Ownership::default(), true);
+        assert!(matches!(a.hold(), SyncHold::Everything(_)), "held until the sync state");
+        assert!(!a.edit(Edit::RotatePages { pages: vec![0], degrees: 90 }), "an edit before joining would never reach the others");
+        assert_eq!(a.rotation(0), 0);
+        a.send(json!({ "type": "pdfcraft:collab-sync-state", "rev": 0, "reset": false, "floor": 0 }));
+        a.send(json!({ "type": "pdfcraft:collab-ids", "from": 1000, "count": LEASE }));
+        assert!(a.edit(Edit::RotatePages { pages: vec![0], degrees: 90 }));
+        assert_eq!(a.took("collab-changed").len(), 1, "an edit after joining goes out");
+        // A document opened without simultaneous editing is not held.
+        let mut b = Page::new();
+        b.open(pdf(2), Ownership::default(), false);
+        assert!(b.edit(Edit::RotatePages { pages: vec![0], degrees: 90 }));
     }
 
     /// The pictures page 1 of `bytes` draws.

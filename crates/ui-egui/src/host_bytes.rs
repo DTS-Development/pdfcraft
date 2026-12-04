@@ -95,7 +95,8 @@ impl PdfCraftApp {
     fn bytes_reply(&mut self, request: &BytesRequest) -> (BytesReply, SavedDoc) {
         let (id, purpose) = (request.id.clone(), request.purpose);
         let failed = |reason: &str| (BytesReply::Failed { id: id.clone(), purpose, reason: reason.to_string() }, None);
-        if request.snapshot && request.local {
+        // The flags only mean something for a save: elsewhere they are refused rather than passed over.
+        if (request.snapshot && request.local) || ((request.snapshot || request.local) && purpose != BytesPurpose::Save) {
             return failed("invalid-argument");
         }
         let Some((_, doc)) = self.active_ids() else { return failed("not-ready") };
@@ -116,16 +117,15 @@ impl PdfCraftApp {
         // The room's copy for the server (simultaneous editing), made from what the server confirmed. It is not this
         // side's save (nothing is marked saved), and the annotations the host's database keeps stay out of it. A save
         // without the flag is the user's own, while editing with others too.
+        // What is being typed is not committed: the copy is made without it (from what the server confirmed), and the
+        // server asks for it unseen, so the user's typing and place are left alone.
         if purpose == BytesPurpose::Save && request.snapshot {
-            if !self.commit_typing_in(doc) {
-                return failed("edit-pending");
-            }
             let Some(d) = self.session.get(doc) else { return failed("not-ready") };
             let name = d.name.clone();
             return match self.sync_snapshot(doc) {
                 Some(Ok((bytes, rev, meta))) => (BytesReply::Bytes { id: id.clone(), purpose, name, bytes, pages_changed: false, collab: Some((rev, meta)) }, None),
                 Some(Err(reason)) => failed(&reason),
-                None => failed("not-ready"),
+                None => failed("not-sync"),
             };
         }
         if purpose == BytesPurpose::Save {
@@ -252,6 +252,26 @@ mod tests {
         h.run_steps(2);
         assert!(matches!(&replies.borrow()[1], BytesReply::Failed { id, reason, .. } if id == "b" && reason == "invalid-argument"), "{:?}", replies.borrow()[1]);
         assert!(h.state().session.get(doc).unwrap().dirty);
+    }
+
+    /// `snapshot` and `local` belong to a save: on another purpose they are refused, not passed over. A snapshot of a
+    /// document that does not take part in simultaneous editing says so, and leaves what is being typed alone (the
+    /// server asks for it unseen).
+    #[test]
+    fn save_flags_elsewhere_are_refused_and_a_snapshot_leaves_typing_alone() {
+        let (mut h, replies) = app(EditScope::All, true);
+        let (_, doc) = h.state().active_ids().unwrap();
+        for (i, (purpose, snapshot)) in [(BytesPurpose::Check, true), (BytesPurpose::Preview, false)].into_iter().enumerate() {
+            h.state().bytes_inbox.lock().unwrap().push(BytesRequest { id: format!("f{i}"), purpose, snapshot, local: !snapshot });
+            h.run_steps(2);
+            assert!(matches!(&replies.borrow()[i], BytesReply::Failed { reason, .. } if reason == "invalid-argument"), "{:?}", replies.borrow()[i]);
+        }
+        h.state_mut().views[0].fill_text = Some(crate::fill_sign::TypeBox { page: 0, at: [72.0, 700.0], text: "typed".into(), size: 12.0, focus: true });
+        h.state().bytes_inbox.lock().unwrap().push(BytesRequest { id: "s".into(), purpose: BytesPurpose::Save, snapshot: true, local: false });
+        h.run_steps(2);
+        assert!(matches!(&replies.borrow()[2], BytesReply::Failed { reason, .. } if reason == "not-sync"), "{:?}", replies.borrow()[2]);
+        assert!(h.state().views[0].fill_text.as_ref().is_some_and(|t| t.text == "typed"), "what is typed stays open");
+        assert!(!h.state().session.get(doc).unwrap().dirty, "and is not committed");
     }
 
     /// A `readOnly` page still gives the document as shown with `local`.

@@ -407,10 +407,10 @@ async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
 ///   `pdfcraft:collab-blob-out` `{ hash, b64 }` and `pdfcraft:collab-need-blob` `{ hash }` go to it. A `request-bytes` `save` with
 ///   `snapshot: true` asks for the room's copy: `pdfcraft:bytes` with `collab: { rev, meta }`, made from what the server confirmed
 ///   (this side's unconfirmed edits and the annotations an `annotSync` host keeps are left out), and nothing is marked saved;
-///   `bytes-failed` `not-ready` when the document does not take part. A `save` without it is the user's save, as without `sync`.
+///   `bytes-failed` `not-sync` when the document does not take part; what is being typed is left as it is. A `save` without it is the user's save, as without `sync`.
 ///   A `save` with `local: true` is the document as shown (this side's unconfirmed edits included, to keep them when
 ///   simultaneous editing stopped): `pdfcraft:bytes` without `collab`, and nothing is marked saved. `snapshot` and `local`
-///   together fail with `invalid-argument`.
+///   together, or either with a `purpose` other than `save`, fail with `invalid-argument`.
 /// - `pdfcraft:open` also takes `live` (send `edited`, default false), `cursors` (send and draw places, default false) and `keepView` (also replaces the open documents, as `replace` does, but is refused with `pdfcraft:failed` `{ error: "unsaved-changes: ..." }` while any of them has unsaved work; puts the page, scroll, zoom and layout of the one shown back on the new one as far as it has the places, default false). `ready` lists them in `openOptions`.
 /// - `pdfcraft:failed` (to the parent): `{ error }` when the app couldn't start.
 ///

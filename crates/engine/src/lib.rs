@@ -605,6 +605,9 @@ pub struct Document {
     sync: Option<annot_sync::SyncState>,
     /// Concurrent editing: the registers handed out so far (see the `sync_keys` module).
     keysync: Option<sync_keys::KeySync>,
+    /// What [`Session::sync_hold`] holds back before the document is tracked (a page opened for shared editing that
+    /// has not joined the room yet).
+    sync_wait: sync_keys::SyncHold,
 }
 
 /// Text an edit stored as typed but drew with `?` in place of `ch`, because the font it is drawn
@@ -4160,6 +4163,7 @@ impl Session {
             ownership: Ownership::default(),
             sync: None,
             keysync: None,
+            sync_wait: Default::default(),
         }
     }
 
