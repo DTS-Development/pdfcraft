@@ -348,13 +348,6 @@ pub struct Changes {
     whole: bool,
 }
 
-impl Changes {
-    /// Nothing changed: every object holds what it held, and the trailer and the file are the same.
-    pub fn is_empty(&self) -> bool {
-        self.slots.is_empty() && !self.whole
-    }
-}
-
 /// An immutable input/decode context shared by document clones. Holding this identity
 /// retains neither the input bytes nor the parsed document. Weak ownership prevents an
 /// expired identity from matching a later allocation at the same address.
