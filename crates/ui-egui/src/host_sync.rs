@@ -117,7 +117,7 @@ fn now_secs() -> f64 {
 /// as the engine wrote it.
 fn notice_text(n: &str) -> &str {
     match n {
-        pdfcraft_engine::UNDO_DROPPED => "Older undo steps were removed: they would have taken back what someone else just changed.",
+        pdfcraft_engine::UNDO_DROPPED => "Some older undo steps were removed.",
         other => other,
     }
 }

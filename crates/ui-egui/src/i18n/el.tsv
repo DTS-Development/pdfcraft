@@ -2450,7 +2450,7 @@ animation effects	Off	Ανενεργά
 	the whole document is being changed for everyone	ολόκληρο το έγγραφο αλλάζει για όλους
 	wait until the others have your last changes	περιμένετε μέχρι να λάβουν οι άλλοι τις τελευταίες αλλαγές σας
 	Someone else changed the whole document first: your change to the whole document was cancelled.	Κάποιος άλλος άλλαξε πρώτος ολόκληρο το έγγραφο: η αλλαγή σας σε ολόκληρο το έγγραφο ακυρώθηκε.
-	Older undo steps were removed: they would have taken back what someone else just changed.	Παλαιότερα βήματα αναίρεσης αφαιρέθηκαν: θα αναιρούσαν ό,τι μόλις άλλαξε κάποιος άλλος.
+	Some older undo steps were removed.	Ορισμένα παλαιότερα βήματα αναίρεσης αφαιρέθηκαν.
 	The change to the whole document was not taken: {why}.	Η αλλαγή σε ολόκληρο το έγγραφο δεν έγινε δεκτή: {why}.
 	Some of your changes the server had not confirmed could not be kept.	Ορισμένες αλλαγές που δεν είχε επιβεβαιώσει ο διακομιστής δεν μπόρεσαν να διατηρηθούν.
 	Simultaneous editing is catching up with the server.	Η ταυτόχρονη επεξεργασία συγχρονίζεται ξανά με τον διακομιστή.

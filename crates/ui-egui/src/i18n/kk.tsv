@@ -2442,7 +2442,7 @@ animation effects	Off	Өшірулі
 	the whole document is being changed for everyone	бүкіл құжат барлығы үшін өзгертілуде
 	wait until the others have your last changes	соңғы өзгерістеріңіз басқаларға жеткенше күтіңіз
 	Someone else changed the whole document first: your change to the whole document was cancelled.	Басқа біреу бүкіл құжатты бірінші өзгертті: бүкіл құжатқа енгізген өзгерісіңіз болдырылмады.
-	Older undo steps were removed: they would have taken back what someone else just changed.	Ескі болдырмау қадамдары жойылды: олар басқа біреу жаңа ғана өзгерткенді кері қайтарар еді.
+	Some older undo steps were removed.	Кейбір ескі болдырмау қадамдары жойылды.
 	The change to the whole document was not taken: {why}.	Бүкіл құжаттың өзгерісі қабылданбады: {why}.
 	Some of your changes the server had not confirmed could not be kept.	Сервер растамаған кейбір өзгерістерді сақтау мүмкін болмады.
 	Simultaneous editing is catching up with the server.	Бірлескен өңдеу сервермен қайта үйлестірілуде.

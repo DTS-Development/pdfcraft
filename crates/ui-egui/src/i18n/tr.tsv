@@ -2440,7 +2440,7 @@ animation effects	Off	Kapalı
 	the whole document is being changed for everyone	belgenin tamamı herkes için değiştiriliyor
 	wait until the others have your last changes	son değişikliklerinizin diğerlerine ulaşmasını bekleyin
 	Someone else changed the whole document first: your change to the whole document was cancelled.	Başka biri belgenin tamamını önce değiştirdi: belgenin tamamına yaptığınız değişiklik iptal edildi.
-	Older undo steps were removed: they would have taken back what someone else just changed.	Eski geri alma adımları kaldırıldı: başka birinin az önce değiştirdiğini geri alacaklardı.
+	Some older undo steps were removed.	Bazı eski geri alma adımları kaldırıldı.
 	The change to the whole document was not taken: {why}.	Belgenin tamamındaki değişiklik alınmadı: {why}.
 	Some of your changes the server had not confirmed could not be kept.	Sunucunun henüz onaylamadığı bazı değişiklikleriniz korunamadı.
 	Simultaneous editing is catching up with the server.	Eşzamanlı düzenleme sunucuyla yeniden eşitleniyor.

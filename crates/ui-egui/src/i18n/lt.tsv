@@ -2731,7 +2731,7 @@ compare viewer	Couldn't build the overlay.	Nepavyko sukurti sutapdinimo.
 	the whole document is being changed for everyone	visas dokumentas keičiamas visiems
 	wait until the others have your last changes	palaukite, kol kiti gaus jūsų paskutinius pakeitimus
 	Someone else changed the whole document first: your change to the whole document was cancelled.	Kažkas kitas pirmas pakeitė visą dokumentą: jūsų viso dokumento pakeitimas atšauktas.
-	Older undo steps were removed: they would have taken back what someone else just changed.	Senesni atšaukimo veiksmai pašalinti: jie būtų atšaukę tai, ką kas nors kitas ką tik pakeitė.
+	Some older undo steps were removed.	Kai kurie senesni atšaukimo veiksmai pašalinti.
 	The change to the whole document was not taken: {why}.	Viso dokumento pakeitimas nepriimtas: {why}.
 	Some of your changes the server had not confirmed could not be kept.	Kai kurių serverio nepatvirtintų pakeitimų išsaugoti nepavyko.
 	Simultaneous editing is catching up with the server.	Bendras redagavimas iš naujo derinamas su serveriu.

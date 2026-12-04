@@ -411,7 +411,7 @@ pub fn blob_refs(ops: &[SyncOp]) -> Vec<String> {
 /// Told when a received change dropped older undo steps: they would have taken it back (an edit of the same lines),
 /// or writing it into them went past the budget of a step (see `sync_lines`). Known by this text (the host says it
 /// in the interface language).
-pub const UNDO_DROPPED: &str = "다른 사람이 방금 바꾼 것을 되돌리게 되어 오래된 되돌리기 기록 일부를 지웠습니다";
+pub const UNDO_DROPPED: &str = "오래된 실행 취소 기록 일부를 지웠습니다";
 
 impl Session {
     /// Blobs made here since the last call, for the host to upload (`blob-put`) before it sends the

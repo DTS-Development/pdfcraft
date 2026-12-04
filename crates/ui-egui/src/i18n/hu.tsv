@@ -2443,7 +2443,7 @@ animation effects	Off	Ki
 	the whole document is being changed for everyone	a teljes dokumentum módosul mindenki számára
 	wait until the others have your last changes	várj, amíg a többiek megkapják a legutóbbi módosításaidat
 	Someone else changed the whole document first: your change to the whole document was cancelled.	Valaki más előbb módosította a teljes dokumentumot: a teljes dokumentumra vonatkozó módosításodat elvetettük.
-	Older undo steps were removed: they would have taken back what someone else just changed.	A régebbi visszavonási lépések törlődtek: visszavonták volna, amit valaki más az imént módosított.
+	Some older undo steps were removed.	Néhány régebbi visszavonási lépés törlődött.
 	The change to the whole document was not taken: {why}.	A teljes dokumentum módosítása nem lett elfogadva: {why}.
 	Some of your changes the server had not confirmed could not be kept.	A kiszolgáló által még nem megerősített módosítások egy részét nem sikerült megtartani.
 	Simultaneous editing is catching up with the server.	Az egyidejű szerkesztés újra szinkronizál a kiszolgálóval.

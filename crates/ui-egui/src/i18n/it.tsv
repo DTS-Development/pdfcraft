@@ -2656,7 +2656,7 @@ certificate	SHA-256 digest	Impronta SHA-256
 	the whole document is being changed for everyone	l’intero documento viene modificato per tutti
 	wait until the others have your last changes	attendi che gli altri ricevano le tue ultime modifiche
 	Someone else changed the whole document first: your change to the whole document was cancelled.	Qualcun altro ha modificato prima l’intero documento: la tua modifica all’intero documento è stata annullata.
-	Older undo steps were removed: they would have taken back what someone else just changed.	I passaggi di annullamento più vecchi sono stati rimossi: avrebbero annullato ciò che qualcun altro ha appena modificato.
+	Some older undo steps were removed.	Alcuni passaggi di annullamento più vecchi sono stati rimossi.
 	The change to the whole document was not taken: {why}.	La modifica all’intero documento non è stata applicata: {why}.
 	Some of your changes the server had not confirmed could not be kept.	Non è stato possibile mantenere alcune modifiche non ancora confermate dal server.
 	Simultaneous editing is catching up with the server.	La modifica simultanea si sta riallineando con il server.
