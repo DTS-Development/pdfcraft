@@ -748,7 +748,20 @@ pub(crate) fn splice(pieces: &Pieces, ops: &[Op], mut edit: impl FnMut(usize) ->
             }
             bytes.extend_from_slice(&serialize_ops(&insert));
         }
-        let end = if keep { op.span.start } else { op.span.end };
+        // A dropped operator takes the white space after it along (within its own stream, and only where white space
+        // still parts what comes before from what comes after): otherwise every edit leaves its line break behind, and
+        // a page edited over and over grows.
+        let end = if keep {
+            op.span.start
+        } else {
+            let parted = op.span.start == 0 || data.get(op.span.start - 1).is_some_and(u8::is_ascii_whitespace);
+            let piece = pieces.piece_of(op.span.start);
+            let mut end = op.span.end;
+            while parted && data.get(end).is_some_and(u8::is_ascii_whitespace) && pieces.piece_of(end) == piece {
+                end += 1;
+            }
+            end
+        };
         edits.push((op.span.start..end, bytes));
     }
     pieces.splice(edits)
@@ -2730,15 +2743,37 @@ fn rewrite_block_from(
         .iter()
         .enumerate()
         .any(|(i, op)| matches!(op.op.as_slice(), b"Tj" | b"TJ" | b"'" | b"\"") && !drop.contains(&(emit.bt_op + i)));
-    // What the text after the paragraph expects: the state at its BT (or where it was split).
-    let after = if split { &emit.state } else { &emit.bt_state };
-    block_ops.extend(after.ops().into_iter().filter(|op| !op.is("Tf") || after.font.is_some()));
+    // A paragraph written here before is a text object of its own in its own graphics state (`q BT … ET Q`). When
+    // nothing of it is left to show, the new paragraph takes its place whole: written inside it instead, every
+    // rewrite of the paragraph would nest one graphics state deeper and leave the emptied text object behind.
+    let shows = |op: &pdfcraft_content::Op| matches!(op.op.as_slice(), b"Tj" | b"TJ" | b"'" | b"\"");
+    let wrapped = (!split)
+        .then(|| {
+            let end = emit.bt_op + ops.get(emit.bt_op..)?.iter().position(|op| op.op.as_slice() == b"ET")?;
+            let opened = emit.bt_op.checked_sub(1).filter(|q| ops.get(*q).is_some_and(|op| op.op.as_slice() == b"q" && op.operands.is_empty()))?;
+            let closed = ops.get(end + 1).is_some_and(|op| op.op.as_slice() == b"Q" && op.operands.is_empty());
+            let emptied = ops[emit.bt_op..end].iter().enumerate().all(|(i, op)| !shows(op) || drop.contains(&(emit.bt_op + i)));
+            (closed && emptied).then_some((opened, end + 1))
+        })
+        .flatten();
+    if let Some((opened, closed)) = wrapped {
+        // The state outside is the one before the old `q`, and the new paragraph keeps it too: nothing to restore.
+        drop.extend(opened..=closed);
+    } else {
+        // What the text after the paragraph expects: the state at its BT (or where it was split).
+        let after = if split { &emit.state } else { &emit.bt_state };
+        block_ops.extend(after.ops().into_iter().filter(|op| !op.is("Tf") || after.font.is_some()));
+    }
     if split {
         block_ops.insert(0, Op::new("ET", vec![]));
         block_ops.push(Op::new("BT", vec![]));
         block_ops.push(Op::new("Tm", emit.tlm.iter().map(|v| n(*v)).collect()));
     }
-    let at = if split { start } else { emit.bt_op };
+    let at = match wrapped {
+        Some((opened, _)) => opened,
+        None if split => start,
+        None => emit.bt_op,
+    };
     let new_data = splice(&pieces, &ops, |i| {
         let insert = if i == at { std::mem::take(&mut block_ops) } else { Vec::new() };
         (insert, !drop.contains(&i))

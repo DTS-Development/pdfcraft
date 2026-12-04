@@ -8936,6 +8936,51 @@ fn look_at(s: &Session, id: DocId) -> Vec<String> {
 
 const LONG_PARA: &str = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen";
 
+/// The first page's content, decoded (its one stream).
+fn page0_content(s: &Session, id: DocId) -> String {
+    let ed = s.get(id).unwrap().editor.as_ref().unwrap();
+    let pg = &pdfcraft_model::pages(&ed.cos)[0];
+    let Some(pdfcraft_cos::Object::Ref(r)) = pg.dict.get(b"Contents") else { panic!("one stream") };
+    let pdfcraft_cos::Object::Stream(st) = &*ed.cos.get(*r) else { panic!("a stream") };
+    String::from_utf8_lossy(&st.decoded().unwrap()).into_owned()
+}
+
+/// A paragraph written again and again takes the place of what it was each time: the page's content does not grow,
+/// graphics states do not nest deeper, and no emptied text object is left (text read from the page got slower with
+/// every write of the same paragraph before).
+#[test]
+fn a_paragraph_written_again_and_again_takes_its_own_place() {
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("p.pdf", None, Arc::new(text_fixture()), None).unwrap();
+    let shape = |c: &str| {
+        let (mut depth, mut deepest, mut shown, mut empty) = (0, 0, false, 0);
+        for tok in c.split_whitespace() {
+            match tok {
+                "q" => {
+                    depth += 1;
+                    deepest = deepest.max(depth);
+                }
+                "Q" => depth -= 1,
+                "BT" => shown = false,
+                "Tj" | "TJ" => shown = true,
+                "ET" if !shown => empty += 1,
+                _ => {}
+            }
+        }
+        (deepest, empty, c.len())
+    };
+    let mut seen = Vec::new();
+    for k in 0..8 {
+        s.apply(id, Edit::EditTextBlock { page: 0, block: 0, text: format!("{LONG_PARA} {}", k % 2), style: Default::default() }).unwrap();
+        seen.push(shape(&page0_content(&s, id)));
+    }
+    let lines: Vec<String> = pdfcraft_edit::text_lines(&s.get(id).unwrap().editor.as_ref().unwrap().cos, 0).unwrap().into_iter().map(|l| l.text).collect();
+    assert_eq!(lines.join(" "), format!("{LONG_PARA} 1"), "the page reads as the last write");
+    assert!(seen.iter().all(|(deepest, _, _)| *deepest <= 1), "graphics states nest deeper with each write: {seen:?}");
+    assert_eq!(seen[1].1, seen[7].1, "emptied text objects are left: {seen:?}");
+    assert_eq!(seen[1].2, seen[7].2, "the content grows with each write: {seen:?}");
+}
+
 /// The meta that goes with the room's saved copy names the lines, so a copy opened with it names them as the
 /// room does; the file itself has nothing of it, and without the meta the copy counts from 1.
 #[test]
