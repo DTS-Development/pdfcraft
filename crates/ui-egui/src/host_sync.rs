@@ -103,6 +103,8 @@ pub(crate) struct HostSync {
     asked: BTreeMap<String, f64>,
     /// The blobs of this side's unconfirmed edits: put in again after a reset.
     own_blobs: BTreeMap<String, Arc<Vec<u8>>>,
+    /// The engine notices already shown, by document ([`PdfCraftApp::sync_tell_notices`]).
+    told: std::collections::HashSet<(DocId, &'static str)>,
 }
 
 /// How long an undo or redo waits for this side's edits to be confirmed.
@@ -117,7 +119,7 @@ fn now_secs() -> f64 {
 /// as the engine wrote it.
 fn notice_text(n: &str) -> &str {
     match n {
-        pdfcraft_engine::UNDO_DROPPED => "Some older undo steps were removed.",
+        pdfcraft_engine::UNDO_DROPPED => "Some older undo steps were removed while editing together.",
         other => other,
     }
 }
@@ -150,8 +152,21 @@ impl PdfCraftApp {
                 break;
             }
         }
+        self.sync_tell_notices();
         self.flush_sync();
         self.sync_mirror_idle(busy);
+    }
+
+    /// What the engine has to tell after the messages handled (whatever path put the changes in: received, laid
+    /// again after a reset): each notice once a document, as editing the same page together would bring it back
+    /// with nearly every message.
+    fn sync_tell_notices(&mut self) {
+        let Some(doc) = self.sync_doc() else { return };
+        for n in self.session.sync_take_notices(doc) {
+            if self.sync.told.insert((doc, n)) {
+                self.notify_tr(notice_text(n));
+            }
+        }
     }
 
     /// Ids and blobs are not ordered with the changes: handle the ones that came before the next open now, so a change
@@ -507,9 +522,6 @@ impl PdfCraftApp {
         if changed {
             self.sync_doc_changed(doc);
         }
-        for n in self.session.sync_take_notices(doc) {
-            self.notify_tr(notice_text(n));
-        }
         true
     }
 
@@ -853,6 +865,32 @@ mod tests {
         out
     }
 
+    /// One page of `lines` lines of text.
+    fn text_pdf(lines: usize) -> Vec<u8> {
+        let content: String = (0..lines).map(|i| format!("BT /F1 8 Tf 10 {} Td (line {i}) Tj ET\n", 790 - i * 16)).collect();
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 800] >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{content}endstream", content.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+            "<< /Title (p) >>".to_string(),
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for o in offsets {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R /Info 6 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes());
+        out
+    }
+
     type Sent = Rc<RefCell<Vec<(Value, Option<Arc<Vec<u8>>>)>>>;
 
     struct Page {
@@ -1127,6 +1165,35 @@ mod tests {
             self.h.state_mut().undo();
             self.h.run_steps(2);
         }
+    }
+
+    /// Editing the same page together past the undo budget drops old undo states again with nearly every message
+    /// received: the notice is shown once.
+    #[test]
+    fn the_notice_of_dropped_undo_states_is_shown_once() {
+        let mut a = Page::joined(text_pdf(45), Ownership::default(), 0, 1000);
+        let mut b = Page::joined(text_pdf(45), Ownership::default(), 0, 100_000);
+        let mut rev = 0;
+        let mut step = |a: &mut Page, b: &mut Page, from: usize, line: usize, text: String| {
+            let p = if from == 0 { &mut *a } else { &mut *b };
+            assert!(p.edit(Edit::EditTextLine { page: 0, line, text }));
+            let m = p.took("collab-changed").remove(0).0;
+            rev += 1;
+            serve(&mut [a, b], from, &m, rev);
+        };
+        for i in 0..60 {
+            step(&mut a, &mut b, 0, i % 40, format!("mine {i}"));
+        }
+        let dropped = "Some older undo steps were removed while editing together.";
+        step(&mut a, &mut b, 1, 44, "theirs 0".into());
+        assert_eq!(a.toast(), dropped);
+        for i in 1..4 {
+            a.h.state_mut().toast = None;
+            step(&mut a, &mut b, 0, 0, format!("again {i}"));
+            step(&mut a, &mut b, 1, 44, format!("theirs {i}"));
+            assert_ne!(a.toast(), dropped, "told once ({i})");
+        }
+        assert!(a.took("collab-resync").is_empty() && b.took("collab-resync").is_empty());
     }
 
     #[test]

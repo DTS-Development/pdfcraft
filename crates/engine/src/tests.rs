@@ -8993,6 +8993,30 @@ fn a_received_step_past_the_undo_budget_drops_only_the_oldest_states() {
     }
 }
 
+/// The nearest redo state is kept like the nearest undo one when the undo list takes the whole budget: what I just
+/// undid can still be redone, and the redo leaves the other person's line.
+#[test]
+fn a_received_step_past_the_undo_budget_keeps_the_nearest_redo_state() {
+    let mut rig = Rig::new(2, &big_text_fixture(1, 45));
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    for i in 0..60 {
+        rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line: i % 40, text: format!("mine {i}") }).unwrap();
+    }
+    rig.settle();
+    for _ in 0..5 {
+        rig.peers[0].s.undo(i0).unwrap();
+    }
+    rig.settle();
+    rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 44, text: "theirs".into() }).unwrap();
+    rig.settle();
+    rig.peers[0].s.redo(i0).expect("the nearest redo state is kept");
+    rig.settle();
+    let t = all_texts(&rig);
+    assert_eq!(t[0][55 % 40], "mine 55");
+    assert_eq!(t[0][44], "theirs");
+    assert!(t.iter().all(|x| *x == t[0]), "{t:?}");
+}
+
 /// A state older than the page a received step edits has nothing to write and costs none of the budget: my long
 /// history from before the page was made is all kept.
 #[test]

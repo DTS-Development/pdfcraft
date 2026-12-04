@@ -2720,7 +2720,7 @@ compare viewer	{name} + overlay	{name} + 겹침
 compare viewer	Couldn't build the overlay.	비교하지 못했습니다.
 	Page {p} · x {x} · y {y} pt	{p}페이지 · x {x} · y {y} pt
 	Someone else changed the whole document first: your change to the whole document was cancelled.	다른 사람이 문서 전체를 바꿔 취소됨
-	Some older undo steps were removed.	오래된 실행 취소 기록 일부를 지웠습니다.
+	Some older undo steps were removed while editing together.	동시 편집 중이라 오래된 실행 취소 기록 일부를 지웠습니다.
 	The change to the whole document was not taken: {why}.	문서 전체를 바꾸지 못했습니다: {why}.
 	Some of your changes the server had not confirmed could not be kept.	서버가 아직 확인하지 않은 변경 일부를 유지하지 못했습니다.
 	Simultaneous editing is catching up with the server.	동시 편집을 서버와 다시 맞추는 중입니다.

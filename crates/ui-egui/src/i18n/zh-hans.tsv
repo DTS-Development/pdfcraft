@@ -2408,7 +2408,7 @@ animation effects	Off	关
 	the whole document is being changed for everyone	正在为所有人更改整个文档
 	wait until the others have your last changes	请等待其他人收到你最近的更改
 	Someone else changed the whole document first: your change to the whole document was cancelled.	其他人先更改了整个文档：你对整个文档的更改已取消。
-	Some older undo steps were removed.	已删除部分较早的撤销步骤。
+	Some older undo steps were removed while editing together.	因共同编辑，已删除部分较早的撤销步骤。
 	The change to the whole document was not taken: {why}.	未能更改整个文档：{why}。
 	Some of your changes the server had not confirmed could not be kept.	服务器尚未确认的部分更改无法保留。
 	Simultaneous editing is catching up with the server.	正在与服务器重新同步协同编辑。

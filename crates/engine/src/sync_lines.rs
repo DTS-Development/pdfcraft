@@ -709,7 +709,7 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
             let mut budget = Budget::new(tbl.texts.len(), pages);
             // The same in the older states, on the lines they have there (see `locate`); a state that holds the page
             // as it was takes what was written (see `take_changes`), one whose page reads the same is written the same.
-            editor.put_in_states(|s| {
+            editor.put_in_lists(|list, s| {
                 if reads.as_ref().is_some_and(|r| s.take_changes(&before, &changes, r)) {
                     return true;
                 }
@@ -717,7 +717,7 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
                 STATE_PUTS.with(|c| c.set(c.get() + 1));
                 let Some((pg, same)) = state_page(s, &st.base_ids, step.page(), was.as_ref()) else { return true };
                 // (A state without the page has nothing to write: it costs nothing.)
-                if !budget.take() {
+                if !budget.take(list) {
                     return false;
                 }
                 if same {
@@ -828,7 +828,7 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
         // (`take_changes`); one whose page only reads the same is written the same way, without reading it.
         let changes = editor.cos.changes_since(&before);
         let mut budget = Budget::new(tbl.texts.len(), pages);
-        editor.put_in_states(|s| {
+        editor.put_in_lists(|list, s| {
             if reads.as_ref().is_some_and(|r| s.take_changes(&before, &changes, r)) {
                 return true;
             }
@@ -836,7 +836,7 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
             STATE_PUTS.with(|c| c.set(c.get() + 1));
             let Some((pg, same)) = state_page(s, &st.base_ids, step.page(), was.as_ref()) else { return true };
             // (A state without the page has nothing to write: it costs nothing.)
-            if !budget.take() {
+            if !budget.take(list) {
                 return false;
             }
             if same {
@@ -1020,6 +1020,12 @@ fn read_from(cos: &pdfcraft_cos::Document, dict: &pdfcraft_cos::Dict) -> Look {
 /// The objects page `page`'s text is read from, by number: the page itself, its resources and its content streams.
 /// `None` when the page takes its resources from the page tree (a state holding these objects could still read
 /// otherwise).
+///
+/// The fonts the resources name are not among them: a step never writes over a font in place. A font it needs comes
+/// in under a new number (`sync_fonts::resolve` copies it) and is put in the resources, which then are among the
+/// changes, and whatever the changed objects point at is compared too ([`pdfcraft_cos::Document::take_changes`]).
+/// Growing a font where it is would make a state that takes the changes show text its older copy of the font lacks:
+/// add the font numbers here then.
 fn read_nums(cos: &pdfcraft_cos::Document, page: usize) -> Option<Vec<u32>> {
     use pdfcraft_cos::Object;
     let p = pdfcraft_model::pages(cos).into_iter().nth(page)?;
@@ -1080,28 +1086,31 @@ fn same_contents(a: &pdfcraft_cos::Document, pa: &pdfcraft_cos::Dict, b: &pdfcra
 /// What one received text step may spend writing into the undo and redo states that do not take it whole
 /// ([`pdfcraft_cos::Document::take_changes`]), in µs: the nearest states are written first, and the first one past
 /// the budget is dropped with all older ones ([`Editor::put_in_states`]), so a long history on the page being
-/// edited together does not make every step it receives slower. The nearest state is always written.
+/// edited together does not make every step it receives slower. The nearest state of each list (undo, redo) is
+/// always written: what was just undone can still be redone.
 ///
 /// Counted, not timed: a state's cost is estimated from the page's lines and the document's pages (release
 /// measurements: about 20 µs a line to read, locate and write, and 14 µs a page for the page-tree walks), so the
 /// same steps keep the same states on every machine, in tests, and in wasm, which has no clock.
 const STATE_BUDGET_US: u64 = 50_000;
 
-/// The share of [`STATE_BUDGET_US`] a step has left.
+/// The share of [`STATE_BUDGET_US`] a step has left, for the undo and redo lists together.
 struct Budget {
     left: u64,
     cost: u64,
-    first: bool,
+    /// The nearest state of each list (undo, redo) is still to come: it is written whatever is left.
+    first: [bool; 2],
 }
 
 impl Budget {
     fn new(lines: usize, pages: usize) -> Self {
-        Budget { left: STATE_BUDGET_US, cost: 200 + 20 * lines as u64 + 14 * pages as u64, first: true }
+        Budget { left: STATE_BUDGET_US, cost: 200 + 20 * lines as u64 + 14 * pages as u64, first: [true; 2] }
     }
 
-    /// Whether one more state may be written (the cost is taken).
-    fn take(&mut self) -> bool {
-        let ok = std::mem::take(&mut self.first) || self.left >= self.cost;
+    /// Whether one more state of `list` (0 undo, 1 redo) may be written (the cost is taken). Past the budget by at
+    /// most one state, for the nearest redo state.
+    fn take(&mut self, list: usize) -> bool {
+        let ok = std::mem::take(&mut self.first[list]) || self.left >= self.cost;
         self.left = self.left.saturating_sub(self.cost);
         ok
     }

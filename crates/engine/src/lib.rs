@@ -528,9 +528,14 @@ impl Editor {
     /// state that did not take it would take the change back as this user's own: that state, and every one beyond
     /// it, is no longer offered.
     pub(crate) fn put_in_states(&mut self, mut put: impl FnMut(&mut pdfcraft_cos::Document) -> bool) {
-        for states in [&mut self.undo, &mut self.redo] {
+        self.put_in_lists(|_, s| put(s));
+    }
+
+    /// [`Self::put_in_states`], telling `put` which list a state is in (0 undo, 1 redo).
+    pub(crate) fn put_in_lists(&mut self, mut put: impl FnMut(usize, &mut pdfcraft_cos::Document) -> bool) {
+        for (list, states) in [&mut self.undo, &mut self.redo].into_iter().enumerate() {
             // The nearest first: past the first one that does not take it, none is kept anyway.
-            if let Some(k) = (0..states.len()).rev().find(|k| !put(&mut states[*k].1)) {
+            if let Some(k) = (0..states.len()).rev().find(|k| !put(list, &mut states[*k].1)) {
                 states.drain(..=k);
                 self.states_dropped = true;
             }
