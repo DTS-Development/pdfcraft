@@ -8806,6 +8806,31 @@ fn my_undo_of_a_line_someone_wrote_over_later_leaves_their_text() {
 }
 
 #[test]
+fn a_received_line_is_written_into_undo_states_of_an_untouched_page_without_reading_them() {
+    let mut rig = Rig::new(2, &big_text_fixture(2, 4));
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    // Peer 0's undo holds twenty states, all with page 1 as it is now.
+    for k in 0..20 {
+        rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 1, line: 0, text: format!("mine {k}") }).unwrap();
+        rig.settle();
+    }
+    rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 0, text: "theirs".into() }).unwrap();
+    let ops = rig.peers[1].s.take_sync_ops(i1);
+    let before = crate::sync_lines::READS.with(|c| c.get());
+    let _ = rig.peers[0].s.take_sync_ops(i0);
+    rig.peers[0].s.sync_apply(i0, &ops).unwrap();
+    let reads = crate::sync_lines::READS.with(|c| c.get()) - before;
+    assert!(reads < 5, "page 0 was read {reads} times for twenty states that have it as it was");
+    // And the states took the line: undoing everything leaves it.
+    for _ in 0..20 {
+        rig.peers[0].s.undo(i0).unwrap();
+    }
+    let texts = |p: usize| pdfcraft_edit::text_lines(&rig.peers[0].s.docs.iter().find(|d| d.id == i0).unwrap().editor.as_ref().unwrap().cos, p).unwrap();
+    assert_eq!(texts(0)[0].text, "theirs");
+    assert!(texts(1)[0].text.starts_with("page 1 line 0"), "{:?}", texts(1)[0].text);
+}
+
+#[test]
 fn my_undo_of_a_rewrap_leaves_a_line_someone_edited_in_another_paragraph() {
     let mut rig = Rig::new(2, &text_fixture());
     let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
@@ -9532,6 +9557,22 @@ fn a_font_the_editor_made_for_a_line_reaches_the_others_as_a_blob_and_the_lines_
     assert_eq!(page_look(&rig.peers[0]), page_look(&rig.peers[1]));
     assert!(page_text(&rig.peers[1]).contains(&"Ünïcödé wörds".to_string()), "{:?}", page_text(&rig.peers[1]));
     assert!(!rig.blobs.is_empty(), "the font the editor made did not travel");
+}
+
+#[test]
+fn a_font_the_editor_made_goes_out_once_however_often_its_line_is_edited() {
+    let mut rig = Rig::new(2, &rich_fixture(8 | 64));
+    let id = rig.peers[0].id;
+    let line = page_look(&rig.peers[0]).iter().position(|l| l.contains("Garamond")).expect("a line in a font the file does not hold");
+    let before = crate::sync_fonts::EXPORTS.with(|c| c.get());
+    for k in 0..4 {
+        rig.peers[0].s.apply(id, Edit::EditTextLine { page: 0, line, text: format!("Ünïcödé wörds {k}") }).unwrap();
+        rig.settle();
+        assert!(!rig.broken, "{}", rig.why);
+    }
+    assert_eq!(crate::sync_fonts::EXPORTS.with(|c| c.get()) - before, 1, "the same font was exported again");
+    assert_eq!(page_look(&rig.peers[0]), page_look(&rig.peers[1]));
+    assert!(page_text(&rig.peers[1]).contains(&"Ünïcödé wörds 3".to_string()), "{:?}", page_text(&rig.peers[1]));
 }
 
 /// What a page draws besides its text cannot go as steps: the change is reported as a gap rather than left unsent,

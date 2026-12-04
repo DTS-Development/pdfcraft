@@ -271,6 +271,8 @@ impl Read {
 }
 
 fn read_page(cos: &pdfcraft_cos::Document, page: usize) -> Option<Read> {
+    #[cfg(test)]
+    READS.with(|c| c.set(c.get() + 1));
     let _capture = pdfcraft_edit::CaptureRuns::on();
     let lines = pdfcraft_edit::text_lines(cos, page).ok()?;
     let blocks = pdfcraft_edit::text_blocks(cos, page).ok()?;
@@ -371,9 +373,16 @@ fn from_hex(s: &str) -> Option<Vec<u8>> {
 /// The runs of the lines `rows` as they travel: one list per row. Empty when a row has no runs read or names a
 /// font the page does not hold (the step then goes without, and whoever applies it chooses the style).
 /// A font the editor made (its resource name starts with `PC`) goes as a blob the host uploads.
-fn wire_rows(st: &mut KeySync, cos: &pdfcraft_cos::Document, page: usize, now: &Read, rows: &[usize]) -> Vec<Vec<WireRun>> {
-    let fonts = crate::sync_fonts::page_fonts(cos, page);
-    let mut known: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+/// The fonts of one page as runs name them, for [`wire_rows`]: read once per page and diff.
+#[derive(Default)]
+struct PageWire {
+    fonts: Option<Vec<(String, pdfcraft_cos::Object)>>,
+    known: BTreeMap<String, (String, Option<String>)>,
+}
+
+fn wire_rows(st: &mut KeySync, cos: &pdfcraft_cos::Document, page: usize, now: &Read, rows: &[usize], wire: &mut PageWire) -> Vec<Vec<WireRun>> {
+    let PageWire { fonts, known } = wire;
+    let fonts = fonts.get_or_insert_with(|| crate::sync_fonts::page_fonts(cos, page));
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         let Some(runs) = now.runs.get(*r).filter(|v| !v.is_empty()) else { return Vec::new() };
@@ -383,12 +392,19 @@ fn wire_rows(st: &mut KeySync, cos: &pdfcraft_cos::Document, page: usize, now: &
                 let Some((_, f)) = fonts.iter().find(|(n, _)| *n == run.font) else { return Vec::new() };
                 let fh = crate::sync_fonts::font_hash(cos, f);
                 let blob = if run.font.starts_with("PC") {
-                    let Some(bytes) = crate::sync_fonts::export_font(cos, f) else { return Vec::new() };
-                    let h = crate::sync_keys::blob_hash(&bytes);
-                    if st.blobs.insert(h.clone(), std::sync::Arc::new(bytes)).is_none() {
-                        st.outgoing.push(h.clone());
+                    // A font made here goes out once: the same font (by its hash) names the blob it went as.
+                    match st.font_blobs.get(&fh).filter(|h| st.blobs.contains_key(*h)) {
+                        Some(h) => Some(h.clone()),
+                        None => {
+                            let Some(bytes) = crate::sync_fonts::export_font(cos, f) else { return Vec::new() };
+                            let h = crate::sync_keys::blob_hash(&bytes);
+                            if st.blobs.insert(h.clone(), std::sync::Arc::new(bytes)).is_none() {
+                                st.outgoing.push(h.clone());
+                            }
+                            st.font_blobs.insert(fh.clone(), h.clone());
+                            Some(h)
+                        }
                     }
-                    Some(h)
                 } else {
                     None
                 };
@@ -479,6 +495,8 @@ fn splice(old: &PageLines, now: &Read, seed: u64) -> (usize, usize, usize, Vec<u
 thread_local! {
     /// How many changes went as a run of lines (what the tests look at).
     pub(crate) static SPLICES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times a page's text was read.
+    pub(crate) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Where `n` rows replacing the lines `x..y` go when nobody said: each on the place of the old line of its
@@ -523,6 +541,7 @@ pub(crate) fn diff_text(st: &mut KeySync, cos: &pdfcraft_cos::Document) -> Vec<T
         let gone: Vec<u64> = st.dropped.iter().filter(|(p, _)| *p == pid).flat_map(|(_, v)| v.iter().copied()).collect();
         st.dropped.retain(|(p, _)| *p != pid);
         let Some(now) = read_page(cos, pi) else { continue };
+        let mut wire = PageWire::default();
         // The copies the edit removed (fake bold, an invisible text layer) go as deletions of those lines: every
         // side removes exactly them, whatever its own page looks like. They are no part of the baseline any more.
         if !gone.is_empty() {
@@ -586,8 +605,8 @@ pub(crate) fn diff_text(st: &mut KeySync, cos: &pdfcraft_cos::Document) -> Vec<T
                     ids.extend(obk.iter().map(|l| old.ids[*l]));
                     for (k, l) in nbk.iter().enumerate().filter(|(k, l)| old.texts[obk[*k]] != now.texts[**l] || old.looks[obk[*k]] != now.looks[**l]).map(|(k, l)| (k, *l)) {
                         let seed = st.ids.take();
-                        let runs = wire_rows(st, cos, pi, &now, &[l]).into_iter().next().unwrap_or_default();
-                        let ctx_runs = if runs.is_empty() { Vec::new() } else { wire_rows(st, cos, pi, &now, nbk) };
+                        let runs = wire_rows(st, cos, pi, &now, &[l], &mut wire).into_iter().next().unwrap_or_default();
+                        let ctx_runs = if runs.is_empty() { Vec::new() } else { wire_rows(st, cos, pi, &now, nbk, &mut wire) };
                         made.push(TextOp::Line {
                             page: pid,
                             id: old.ids[obk[k]],
@@ -607,7 +626,7 @@ pub(crate) fn diff_text(st: &mut KeySync, cos: &pdfcraft_cos::Document) -> Vec<T
                         seed,
                         lines: now.block_lines(bi),
                         at: places(&now.pos, nbk),
-                        runs: wire_rows(st, cos, pi, &now, nbk),
+                        runs: wire_rows(st, cos, pi, &now, nbk, &mut wire),
                     });
                     ids.extend((0..nbk.len()).map(|k| line_id(seed, k)));
                 }
@@ -625,7 +644,7 @@ pub(crate) fn diff_text(st: &mut KeySync, cos: &pdfcraft_cos::Document) -> Vec<T
                 #[cfg(test)]
                 SPLICES.with(|c| c.set(c.get() + 1));
                 let rows: Vec<usize> = (a..d).collect();
-                let runs = wire_rows(st, cos, pi, &now, &rows);
+                let runs = wire_rows(st, cos, pi, &now, &rows, &mut wire);
                 out.push(TextOp::Para { page: pid, old: old.ids[a..b].to_vec(), seed, lines: run, at: places(&now.pos, &rows), runs });
                 PageLines { ids: ids2, texts: now.texts.clone(), blocks: now.blocks.clone(), pos: now.pos.clone(), looks: now.looks.clone() }
             } else {
@@ -674,13 +693,18 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
                 }
                 Ok(())
             };
+            let was = page_look(&editor.cos, page);
             if let Err(e) = put(&mut editor.cos, page, &at) {
                 st.desync.get_or_insert(format!("text step {step:?} was refused: {e}"));
                 continue;
             }
-            // The same in the older states, on the lines they have there (see `locate`).
+            // The same in the older states, on the lines they have there (see `locate`); a state whose page is the one
+            // written, on the same lines.
             editor.put_in_states(|s| {
-                let Some(pg) = page_ids(s, &st.base_ids).iter().position(|p| *p == Some(step.page())) else { return true };
+                let Some((pg, same)) = state_page(s, &st.base_ids, step.page(), was.as_ref()) else { return true };
+                if same {
+                    return put(s, pg, &at).is_ok();
+                }
                 let Some(r) = read_page(s, pg) else { return false };
                 let Some(mut here) = at.iter().map(|k| locate(&tbl, &r, *k, *k + 1)).collect::<Option<Vec<usize>>>() else { return false };
                 here.sort_unstable();
@@ -772,14 +796,19 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
                 }
             }
         };
+        let was = page_look(&editor.cos, page);
         if let Err(e) = put(&mut editor.cos, page, x, y, &tbl.texts, &tbl.blocks) {
             st.desync.get_or_insert(format!("text step {step:?} was refused: {e}"));
             continue;
         }
         // The same in the older states, on the lines they have there (see `locate`). A state without the page is older
         // than it and has nothing to change; a state with the page but not the lines is dropped (`put_in_states`).
+        // A state whose page is the one written (an edit elsewhere since) is written the same way, without reading it.
         editor.put_in_states(|s| {
-            let Some(pg) = page_ids(s, &st.base_ids).iter().position(|p| *p == Some(step.page())) else { return true };
+            let Some((pg, same)) = state_page(s, &st.base_ids, step.page(), was.as_ref()) else { return true };
+            if same {
+                return put(s, pg, x, y, &tbl.texts, &tbl.blocks).is_ok();
+            }
             let Some(r) = read_page(s, pg) else { return false };
             let Some(sx) = locate(&tbl, &r, x, y) else { return false };
             put(s, pg, sx, sx + (y - x), &r.texts, &r.blocks).is_ok()
@@ -893,8 +922,8 @@ pub(crate) fn lines_from_meta(
         return (out, vec!["the meta does not read".to_string()]);
     };
     let mut bad: Vec<String> = Vec::new();
-    for (pi, _) in pdfcraft_model::pages(cos).iter().enumerate() {
-        let Some(pid) = page_ids(cos, base).get(pi).copied().flatten() else { continue };
+    for (pi, pid) in page_ids(cos, base).into_iter().enumerate() {
+        let Some(pid) = pid else { continue };
         let Some(entry) = pages.get(&pid.to_string()) else { continue };
         let ids: Option<Vec<u64>> = entry.get("ids").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()?.parse().ok()).collect());
         match (ids, read_page(cos, pi)) {
@@ -937,6 +966,36 @@ pub(crate) fn before_edit(doc: &mut crate::Document, edit: &crate::Edit) {
             st.stash.extend(told);
         }
     }
+}
+
+/// What a page's text is read from: its resources and its content streams (resolved one level).
+type Look = (Option<std::sync::Arc<pdfcraft_cos::Object>>, Vec<std::sync::Arc<pdfcraft_cos::Object>>);
+
+fn read_from(cos: &pdfcraft_cos::Document, dict: &pdfcraft_cos::Dict) -> Look {
+    use pdfcraft_cos::Object;
+    let res = dict.get(b"Resources").map(|r| cos.resolve(r));
+    let parts = match dict.get(b"Contents").map(|c| cos.resolve(c)) {
+        None => Vec::new(),
+        Some(c) => match &*c {
+            Object::Array(v) => v.iter().map(|e| cos.resolve(e)).collect(),
+            _ => vec![c.clone()],
+        },
+    };
+    (res, parts)
+}
+
+/// [`read_from`] page `page` of `cos`.
+fn page_look(cos: &pdfcraft_cos::Document, page: usize) -> Option<Look> {
+    pdfcraft_model::pages(cos).into_iter().nth(page).map(|p| read_from(cos, &p.dict))
+}
+
+/// Where the page with id `id` is in an undo or redo state, and whether it reads as `was` (then its text is the one
+/// the step was written on, and the state needs no reading).
+fn state_page(s: &pdfcraft_cos::Document, base: &BTreeMap<pdfcraft_cos::ObjRef, u64>, id: u64, was: Option<&Look>) -> Option<(usize, bool)> {
+    let pages = pdfcraft_model::pages(s);
+    let pg = pages.iter().position(|p| crate::sync_keys::page_id(s, p, base) == Some(id))?;
+    let same = was.is_some_and(|w| read_from(s, &pages[pg].dict) == *w);
+    Some((pg, same))
 }
 
 /// Whether two pages' `/Contents` are the same streams with the same bytes (then their text is too).
@@ -1044,9 +1103,6 @@ pub(crate) fn note_dropped(doc: &mut crate::Document, edit: &crate::Edit) {
         st.dropped.push((pid, ids));
     }
 }
-
-#[allow(dead_code)]
-type _Unused = BTreeMap<u8, u8>;
 
 #[cfg(test)]
 mod tests {

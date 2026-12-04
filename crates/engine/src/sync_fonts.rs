@@ -60,10 +60,48 @@ fn canon(doc: &Document, o: &Object, out: &mut Vec<u8>, seen: &mut Vec<ObjRef>, 
             }
             seen.push(*r);
             let target = doc.resolve(o);
-            canon(doc, &target, out, seen, depth + 1);
+            match &*target {
+                // A font program is the big part: its hash is kept with the object it was read from.
+                Object::Stream(s) if depth < MAX_DEPTH => {
+                    canon_dict(doc, &s.dict, out, seen, depth + 1);
+                    out.extend_from_slice(format!("S{}", raw_hash(&target, &s.raw)).as_bytes());
+                }
+                _ => canon(doc, &target, out, seen, depth + 1),
+            }
             seen.pop();
         }
     }
+}
+
+thread_local! {
+    /// Stream bytes' hashes by the object they were read from (alive while the entry is: the weak reference keeps
+    /// its address from being reused).
+    static RAW_HASHES: std::cell::RefCell<std::collections::HashMap<usize, (std::sync::Weak<Object>, String)>> = Default::default();
+}
+
+/// How many stream hashes are kept before the ones of dropped objects are let go.
+const RAW_HASHES_KEPT: usize = 256;
+
+/// `blob_hash(raw)` of the stream `target` holds, worked out once per object.
+fn raw_hash(target: &std::sync::Arc<Object>, raw: &[u8]) -> String {
+    let at = std::sync::Arc::as_ptr(target) as usize;
+    RAW_HASHES.with(|m| {
+        let mut m = m.borrow_mut();
+        if let Some((w, h)) = m.get(&at)
+            && w.upgrade().is_some_and(|a| std::sync::Arc::ptr_eq(&a, target))
+        {
+            return h.clone();
+        }
+        if m.len() >= RAW_HASHES_KEPT {
+            m.retain(|_, (w, _)| w.strong_count() > 0);
+            if m.len() >= RAW_HASHES_KEPT {
+                m.clear();
+            }
+        }
+        let h = blob_hash(raw);
+        m.insert(at, (std::sync::Arc::downgrade(target), h.clone()));
+        h
+    })
 }
 
 fn canon_dict(doc: &Document, d: &Dict, out: &mut Vec<u8>, seen: &mut Vec<ObjRef>, depth: usize) {
@@ -93,8 +131,16 @@ pub(crate) fn page_fonts(doc: &Document, page: usize) -> Vec<(String, Object)> {
     fonts.iter().map(|(k, v)| (String::from_utf8_lossy(k).into_owned(), v.clone())).collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many fonts were exported as blobs.
+    pub(crate) static EXPORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A document holding one font and what it points at, as bytes: the blob that carries a font the author made.
 pub(crate) fn export_font(doc: &Document, font: &Object) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    EXPORTS.with(|c| c.set(c.get() + 1));
     let mut out = Document::new_empty();
     let copy = pdfcraft_organize::copy_object(&mut out, doc, font, Default::default()).ok()?;
     let root = out.root()?;

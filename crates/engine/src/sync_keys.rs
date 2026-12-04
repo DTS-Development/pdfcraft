@@ -76,6 +76,8 @@ pub(crate) struct KeySync {
     ever: std::collections::BTreeSet<u64>,
     /// Pages' content by SHA-256 (lowercase hex): what an insert step points at. Kept for the session.
     pub(crate) blobs: BTreeMap<String, std::sync::Arc<Vec<u8>>>,
+    /// The blob each font this side made went out as, by the font's hash: the font is not exported again.
+    pub(crate) font_blobs: BTreeMap<String, String>,
     /// Hashes made here and not yet taken by the host for upload.
     pub(crate) outgoing: Vec<String>,
     /// The keys of the added items the file came with (see [`crate::sync_items`]).
@@ -162,7 +164,7 @@ const STAND_IN: u64 = 1 << 62;
 
 /// The id of the page `obj`: its `/PpmPid` when it has one (a page made in this session), else the one
 /// the file's page got at the start. `None` for a page seen for the first time.
-fn page_id(cos: &pdfcraft_cos::Document, page: &pdfcraft_model::Page, base: &BTreeMap<pdfcraft_cos::ObjRef, u64>) -> Option<u64> {
+pub(crate) fn page_id(cos: &pdfcraft_cos::Document, page: &pdfcraft_model::Page, base: &BTreeMap<pdfcraft_cos::ObjRef, u64>) -> Option<u64> {
     page.dict.get(PAGE_ID).and_then(|o| cos.resolve(o).as_int()).and_then(|n| u64::try_from(n).ok()).or_else(|| base.get(&page.obj).copied())
 }
 
@@ -602,6 +604,7 @@ impl Session {
             lines,
             known_pages: pages.iter().map(|p| p.obj).collect(),
             blobs,
+            font_blobs: BTreeMap::new(),
             outgoing: Vec::new(),
             items,
             item_blobs,
@@ -659,24 +662,34 @@ impl Session {
             st.gap = None;
             return Vec::new();
         }
+        // The pages and their ids, read once (and again only after an id was written).
+        let walk = |cos: &pdfcraft_cos::Document, base: &BTreeMap<pdfcraft_cos::ObjRef, u64>| {
+            let pages = pdfcraft_model::pages(cos);
+            let found: Vec<Option<u64>> = pages.iter().map(|p| page_id(cos, p, base)).collect();
+            (pages, found)
+        };
+        let (mut pages, mut found) = walk(&editor.cos, &st.base_ids);
         // A page that is back after it was deleted (undo, redo) is a new element: it gets a new id.
         {
-            let found = page_ids(&editor.cos, &st.base_ids);
-            let pages = pdfcraft_model::pages(&editor.cos);
+            let last: std::collections::HashSet<u64> = st.last_order.iter().copied().collect();
+            let mut wrote = false;
             for (i, f) in found.iter().enumerate() {
                 if let Some(id) = f
-                    && !st.last_order.contains(id)
+                    && !last.contains(id)
                     && st.ever.contains(id)
                 {
                     let n = st.ids.take();
                     let _ = editor.cos.update_dict(pages[i].obj, |d| d.set(PAGE_ID.to_vec(), pdfcraft_cos::Object::Int(n as i64)));
+                    wrote = true;
                 }
+            }
+            if wrote {
+                (pages, found) = walk(&editor.cos, &st.base_ids);
             }
         }
         // A copy of a page carries its original's id: the copy (the one not seen before) gets a new one.
         {
-            let found = page_ids(&editor.cos, &st.base_ids);
-            let pages = pdfcraft_model::pages(&editor.cos);
+            let mut wrote = false;
             let mut by_id: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
             for (i, f) in found.iter().enumerate() {
                 if let Some(id) = f {
@@ -688,13 +701,15 @@ impl Session {
                 for i in at.iter().copied().filter(|i| *i != keep) {
                     let n = st.ids.take();
                     let _ = editor.cos.update_dict(pages[i].obj, |d| d.set(PAGE_ID.to_vec(), pdfcraft_cos::Object::Int(n as i64)));
+                    wrote = true;
                 }
+            }
+            if wrote {
+                (pages, found) = walk(&editor.cos, &st.base_ids);
             }
         }
         // A page without an id is new here: it gets the next leased one, written into the page.
-        let found = page_ids(&editor.cos, &st.base_ids);
         if found.iter().any(Option::is_none) {
-            let pages = pdfcraft_model::pages(&editor.cos);
             for (p, f) in pages.iter().zip(&found) {
                 if f.is_none() {
                     let n = st.ids.take();
@@ -703,14 +718,15 @@ impl Session {
             }
         }
         drop_stand_in(editor, &st.base_ids);
-        let order: Vec<u64> = page_ids(&editor.cos, &st.base_ids).into_iter().flatten().filter(|i| *i != STAND_IN).collect();
-        st.known_pages = pdfcraft_model::pages(&editor.cos).iter().map(|p| p.obj).collect();
+        let (pages, found) = walk(&editor.cos, &st.base_ids);
+        let order: Vec<u64> = found.iter().copied().flatten().filter(|i| *i != STAND_IN).collect();
+        st.known_pages = pages.iter().map(|p| p.obj).collect();
         st.ever.extend(order.iter().copied());
         let mut page_ops = order_ops(&st.last_order, &order);
         // A page that came in carries its content: a one-page PDF (the id is in its page dictionary).
         for op in &mut page_ops {
             if let craft_collab_ot::seq::SeqOp::Ins { id, v, .. } = op {
-                let at = page_ids(&editor.cos, &st.base_ids).iter().position(|x| *x == Some(*id));
+                let at = found.iter().position(|x| *x == Some(*id));
                 if let Some(bytes) = at
                     .and_then(|k| pdfcraft_organize::extract_pages(&editor.cos, &[k]).ok())
                     .and_then(|d| pdfcraft_cos::write_full(&d, &pdfcraft_cos::SaveOptions::default()).ok())
