@@ -8171,6 +8171,11 @@ impl Rig {
     }
     fn deliver(&mut self, who: usize) {
         self.local(who);
+        // The last editor takes what it receives at once ([`Session::sync_apply_many`], as the host does), the others
+        // change by change: both must end the same.
+        if who + 1 == self.peers.len() && who > 0 {
+            return self.deliver_batched(who);
+        }
         while !self.broken && self.peers[who].cursor < self.log.len() {
             let rev = self.peers[who].cursor as u64 + 1;
             let (from, base, ops) = self.log[self.peers[who].cursor].clone();
@@ -8204,6 +8209,39 @@ impl Rig {
             }
             self.tables_match(who, &format!("after remote rev {rev} {local:?}"));
         }
+    }
+    fn deliver_batched(&mut self, who: usize) {
+        let mut locals = Vec::new();
+        while self.peers[who].cursor < self.log.len() {
+            let rev = self.peers[who].cursor as u64 + 1;
+            let (from, base, ops) = self.log[self.peers[who].cursor].clone();
+            self.peers[who].cursor += 1;
+            let p = &mut self.peers[who];
+            let r = p.client.receive(&craft_collab_ot::client::Entry { rev, base, own: from == who, ops }).unwrap();
+            if r.old || r.own {
+                continue;
+            }
+            for h in p.s.sync_missing_blobs(p.id, &r.local) {
+                p.s.sync_blob_put(p.id, &h, self.blobs[&h].to_vec()).unwrap();
+            }
+            Rig::model_apply(&mut p.model, &r.local, &format!("remote at {who} rev {rev}"));
+            locals.push(r.local);
+        }
+        if locals.is_empty() {
+            return;
+        }
+        let p = &mut self.peers[who];
+        if let Err(e) = p.s.sync_apply_many(p.id, &locals) {
+            assert!(e.to_string().contains("resync"), "remote batch at {who}: {e}");
+            self.why = e.to_string();
+            self.broken = true;
+            return;
+        }
+        assert_eq!(p.model, Rig::real_ids(p), "after remote batch at {who}: {locals:?}");
+        if p.s.sync_page_ids(p.id).contains(&Some(1 << 62)) {
+            self.stand_ins += 1;
+        }
+        self.tables_match(who, &format!("after remote batch {locals:?}"));
     }
     /// Everything sent and delivered until nothing is left.
     fn settle(&mut self) {
