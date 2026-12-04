@@ -1365,6 +1365,17 @@ fn new_comment(cx: &PageCx<'_>, tool: CommentTool, shape: Shape, contents: Strin
     Edit::AddAnnotation(NewAnnotation { page: cx.page, shape, style: cx.prefs.style(tool), contents, author: cx.prefs.author.clone() })
 }
 
+/// The composer's text field; `fresh`: the composer has just opened. Every composer opens in this one field, and egui
+/// keeps a field's state by id, its own undo history among it: a new composer forgets what the one before held
+/// (Ctrl+Z in it gave back the text of the comment written before).
+fn composer_field(ui: &mut egui::Ui, text: &mut String, hint: &str, fresh: bool) -> egui::Response {
+    let id = ui.make_persistent_id("composer-text");
+    if fresh {
+        ui.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
+    }
+    ui.add(egui::TextEdit::multiline(text).hint_text(hint).desired_rows(3).desired_width(f32::INFINITY).id(id))
+}
+
 /// The floating composer card (new note, new text box, edit). Returns the edit to apply.
 pub(crate) fn composer(ctx: &egui::Context, view: &mut DocView, info: &DocInfo, prefs: &CommentPrefs) -> Option<Edit> {
     let c = view.comments.composer.as_ref()?;
@@ -1402,8 +1413,7 @@ pub(crate) fn composer(ctx: &egui::Context, view: &mut DocView, info: &DocInfo, 
                 ComposerKind::Replace => tl!("Replacement text"),
                 _ => tl!("Add a comment"),
             };
-            let edit =
-                ui.add(egui::TextEdit::multiline(&mut c.text).hint_text(hint).desired_rows(3).desired_width(f32::INFINITY).id_salt("composer-text"));
+            let edit = composer_field(ui, &mut c.text, hint, c.focus);
             if c.focus {
                 edit.request_focus();
                 c.focus = false;
@@ -2053,6 +2063,40 @@ pub fn status_badge(state: &str) -> Option<(&'static str, &'static str, Color32)
 mod tests {
     use super::*;
     use pdfcraft_render::TextGlyph;
+
+    #[test]
+    fn undo_in_a_new_composer_does_not_bring_back_the_comment_written_before() {
+        // Ctrl+Z right after opening a composer gave back the text of the comment written in the one before (egui
+        // keeps the field's undo history by id), and posting it posted that text.
+        let undo = || vec![egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND }];
+        let pass = |ctx: &egui::Context, text: &mut String, time: f64, fresh: bool, events: Vec<egui::Event>| {
+            ctx.run_ui(egui::RawInput { time: Some(time), events, ..Default::default() }, |ui| {
+                let r = composer_field(ui, &mut *text, "", fresh);
+                r.request_focus();
+            })
+            .textures_delta
+            .clear();
+        };
+        for forget in [false, true] {
+            let ctx = egui::Context::default();
+            let mut before = String::new();
+            pass(&ctx, &mut before, 0.0, true, vec![]);
+            pass(&ctx, &mut before, 0.1, false, vec![]);
+            before.push_str("first comment");
+            pass(&ctx, &mut before, 3.0, false, vec![]);
+            pass(&ctx, &mut before, 5.0, false, vec![]);
+            // The next composer opens empty.
+            let mut text = String::new();
+            pass(&ctx, &mut text, 5.1, forget, vec![]);
+            pass(&ctx, &mut text, 5.2, false, undo());
+            if forget {
+                assert_eq!(text, "");
+            } else {
+                // Without forgetting, the test does reach the old history.
+                assert_eq!(text, "first comment");
+            }
+        }
+    }
 
     #[test]
     fn handles_are_hidden_for_a_signature_only() {
