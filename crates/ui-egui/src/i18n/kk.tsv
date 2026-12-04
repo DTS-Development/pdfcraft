@@ -2443,6 +2443,7 @@ animation effects	Off	Өшірулі
 	wait until the others have your last changes	соңғы өзгерістеріңіз басқаларға жеткенше күтіңіз
 	Someone else changed the whole document first: your change to the whole document was cancelled.	Басқа біреу бүкіл құжатты бірінші өзгертті: бүкіл құжатқа енгізген өзгерісіңіз болдырылмады.
 	Some older undo steps were removed while editing together.	Бірге өңдеу кезінде кейбір ескі болдырмау қадамдары жойылды.
+	Not undone: someone else has already changed that edit.	Болдырылмады: бұл түзетуді басқа біреу өзгертіп қойған.
 	The change to the whole document was not taken: {why}.	Бүкіл құжаттың өзгерісі қабылданбады: {why}.
 	Some of your changes the server had not confirmed could not be kept.	Сервер растамаған кейбір өзгерістерді сақтау мүмкін болмады.
 	Simultaneous editing is catching up with the server.	Бірлескен өңдеу сервермен қайта үйлестірілуде.

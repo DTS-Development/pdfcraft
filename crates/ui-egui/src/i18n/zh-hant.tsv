@@ -2395,6 +2395,7 @@ animation effects	Off	關
 	wait until the others have your last changes	請等待其他人收到你最近的變更
 	Someone else changed the whole document first: your change to the whole document was cancelled.	其他人先變更了整份文件：你對整份文件的變更已取消。
 	Some older undo steps were removed while editing together.	因共同編輯，已刪除部分較早的復原步驟。
+	Not undone: someone else has already changed that edit.	未復原：其他人已變更了該編輯。
 	The change to the whole document was not taken: {why}.	未能變更整份文件：{why}。
 	Some of your changes the server had not confirmed could not be kept.	伺服器尚未確認的部分變更無法保留。
 	Simultaneous editing is catching up with the server.	正在與伺服器重新同步共同編輯。

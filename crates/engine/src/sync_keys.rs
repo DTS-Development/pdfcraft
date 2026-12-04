@@ -67,6 +67,8 @@ pub(crate) struct KeySync {
     pub(crate) rewriting: bool,
     /// What the host holds back for now (see [`Session::sync_hold`]).
     pub(crate) hold: SyncHold,
+    /// The last undo or redo changed nothing the others see (see [`Session::sync_take_empty_step`]).
+    empty_step: bool,
     /// The labels of the edits that rewrote the document: undoing or redoing one is a rewrite too.
     pub(crate) rewrite_labels: std::collections::BTreeSet<String>,
     /// Whether the document needed a full rewrite at the last look (a change of it is a rewrite too: undo).
@@ -413,6 +415,36 @@ pub fn blob_refs(ops: &[SyncOp]) -> Vec<String> {
 /// in the interface language).
 pub const UNDO_DROPPED: &str = "동시 편집 중이라 오래된 실행 취소 기록 일부를 지웠습니다";
 
+/// Told when an undo or redo of this user's page content changed nothing: someone else wrote over all of it later
+/// (a line is written whole, so their text stays). The step is used up all the same. Known by this text, as grid's.
+pub const UNDO_NOTHING: &str = "되돌릴 편집을 다른 사람이 이미 바꿔 되돌리지 않았습니다";
+
+/// Before an undo or redo step: what changed before it is told first, so the step's own changes stand apart.
+pub(crate) fn tell_before_step(doc: &mut Document) {
+    if doc.keysync.is_none() {
+        return;
+    }
+    let told = Session::diff_sync(doc);
+    if let Some(st) = doc.keysync.as_mut() {
+        st.stash.extend(told);
+        st.empty_step = false;
+    }
+}
+
+/// After an undo or redo step of page content (`content`): whether it hands the others nothing (see
+/// [`UNDO_NOTHING`]). A rewrite is told otherwise, and comments and form values go by their own channel: those
+/// are not judged.
+pub(crate) fn note_step(doc: &mut Document, content: bool) {
+    if doc.keysync.is_none() {
+        return;
+    }
+    let told = Session::diff_sync(doc);
+    if let Some(st) = doc.keysync.as_mut() {
+        st.empty_step = content && told.is_empty() && st.rewrite.is_none() && !st.rewriting;
+        st.stash.extend(told);
+    }
+}
+
 impl Session {
     /// Blobs made here since the last call, for the host to upload (`blob-put`) before it sends the
     /// steps that point at them.
@@ -531,6 +563,11 @@ impl Session {
         if std::mem::take(&mut editor.states_dropped) { vec![UNDO_DROPPED] } else { Vec::new() }
     }
 
+    /// Whether the last undo or redo changed nothing the others see ([`UNDO_NOTHING`]); asked once after it.
+    pub fn sync_take_empty_step(&mut self, id: DocId) -> bool {
+        self.docs.iter_mut().find(|d| d.id == id).and_then(|d| d.keysync.as_mut()).is_some_and(|st| std::mem::take(&mut st.empty_step))
+    }
+
     /// A range of ids the server leased (`from`, `count`), used after the ones already given.
     pub fn sync_add_ids(&mut self, id: DocId, from: u64, count: u64) {
         if let Some(st) = self.docs.iter_mut().find(|d| d.id == id).and_then(|d| d.keysync.as_mut()) {
@@ -612,6 +649,7 @@ impl Session {
             gap: mismatch,
             rewrite: None,
             rewriting: false,
+            empty_step: false,
             rewrite_labels: Default::default(),
             // What was held before tracking holds on until the host says otherwise.
             hold: std::mem::take(&mut doc.sync_wait),

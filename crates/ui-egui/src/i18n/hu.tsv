@@ -2444,6 +2444,7 @@ animation effects	Off	Ki
 	wait until the others have your last changes	várj, amíg a többiek megkapják a legutóbbi módosításaidat
 	Someone else changed the whole document first: your change to the whole document was cancelled.	Valaki más előbb módosította a teljes dokumentumot: a teljes dokumentumra vonatkozó módosításodat elvetettük.
 	Some older undo steps were removed while editing together.	A közös szerkesztés miatt néhány régebbi visszavonási lépés törlődött.
+	Not undone: someone else has already changed that edit.	Nem lett visszavonva: valaki más már módosította ezt a szerkesztést.
 	The change to the whole document was not taken: {why}.	A teljes dokumentum módosítása nem lett elfogadva: {why}.
 	Some of your changes the server had not confirmed could not be kept.	A kiszolgáló által még nem megerősített módosítások egy részét nem sikerült megtartani.
 	Simultaneous editing is catching up with the server.	Az egyidejű szerkesztés újra szinkronizál a kiszolgálóval.

@@ -10935,3 +10935,35 @@ fn a_whole_document_edit_that_takes_annotations_away_deletes_them_in_the_databas
     assert_eq!(deleted, all);
     assert!(gone.upserts.is_empty());
 }
+
+#[test]
+fn my_undo_of_a_line_someone_wrote_over_later_tells_that_nothing_was_undone() {
+    // Two windows: b adds at the end of a line, a then writes the same line (the whole line, b's text with it),
+    // and b's undo of it leaves a's line as it is: b is told nothing was undone, and the step is used up.
+    let mut rig = Rig::new(2, &text_fixture());
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 0, text: "alpha one twoB".into() }).unwrap();
+    rig.settle();
+    rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line: 0, text: "Aalpha one twoB".into() }).unwrap();
+    rig.settle();
+    let want = all_texts(&rig);
+    rig.peers[1].s.undo(i1).unwrap();
+    assert!(rig.peers[1].s.sync_take_empty_step(i1));
+    assert!(!rig.peers[1].s.sync_take_empty_step(i1), "asked once");
+    let ops = rig.peers[1].s.take_sync_ops(i1);
+    assert!(ops.is_empty(), "{ops:?}");
+    assert_eq!(all_texts(&rig), want);
+    assert!(matches!(rig.peers[1].s.undo(i1), Err(EditError::NothingToUndo)));
+    // An undo that does take something back is not told so, and still hands out its line.
+    rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 2, text: "BETA".into() }).unwrap();
+    rig.settle();
+    rig.peers[1].s.undo(i1).unwrap();
+    assert!(!rig.peers[1].s.sync_take_empty_step(i1));
+    let ops = rig.peers[1].s.take_sync_ops(i1);
+    assert!(line_steps(&ops).iter().any(|(_, t)| t == "beta six"), "{ops:?}");
+    // Nor is a redo that puts it back.
+    rig.peers[1].client.local_edit(ops);
+    rig.settle();
+    rig.peers[1].s.redo(i1).unwrap();
+    assert!(!rig.peers[1].s.sync_take_empty_step(i1));
+}

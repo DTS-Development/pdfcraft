@@ -2734,6 +2734,7 @@ compare viewer	Couldn't build the overlay.	Không thể tạo bản chồng lớ
 	wait until the others have your last changes	hãy đợi đến khi người khác nhận được thay đổi gần nhất của bạn
 	Someone else changed the whole document first: your change to the whole document was cancelled.	Người khác đã thay đổi toàn bộ tài liệu trước: thay đổi toàn bộ tài liệu của bạn đã bị hủy.
 	Some older undo steps were removed while editing together.	Do đang cùng chỉnh sửa, đã xóa một số bước hoàn tác cũ hơn.
+	Not undone: someone else has already changed that edit.	Chưa hoàn tác: người khác đã thay đổi chỉnh sửa đó.
 	The change to the whole document was not taken: {why}.	Không áp dụng được thay đổi toàn bộ tài liệu: {why}.
 	Some of your changes the server had not confirmed could not be kept.	Không thể giữ một số thay đổi mà máy chủ chưa xác nhận.
 	Simultaneous editing is catching up with the server.	Chỉnh sửa đồng thời đang đồng bộ lại với máy chủ.

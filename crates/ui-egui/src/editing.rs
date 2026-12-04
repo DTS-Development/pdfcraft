@@ -268,7 +268,10 @@ impl PdfCraftApp {
                 }
                 self.views[i].comments.selected = None;
                 let label = crate::i18n::edit_label(&label);
-                if undo {
+                // Someone else wrote over all of it later: nothing changed, and the step is used up.
+                if self.session.sync_take_empty_step(id) {
+                    self.notify_tr(crate::host_sync::notice_text(pdfcraft_engine::UNDO_NOTHING));
+                } else if undo {
                     self.notify_fmt("Undid {label}", &[("label", &label)]);
                 } else {
                     self.notify_fmt("Redid {label}", &[("label", &label)]);

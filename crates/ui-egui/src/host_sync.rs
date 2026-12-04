@@ -117,9 +117,10 @@ fn now_secs() -> f64 {
 /// The interface text of an engine notice ([`pdfcraft_engine::Session::sync_take_notices`]): the engine writes them in
 /// Korean and the notice is known by that text; it is shown in the interface language. One not known here yet comes
 /// as the engine wrote it.
-fn notice_text(n: &str) -> &str {
+pub(crate) fn notice_text(n: &str) -> &str {
     match n {
         pdfcraft_engine::UNDO_DROPPED => "Some older undo steps were removed while editing together.",
+        pdfcraft_engine::UNDO_NOTHING => "Not undone: someone else has already changed that edit.",
         other => other,
     }
 }
@@ -1165,6 +1166,35 @@ mod tests {
             self.h.state_mut().undo();
             self.h.run_steps(2);
         }
+    }
+
+    /// The undo of a line someone else wrote over later changes nothing (their line stays): the person is told so,
+    /// not that it was undone, every time.
+    #[test]
+    fn the_undo_of_a_line_written_over_later_says_nothing_was_undone() {
+        let mut a = Page::joined(text_pdf(3), Ownership::default(), 0, 1000);
+        let mut b = Page::joined(text_pdf(3), Ownership::default(), 0, 100_000);
+        let mut rev = 0;
+        let mut step = |a: &mut Page, b: &mut Page, from: usize, text: &str| {
+            let p = if from == 0 { &mut *a } else { &mut *b };
+            assert!(p.edit(Edit::EditTextLine { page: 0, line: 0, text: text.into() }));
+            let m = p.took("collab-changed").remove(0).0;
+            rev += 1;
+            serve(&mut [a, b], from, &m, rev);
+        };
+        let nothing = "Not undone: someone else has already changed that edit.";
+        for round in 0..2 {
+            step(&mut a, &mut b, 1, &format!("mine {round}"));
+            step(&mut a, &mut b, 0, &format!("theirs {round}"));
+            b.h.state_mut().toast = None;
+            b.undo();
+            assert_eq!(b.toast(), nothing, "round {round}");
+            assert!(b.took("collab-changed").is_empty(), "nothing goes out");
+        }
+        // An undo that takes something back is said as before.
+        step(&mut a, &mut b, 1, "mine again");
+        b.undo();
+        assert_ne!(b.toast(), nothing);
     }
 
     /// Editing the same page together past the undo budget drops old undo states again with nearly every message

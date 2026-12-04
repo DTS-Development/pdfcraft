@@ -48,7 +48,7 @@ mod text_preview;
 pub mod word_count;
 pub mod xfa;
 
-pub use sync_keys::{FIRST_LEASED_ID, HISTORY_REWRITE, SyncHold, SyncOp, SyncReg, UNDO_DROPPED, blob_hash, blob_refs, order_ops};
+pub use sync_keys::{FIRST_LEASED_ID, HISTORY_REWRITE, SyncHold, SyncOp, SyncReg, UNDO_DROPPED, UNDO_NOTHING, blob_hash, blob_refs, order_ops};
 pub use annot_sync::{AnnotChanges, AnnotOp, AnnotUpsert, RejectedAnnot, RemoteAnnot, RemoteReport};
 pub use signature_image::{ImageSignaturePreview, SignatureImage};
 pub use signature_scan::{PhotoRect, ScanError, SignaturePhoto, Turn};
@@ -4432,6 +4432,10 @@ impl Session {
         Self::check_history_step(doc, true)?;
         let step = doc.editor.as_ref().and_then(|e| e.undo.last()).map(|(l, ..)| l.clone());
         sync_keys::check_hold(doc, sync_keys::step_rewrites(doc, step.as_ref()))?;
+        if doc.editor.as_ref().is_none_or(|e| e.undo.is_empty()) {
+            return Err(EditError::NothingToUndo);
+        }
+        sync_keys::tell_before_step(doc);
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToUndo)?;
         let (label, prev, keys, scope) = editor.undo.pop().ok_or(EditError::NothingToUndo)?;
         let current = std::mem::replace(&mut editor.cos, prev);
@@ -4446,6 +4450,7 @@ impl Session {
         let before = doc.keysync.as_ref().and(doc.editor.as_ref()).and_then(|e| e.redo.last()).map(|(_, c, _, _)| c.clone());
         sync_keys::note_history_rewrite(doc, &label, before.as_ref());
         doc.generation += 1;
+        sync_keys::note_step(doc, scope == Scope::Content);
         Ok(label)
     }
 
@@ -4458,6 +4463,10 @@ impl Session {
         Self::check_history_step(doc, false)?;
         let step = doc.editor.as_ref().and_then(|e| e.redo.last()).map(|(l, ..)| l.clone());
         sync_keys::check_hold(doc, sync_keys::step_rewrites(doc, step.as_ref()))?;
+        if doc.editor.as_ref().is_none_or(|e| e.redo.is_empty()) {
+            return Err(EditError::NothingToRedo);
+        }
+        sync_keys::tell_before_step(doc);
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToRedo)?;
         let (label, next, keys, scope) = editor.redo.pop().ok_or(EditError::NothingToRedo)?;
         let current = std::mem::replace(&mut editor.cos, next);
@@ -4472,6 +4481,7 @@ impl Session {
         let before = doc.keysync.as_ref().and(doc.editor.as_ref()).and_then(|e| e.undo.last()).map(|(_, c, _, _)| c.clone());
         sync_keys::note_history_rewrite(doc, &label, before.as_ref());
         doc.generation += 1;
+        sync_keys::note_step(doc, scope == Scope::Content);
         Ok(label)
     }
 

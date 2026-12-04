@@ -2450,6 +2450,7 @@ animation effects	Off	Izklopljeni
 	wait until the others have your last changes	počakajte, da drugi prejmejo vaše zadnje spremembe
 	Someone else changed the whole document first: your change to the whole document was cancelled.	Nekdo drug je prej spremenil celoten dokument: vaša sprememba celotnega dokumenta je bila preklicana.
 	Some older undo steps were removed while editing together.	Zaradi skupnega urejanja so bili odstranjeni nekateri starejši koraki razveljavitve.
+	Not undone: someone else has already changed that edit.	Ni razveljavljeno: nekdo drug je to urejanje že spremenil.
 	The change to the whole document was not taken: {why}.	Sprememba celotnega dokumenta ni bila sprejeta: {why}.
 	Some of your changes the server had not confirmed could not be kept.	Nekaterih sprememb, ki jih strežnik še ni potrdil, ni bilo mogoče ohraniti.
 	Simultaneous editing is catching up with the server.	Sočasno urejanje se znova usklajuje s strežnikom.
