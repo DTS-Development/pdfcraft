@@ -9818,6 +9818,37 @@ fn an_underline_reaches_everyone_as_a_decoration_and_goes_with_undo() {
     assert_eq!(page_look(&rig.peers[0]), page_look(&rig.peers[1]));
 }
 
+/// Changes that each touch the same decoration key go in the confirmed copy as they would one at a time, also when the
+/// copy takes them together: two equal decorations, then the first of them removed, leave one.
+#[test]
+fn a_batch_that_takes_up_a_decoration_key_again_ends_as_one_at_a_time() {
+    let mut rig = Rig::new(1, &text_fixture());
+    let i0 = rig.peers[0].id;
+    let style = crate::BlockStyle { underline: Some(true), ..Default::default() };
+    rig.peers[0].s.apply(i0, Edit::EditTextBlock { page: 0, block: 0, text: "under lined words".into(), style }).unwrap();
+    let ops = rig.peers[0].s.take_sync_ops(i0);
+    let (key, value) = ops
+        .iter()
+        .find_map(|o| match o {
+            SyncOp::Reg(r) if r.key.starts_with(crate::sync_deco::PREFIX) => Some((r.key.clone(), r.value.clone())),
+            _ => None,
+        })
+        .expect("an underline goes as a decoration");
+    let other = format!("{}1", key.strip_suffix('0').unwrap());
+    let set = |k: &str| vec![SyncOp::Reg(SyncReg::set(k.to_string(), value.clone().unwrap()))];
+    let changes = vec![set(&key), set(&other), vec![SyncOp::Reg(SyncReg::del(key.clone()))]];
+    let (one, one_id) = &mut rig.one;
+    for c in &changes {
+        let _ = one.take_sync_ops(*one_id);
+        one.sync_apply(*one_id, c).unwrap();
+    }
+    let (many, many_id) = &mut rig.many;
+    many.sync_mirror_apply(*many_id, &changes).unwrap();
+    let count = |s: &Session, id: DocId| pdfcraft_edit::decos(&s.docs.iter().find(|d| d.id == id).unwrap().editor.as_ref().unwrap().cos, 0).len();
+    assert_eq!(count(&rig.one.0, rig.one.1), 1, "one at a time leaves one");
+    assert_eq!(count(&rig.many.0, rig.many.1), 1, "and so does the batch");
+}
+
 /// A line of a run that a multi-paragraph write made is edited by one side while another side edits another line of
 /// the same run: both edits stay and every side draws the same page, with no reset.
 #[test]

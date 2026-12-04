@@ -9,7 +9,7 @@
 //! undo never takes back what someone else did (the same way `annot_sync` treats annotations).
 //! Keys are meaningful names, never object numbers: those differ between clients.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pdfcraft_forms::{FieldKind, FieldValue};
 
@@ -422,12 +422,16 @@ impl Session {
     }
 
     /// A blob the host fetched (`blob-get`). Refused when the bytes do not hash to `hash`.
-    pub fn sync_blob_put(&mut self, id: DocId, hash: &str, bytes: Vec<u8>) -> Result<(), EditError> {
+    pub fn sync_blob_put(&mut self, id: DocId, hash: &str, bytes: impl Into<std::sync::Arc<Vec<u8>>>) -> Result<(), EditError> {
         let st = self.doc_mut(id)?.keysync.as_mut().ok_or_else(|| EditError::Invalid("the document is not tracked for concurrent editing".into()))?;
+        if st.blobs.contains_key(hash) {
+            return Ok(());
+        }
+        let bytes = bytes.into();
         if blob_hash(&bytes) != hash {
             return Err(EditError::Invalid("the blob does not match its hash".into()));
         }
-        st.blobs.entry(hash.to_string()).or_insert_with(|| std::sync::Arc::new(bytes));
+        st.blobs.insert(hash.to_string(), bytes);
         Ok(())
     }
 
@@ -822,19 +826,40 @@ impl Session {
         if !self.doc_mut(id)?.keysync.as_ref().is_some_and(|st| st.mirror) {
             return Err(EditError::Invalid("not a confirmed copy".into()));
         }
-        let pass_of = |s: &mut Self, ops: &[SyncOp]| {
+        self.sync_apply_passes(changes, |s, ops| {
             let _ = s.take_sync_ops(id);
             s.sync_apply(id, ops)
+        })
+    }
+
+    /// [`Self::sync_apply`] for several received changes, in order, in as few passes as gives the same result as one
+    /// at a time (the passes of [`Self::sync_mirror_apply`]): each pass reads the pages again and tidies every undo
+    /// state, once instead of once per change. Stops at the first pass that fails, with its error.
+    pub fn sync_apply_many(&mut self, id: DocId, changes: &[Vec<SyncOp>]) -> Result<usize, EditError> {
+        self.sync_apply_passes(changes, |s, ops| s.sync_apply(id, ops))
+    }
+
+    fn sync_apply_passes(&mut self, changes: &[Vec<SyncOp>], mut pass_of: impl FnMut(&mut Self, &[SyncOp]) -> Result<usize, EditError>) -> Result<usize, EditError> {
+        // The decorations of a pass go in at their last value per key, and a decoration's key counts the equal ones
+        // before it on the page: a change that takes up a key an earlier change of the pass did goes in a pass of its
+        // own, as it would alone. (Added items and pictures go in step by step, see `sync_items::apply`.)
+        let counted = |op: &SyncOp| match op {
+            SyncOp::Reg(r) if r.key.starts_with(crate::sync_deco::PREFIX) => Some(r.key.clone()),
+            _ => None,
         };
         let mut done = 0;
         let mut pass: Vec<SyncOp> = Vec::new();
+        let mut keys: BTreeSet<String> = BTreeSet::new();
         let mut highest = 0;
         for ops in changes.iter().filter(|o| !o.is_empty()) {
             let (low, high) = ops.iter().map(pass_rank).fold((u8::MAX, 0), |(l, h), r| (l.min(r), h.max(r)));
-            if !pass.is_empty() && low < highest {
+            let again = ops.iter().filter_map(counted).any(|k| keys.contains(&k));
+            if !pass.is_empty() && (low < highest || again) {
                 done += pass_of(self, &std::mem::take(&mut pass))?;
+                keys.clear();
                 highest = 0;
             }
+            keys.extend(ops.iter().filter_map(counted));
             pass.extend(ops.iter().cloned());
             highest = highest.max(high);
         }

@@ -36,6 +36,8 @@ const LEASE_STARVED: u64 = 256;
 const LEASE_RETRY_SECS: f64 = 3.0;
 /// Asks again this many times when a grant starts at or below the document's largest id.
 const LOW_GRANT_RETRIES: u8 = 2;
+/// How long a blob asked for (`collab-need-blob`) is waited for before the page catches up with the server instead.
+const BLOB_WAIT_SECS: f64 = 30.0;
 
 /// The room's copy for a save: its bytes, the revision they hold and their meta.
 pub(crate) type Snapshot = (Arc<Vec<u8>>, u64, Value);
@@ -97,8 +99,8 @@ pub(crate) struct HostSync {
     rewrite_wanted: Option<String>,
     /// `collab-rewrite` went out: the answer is awaited.
     rewriting: bool,
-    /// Blobs asked for (`collab-need-blob`) and not here yet.
-    asked: BTreeSet<String>,
+    /// Blobs asked for (`collab-need-blob`) and not here yet, with when.
+    asked: BTreeMap<String, f64>,
     /// The blobs of this side's unconfirmed edits: put in again after a reset.
     own_blobs: BTreeMap<String, Arc<Vec<u8>>>,
 }
@@ -331,7 +333,7 @@ impl PdfCraftApp {
             // The content of pages this side made goes in again before its edits do.
             for hash in pdfcraft_engine::blob_refs(&dropped) {
                 if let Some(bytes) = self.sync.own_blobs.get(&hash) {
-                    let _ = self.session.sync_blob_put(doc, &hash, bytes.as_ref().clone());
+                    let _ = self.session.sync_blob_put(doc, &hash, bytes.clone());
                 }
             }
             self.sync.own_blobs.clear();
@@ -373,7 +375,7 @@ impl PdfCraftApp {
         }
         for hash in m.session.sync_missing_blobs(m.id, ops) {
             if let Some(bytes) = self.session.sync_blob(doc, &hash) {
-                let _ = m.session.sync_blob_put(m.id, &hash, bytes.as_ref().clone());
+                let _ = m.session.sync_blob_put(m.id, &hash, bytes.clone());
             }
         }
         if m.queue.is_empty() {
@@ -448,37 +450,46 @@ impl PdfCraftApp {
         let missing: BTreeSet<String> = entries.iter().flat_map(|e| self.session.sync_missing_blobs(doc, &e.ops)).collect();
         if !missing.is_empty() {
             for hash in missing {
-                if self.sync.asked.insert(hash.clone()) {
+                if !self.sync.asked.contains_key(&hash) {
+                    self.sync.asked.insert(hash.clone(), now_secs());
                     self.post_sync(&json!({ "type": "pdfcraft:collab-need-blob", "hash": hash }), None);
                 }
             }
             return false;
         }
         self.sync_take_local();
-        let mut changed = false;
+        // The client takes the entries one by one (each is transformed over the ones before); what they change here
+        // goes in together, in as few passes as one at a time would give (the page is read again once per pass).
+        let mut locals: Vec<Vec<SyncOp>> = Vec::new();
+        let mut refused = None;
         for e in &entries {
             let Some(client) = self.sync.client.as_mut() else { return true };
             let got = match client.receive(e) {
                 Ok(got) => got,
                 Err(err) => {
-                    self.sync_resync(&err.to_string());
+                    refused = Some(err.to_string());
                     break;
                 }
             };
             if !got.old {
                 self.sync_mirror_queue(doc, &got.confirmed);
             }
-            if got.local.is_empty() {
-                continue;
+            if !got.local.is_empty() {
+                locals.push(got.local);
             }
-            match self.session.sync_apply(doc, &got.local) {
-                Ok(n) => changed |= n > 0,
+        }
+        let mut changed = false;
+        if !locals.is_empty() {
+            match self.session.sync_apply_many(doc, &locals) {
+                Ok(n) => changed = n > 0,
                 Err(err) => {
                     changed = true;
-                    self.sync_resync(&err.to_string());
-                    break;
+                    refused.get_or_insert(err.to_string());
                 }
             }
+        }
+        if let Some(why) = refused {
+            self.sync_resync(&why);
         }
         if let (Some(f), Some(c)) = (m.get("floor").and_then(Value::as_u64), self.sync.client.as_mut()) {
             c.set_floor(f);
@@ -636,6 +647,19 @@ impl PdfCraftApp {
         if self.sync.client.is_none() || !self.sync.ready || self.sync.resyncing {
             self.sync_set_hold(doc);
             return;
+        }
+        // A blob that does not come (the answer was lost): the changes waiting for it never go in, so the page
+        // catches up with the server instead.
+        if let Some(first) = self.sync.asked.values().copied().reduce(f64::min) {
+            if now_secs() - first >= BLOB_WAIT_SECS {
+                self.sync.asked.clear();
+                self.sync_resync("a page's content asked for from the server did not come");
+                self.sync_set_hold(doc);
+                return;
+            }
+            if let Some(ctx) = &self.ctx {
+                ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            }
         }
         let retry_due = self.sync.lease_retry_at.is_some_and(|t| now_secs() >= t);
         if retry_due {
@@ -934,6 +958,51 @@ mod tests {
         let resync = b.took("collab-resync");
         assert_eq!(resync.len(), 1);
         assert!(resync[0].0["reason"].as_str().is_some_and(|r| r.contains("refused")));
+    }
+
+    #[test]
+    fn several_changes_in_one_message_all_go_in() {
+        let mut a = Page::joined(pdf(3), Ownership::default(), 0, 1000);
+        let mut b = Page::joined(pdf(3), Ownership::default(), 0, 100_000);
+        let mut changes = Vec::new();
+        for (rev, (page, degrees)) in [(0, 90), (1, 180), (0, 270)].into_iter().enumerate() {
+            assert!(a.edit(Edit::RotatePages { pages: vec![page], degrees }));
+            let m = a.took("collab-changed").remove(0).0;
+            a.send(json!({ "type": "pdfcraft:collab-apply", "changes": [{ "rev": rev + 1, "baseRev": m["baseRev"], "own": true, "seq": m["seq"], "data": m["data"] }], "floor": 0 }));
+            changes.push(json!({ "rev": rev + 1, "baseRev": m["baseRev"], "own": false, "seq": m["seq"], "data": m["data"] }));
+        }
+        b.send(json!({ "type": "pdfcraft:collab-apply", "changes": changes, "floor": 0 }));
+        assert!(b.took("collab-resync").is_empty());
+        assert_eq!([b.rotation(0), b.rotation(1), b.rotation(2)], [a.rotation(0), a.rotation(1), a.rotation(2)]);
+        assert_eq!([b.rotation(0), b.rotation(1)], [0, 180], "90 then 270 more");
+    }
+
+    #[test]
+    fn a_blob_that_does_not_come_ends_in_catching_up_with_the_server() {
+        let mut a = Page::joined(pdf(1), Ownership::default(), 0, 1000);
+        let mut b = Page::joined(pdf(1), Ownership::default(), 0, 100_000);
+        let mut png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png, 20, 10);
+            enc.set_color(png::ColorType::Rgb);
+            enc.write_header().unwrap().write_image_data(&[0u8; 600]).unwrap();
+        }
+        assert!(a.edit(Edit::AddImage { page: 0, rect: None, name: "dot.png".into(), bytes: Arc::new(png) }));
+        let m = a.took("collab-changed").remove(0).0;
+        assert!(!a.took("collab-blob-out").is_empty(), "the picture goes as a blob");
+        b.send(json!({ "type": "pdfcraft:collab-apply", "changes": [{ "rev": 1, "baseRev": m["baseRev"], "own": false, "seq": m["seq"], "data": m["data"] }], "floor": 0 }));
+        assert_eq!(b.took("collab-need-blob").len(), 1);
+        b.h.run_steps(3);
+        assert!(b.took("collab-need-blob").is_empty(), "asked once");
+        assert!(b.took("collab-resync").is_empty(), "still waiting");
+        // The answer was lost: past the wait, the page catches up with the server.
+        for t in b.h.state_mut().sync.asked.values_mut() {
+            *t -= BLOB_WAIT_SECS;
+        }
+        b.h.run_steps(2);
+        let resync = b.took("collab-resync");
+        assert_eq!(resync.len(), 1);
+        assert!(resync[0].0["reason"].as_str().is_some_and(|r| r.contains("did not come")), "{resync:?}");
     }
 
     #[test]
