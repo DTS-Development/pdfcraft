@@ -8868,6 +8868,76 @@ fn a_received_line_is_written_into_undo_states_of_an_untouched_page_without_read
     assert!(texts(1)[0].text.starts_with("page 1 line 0"), "{:?}", texts(1)[0].text);
 }
 
+/// Steps received one after another, on a page this side has not touched since its twenty undo states, go into the
+/// states without being written there again: they take what was written (and keep it shared with the document).
+#[test]
+fn received_lines_go_into_undo_states_that_hold_the_page_without_being_written_again() {
+    let mut rig = Rig::new(2, &big_text_fixture(2, 4));
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    for k in 0..20 {
+        rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 1, line: 0, text: format!("mine {k}") }).unwrap();
+        rig.settle();
+    }
+    for r in 0..3 {
+        rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: r % 2, text: format!("theirs {r}") }).unwrap();
+        let ops = rig.peers[1].s.take_sync_ops(i1);
+        let _ = rig.peers[0].s.take_sync_ops(i0);
+        let (puts, reads) = (crate::sync_lines::STATE_PUTS.with(|c| c.get()), crate::sync_lines::READS.with(|c| c.get()));
+        rig.peers[0].s.sync_apply(i0, &ops).unwrap();
+        let puts = crate::sync_lines::STATE_PUTS.with(|c| c.get()) - puts;
+        let reads = crate::sync_lines::READS.with(|c| c.get()) - reads;
+        assert_eq!(puts, 0, "step {r}: the line was written again into {puts} of twenty states that hold the page");
+        assert!(reads < 3, "step {r}: page read {reads} times");
+    }
+    for _ in 0..20 {
+        rig.peers[0].s.undo(i0).unwrap();
+    }
+    let texts = |p: usize| pdfcraft_edit::text_lines(&rig.peers[0].s.docs.iter().find(|d| d.id == i0).unwrap().editor.as_ref().unwrap().cos, p).unwrap();
+    assert_eq!(texts(0)[0].text, "theirs 2");
+    assert_eq!(texts(0)[1].text, "theirs 1");
+    assert!(texts(1)[0].text.starts_with("page 1 line 0"), "{:?}", texts(1)[0].text);
+}
+
+/// Copies removed on a page whose lines this side's undo states hold otherwise: each state pairs its lines with the
+/// baseline once, not once per line removed.
+#[test]
+fn removed_copies_pair_a_states_lines_once() {
+    let body = "BT /F1 12 Tf 20 250 Td (alpha one two) Tj 0 -14 Td (three four five) Tj 0 -14 Td (six seven) Tj ET \
+                BT /F1 12 Tf 20 250 Td (alpha one two) Tj 0 -14 Td (three four five) Tj 0 -14 Td (six seven) Tj ET \
+                BT /F1 12 Tf 20 100 Td (beta six) Tj ET";
+    let mut rig = Rig::new(2, &text_fixture_body(body));
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    let at = page_text(&rig.peers[0]).iter().position(|t| t == "beta six").unwrap();
+    for k in 0..5 {
+        rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line: at, text: format!("mine {k}") }).unwrap();
+        rig.settle();
+    }
+    rig.peers[1].s.apply(i1, Edit::EditTextBlock { page: 0, block: 0, text: "ONE\nTWO\nTHREE".into(), style: Default::default() }).unwrap();
+    let ops = rig.peers[1].s.take_sync_ops(i1);
+    let drops = ops.iter().find_map(|o| if let SyncOp::Text(crate::sync_lines::TextOp::Drop { ids, .. }) = o { Some(ids.len()) } else { None });
+    assert!(drops.is_some_and(|n| n >= 2), "{ops:?}");
+    let _ = rig.peers[0].s.take_sync_ops(i0);
+    let drop: Vec<SyncOp> = ops.iter().filter(|o| matches!(o, SyncOp::Text(crate::sync_lines::TextOp::Drop { .. }))).cloned().collect();
+    let before = crate::sync_lines::MATCHES.with(|c| c.get());
+    rig.peers[0].s.sync_apply(i0, &drop).unwrap();
+    let matches = crate::sync_lines::MATCHES.with(|c| c.get()) - before;
+    assert!(matches <= 5, "{matches} pairings for five states");
+}
+
+/// Font hashes are kept for as many living font streams as there are: past 256 none is worked out again.
+#[test]
+fn font_hashes_of_many_living_streams_are_kept() {
+    let fonts: Vec<std::sync::Arc<pdfcraft_cos::Object>> = (0..300).map(|k| std::sync::Arc::new(pdfcraft_cos::Object::Int(k))).collect();
+    for f in &fonts {
+        crate::sync_fonts::raw_hash(f, b"font");
+    }
+    let before = crate::sync_fonts::RAW_HASHED.with(|c| c.get());
+    for f in &fonts {
+        crate::sync_fonts::raw_hash(f, b"font");
+    }
+    assert_eq!(crate::sync_fonts::RAW_HASHED.with(|c| c.get()) - before, 0);
+}
+
 #[test]
 fn my_undo_of_a_rewrap_leaves_a_line_someone_edited_in_another_paragraph() {
     let mut rig = Rig::new(2, &text_fixture());
@@ -10741,4 +10811,3 @@ fn a_whole_document_edit_that_takes_annotations_away_deletes_them_in_the_databas
     assert_eq!(deleted, all);
     assert!(gone.upserts.is_empty());
 }
-

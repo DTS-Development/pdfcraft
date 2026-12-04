@@ -79,11 +79,11 @@ thread_local! {
     static RAW_HASHES: std::cell::RefCell<std::collections::HashMap<usize, (std::sync::Weak<Object>, String)>> = Default::default();
 }
 
-/// How many stream hashes are kept before the ones of dropped objects are let go.
+/// From how many stream hashes the ones of dropped objects are let go (again at each doubling: living ones stay).
 const RAW_HASHES_KEPT: usize = 256;
 
 /// `blob_hash(raw)` of the stream `target` holds, worked out once per object.
-fn raw_hash(target: &std::sync::Arc<Object>, raw: &[u8]) -> String {
+pub(crate) fn raw_hash(target: &std::sync::Arc<Object>, raw: &[u8]) -> String {
     let at = std::sync::Arc::as_ptr(target) as usize;
     RAW_HASHES.with(|m| {
         let mut m = m.borrow_mut();
@@ -92,14 +92,12 @@ fn raw_hash(target: &std::sync::Arc<Object>, raw: &[u8]) -> String {
         {
             return h.clone();
         }
-        if m.len() >= RAW_HASHES_KEPT {
-            m.retain(|_, (w, _)| w.strong_count() > 0);
-            if m.len() >= RAW_HASHES_KEPT {
-                m.clear();
-            }
-        }
+        #[cfg(test)]
+        RAW_HASHED.with(|c| c.set(c.get() + 1));
         let h = blob_hash(raw);
-        m.insert(at, (std::sync::Arc::downgrade(target), h.clone()));
+        if m.insert(at, (std::sync::Arc::downgrade(target), h.clone())).is_none() && m.len() >= RAW_HASHES_KEPT && m.len().is_power_of_two() {
+            m.retain(|_, (w, _)| w.strong_count() > 0);
+        }
         h
     })
 }
@@ -135,6 +133,8 @@ pub(crate) fn page_fonts(doc: &Document, page: usize) -> Vec<(String, Object)> {
 thread_local! {
     /// How many fonts were exported as blobs.
     pub(crate) static EXPORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many font streams were hashed ([`raw_hash`]).
+    pub(crate) static RAW_HASHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A document holding one font and what it points at, as bytes: the blob that carries a font the author made.

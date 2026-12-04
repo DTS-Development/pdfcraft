@@ -497,6 +497,10 @@ thread_local! {
     pub(crate) static SPLICES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many times a page's text was read.
     pub(crate) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times a received step was written again into an undo or redo state.
+    pub(crate) static STATE_PUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times two pages' lines were paired by text ([`matched`]).
+    pub(crate) static MATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Where `n` rows replacing the lines `x..y` go when nobody said: each on the place of the old line of its
@@ -694,19 +698,28 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
                 Ok(())
             };
             let was = page_look(&editor.cos, page);
+            // (Only when there are states to take it.)
+            let (before, reads) = (editor.cos.clone(), if editor.undo.is_empty() && editor.redo.is_empty() { None } else { read_nums(&editor.cos, page) });
             if let Err(e) = put(&mut editor.cos, page, &at) {
                 st.desync.get_or_insert(format!("text step {step:?} was refused: {e}"));
                 continue;
             }
-            // The same in the older states, on the lines they have there (see `locate`); a state whose page is the one
-            // written, on the same lines.
+            let changes = editor.cos.changes_since(&before);
+            // The same in the older states, on the lines they have there (see `locate`); a state that holds the page
+            // as it was takes what was written (see `take_changes`), one whose page reads the same is written the same.
             editor.put_in_states(|s| {
+                if reads.as_ref().is_some_and(|r| s.take_changes(&before, &changes, r)) {
+                    return true;
+                }
+                #[cfg(test)]
+                STATE_PUTS.with(|c| c.set(c.get() + 1));
                 let Some((pg, same)) = state_page(s, &st.base_ids, step.page(), was.as_ref()) else { return true };
                 if same {
                     return put(s, pg, &at).is_ok();
                 }
                 let Some(r) = read_page(s, pg) else { return false };
-                let Some(mut here) = at.iter().map(|k| locate(&tbl, &r, *k, *k + 1)).collect::<Option<Vec<usize>>>() else { return false };
+                let inv = paired(&tbl, &r);
+                let Some(mut here) = at.iter().map(|k| locate_in(&tbl, &r, &inv, *k, *k + 1)).collect::<Option<Vec<usize>>>() else { return false };
                 here.sort_unstable();
                 here.dedup();
                 put(s, pg, &here).is_ok()
@@ -797,14 +810,23 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
             }
         };
         let was = page_look(&editor.cos, page);
+        // (Only when there are states to take it.)
+        let (before, reads) = (editor.cos.clone(), if editor.undo.is_empty() && editor.redo.is_empty() { None } else { read_nums(&editor.cos, page) });
         if let Err(e) = put(&mut editor.cos, page, x, y, &tbl.texts, &tbl.blocks) {
             st.desync.get_or_insert(format!("text step {step:?} was refused: {e}"));
             continue;
         }
         // The same in the older states, on the lines they have there (see `locate`). A state without the page is older
         // than it and has nothing to change; a state with the page but not the lines is dropped (`put_in_states`).
-        // A state whose page is the one written (an edit elsewhere since) is written the same way, without reading it.
+        // A state that holds the page as it was (an edit elsewhere since) takes what was written, sharing it
+        // (`take_changes`); one whose page only reads the same is written the same way, without reading it.
+        let changes = editor.cos.changes_since(&before);
         editor.put_in_states(|s| {
+            if reads.as_ref().is_some_and(|r| s.take_changes(&before, &changes, r)) {
+                return true;
+            }
+            #[cfg(test)]
+            STATE_PUTS.with(|c| c.set(c.get() + 1));
             let Some((pg, same)) = state_page(s, &st.base_ids, step.page(), was.as_ref()) else { return true };
             if same {
                 return put(s, pg, x, y, &tbl.texts, &tbl.blocks).is_ok();
@@ -984,6 +1006,27 @@ fn read_from(cos: &pdfcraft_cos::Document, dict: &pdfcraft_cos::Dict) -> Look {
     (res, parts)
 }
 
+/// The objects page `page`'s text is read from, by number: the page itself, its resources and its content streams.
+/// `None` when the page takes its resources from the page tree (a state holding these objects could still read
+/// otherwise).
+fn read_nums(cos: &pdfcraft_cos::Document, page: usize) -> Option<Vec<u32>> {
+    use pdfcraft_cos::Object;
+    let p = pdfcraft_model::pages(cos).into_iter().nth(page)?;
+    let raw = cos.get(p.obj);
+    let dict = raw.as_dict()?;
+    let mut nums = vec![p.obj.num];
+    if let Object::Ref(r) = dict.get(b"Resources")? {
+        nums.push(r.num);
+    }
+    if let Some(Object::Ref(r)) = dict.get(b"Contents") {
+        nums.push(r.num);
+    }
+    if let Object::Array(v) = &*dict.get(b"Contents").map(|c| cos.resolve(c)).unwrap_or_else(|| std::sync::Arc::new(Object::Null)) {
+        nums.extend(v.iter().filter_map(|e| if let Object::Ref(r) = e { Some(r.num) } else { None }));
+    }
+    Some(nums)
+}
+
 /// [`read_from`] page `page` of `cos`.
 fn page_look(cos: &pdfcraft_cos::Document, page: usize) -> Option<Look> {
     pdfcraft_model::pages(cos).into_iter().nth(page).map(|p| read_from(cos, &p.dict))
@@ -994,8 +1037,20 @@ fn page_look(cos: &pdfcraft_cos::Document, page: usize) -> Option<Look> {
 fn state_page(s: &pdfcraft_cos::Document, base: &BTreeMap<pdfcraft_cos::ObjRef, u64>, id: u64, was: Option<&Look>) -> Option<(usize, bool)> {
     let pages = pdfcraft_model::pages(s);
     let pg = pages.iter().position(|p| crate::sync_keys::page_id(s, p, base) == Some(id))?;
-    let same = was.is_some_and(|w| read_from(s, &pages[pg].dict) == *w);
+    let same = was.is_some_and(|w| same_look(&read_from(s, &pages[pg].dict), w));
     Some((pg, same))
+}
+
+/// Whether two looks are the same: the same objects (most often, a state sharing the page) or equal ones.
+fn same_look(a: &Look, b: &Look) -> bool {
+    use std::sync::Arc;
+    let one = |x: &Arc<pdfcraft_cos::Object>, y: &Arc<pdfcraft_cos::Object>| Arc::ptr_eq(x, y) || x == y;
+    let res = match (&a.0, &b.0) {
+        (Some(x), Some(y)) => one(x, y),
+        (None, None) => true,
+        _ => false,
+    };
+    res && a.1.len() == b.1.len() && a.1.iter().zip(&b.1).all(|(x, y)| one(x, y))
 }
 
 /// Whether two pages' `/Contents` are the same streams with the same bytes (then their text is too).
@@ -1016,12 +1071,23 @@ fn same_contents(a: &pdfcraft_cos::Document, pa: &pdfcraft_cos::Dict, b: &pdfcra
 /// them on both sides, by their place in that run (a line written over since, by someone or by an edit undo would
 /// take back). `None` when the state has no such lines.
 fn locate(tbl: &PageLines, r: &Read, x: usize, y: usize) -> Option<usize> {
+    locate_in(tbl, r, &paired(tbl, r), x, y)
+}
+
+/// The line of the state's page `r` each baseline line is paired with by text ([`matched`]); made once per state for
+/// [`locate_in`].
+fn paired(tbl: &PageLines, r: &Read) -> Vec<Option<usize>> {
     let mut inv = vec![None; tbl.texts.len()];
     for (j, i) in matched(&tbl.texts, &r.texts).into_iter().enumerate() {
         if let Some(i) = i {
             inv[i] = Some(j);
         }
     }
+    inv
+}
+
+/// [`locate`] with the pairing `inv` already made ([`paired`]).
+fn locate_in(tbl: &PageLines, r: &Read, inv: &[Option<usize>], x: usize, y: usize) -> Option<usize> {
     let paired = inv.get(x).copied().flatten().filter(|sx| (x..y).all(|i| inv[i] == Some(sx + i - x)));
     let sx = match paired {
         Some(sx) => sx,
@@ -1040,6 +1106,8 @@ fn locate(tbl: &PageLines, r: &Read, x: usize, y: usize) -> Option<usize> {
 /// Which line of `old` each line of `new` is, by the longest run of texts the two share in order (`None`: a line the
 /// change made).
 fn matched(old: &[String], new: &[String]) -> Vec<Option<usize>> {
+    #[cfg(test)]
+    MATCHES.with(|c| c.set(c.get() + 1));
     let (n, m) = (old.len(), new.len());
     let mut len = vec![vec![0u32; m + 1]; n + 1];
     for i in (0..n).rev() {

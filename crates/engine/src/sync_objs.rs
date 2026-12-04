@@ -43,11 +43,11 @@ fn hash_of(cos: &Cos, r: ObjRef, hashes: &mut Hashes) -> String {
         return h.clone();
     }
     let h = crate::sync_fonts::font_hash(cos, &Object::Ref(r));
-    // The entries of objects no longer held anywhere go now and then, so the table does not grow for the session.
-    if hashes.len() % 256 == 255 {
+    // The entries of objects no longer held anywhere go when the table has grown to a power of two (from 256), so it
+    // does not grow for the session and a table of living entries is not swept at every look.
+    if hashes.insert(r, (Arc::downgrade(&now), h.clone())).is_none() && hashes.len() >= 256 && hashes.len().is_power_of_two() {
         hashes.retain(|_, (w, _)| w.strong_count() > 0);
     }
-    hashes.insert(r, (Arc::downgrade(&now), h.clone()));
     h
 }
 

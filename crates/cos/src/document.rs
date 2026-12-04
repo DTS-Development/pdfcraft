@@ -329,6 +329,25 @@ enum Slot {
     Freed(u16),
 }
 
+/// Whether two overlay slots read the same (the same object most often, so it is looked at first).
+fn same_slot(a: Option<&Slot>, b: Option<&Slot>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(Slot::Set(g, x)), Some(Slot::Set(h, y))) => g == h && (Arc::ptr_eq(x, y) || x == y),
+        (Some(Slot::Freed(g)), Some(Slot::Freed(h))) => g == h,
+        _ => false,
+    }
+}
+
+/// What one state of a document changed from an earlier one ([`Document::changes_since`]).
+#[derive(Clone, Debug)]
+pub struct Changes {
+    slots: Vec<(u32, Option<Slot>)>,
+    next_num: u32,
+    /// The trailer or the file changed: not something to make again elsewhere.
+    whole: bool,
+}
+
 /// An immutable input/decode context shared by document clones. Holding this identity
 /// retains neither the input bytes nor the parsed document. Weak ownership prevents an
 /// expired identity from matching a later allocation at the same address.
@@ -1326,6 +1345,62 @@ impl Document {
         before - self.overlay.len()
     }
 
+    /// The objects this document holds differently from `before`, an earlier state of it (see [`Document::take_changes`]).
+    pub fn changes_since(&self, before: &Document) -> Changes {
+        let mut slots = Vec::new();
+        let (mut a, mut b) = (self.overlay.iter().peekable(), before.overlay.iter().peekable());
+        loop {
+            let (num, now, was) = match (a.peek(), b.peek()) {
+                (None, None) => break,
+                (Some((n, x)), Some((m, y))) if n == m => (**n, Some(*x), Some(*y)),
+                (Some((n, x)), Some((m, _))) if n < m => (**n, Some(*x), None),
+                (Some((n, x)), None) => (**n, Some(*x), None),
+                (_, Some((m, y))) => (**m, None, Some(*y)),
+            };
+            if now.is_some() {
+                a.next();
+            }
+            if was.is_some() {
+                b.next();
+            }
+            if !same_slot(now, was) {
+                slots.push((num, now.cloned()));
+            }
+        }
+        Changes { slots, next_num: self.next_num, whole: self.trailer != before.trailer || self.source_identity() != before.source_identity() }
+    }
+
+    /// Make `changes` (from [`Document::changes_since`]`(before)`) here too, sharing the objects, when this document
+    /// holds what `before` held at every number they touch, at every number the changed objects point at (but
+    /// `/Parent`: the page tree) and at the numbers `also` (what was read to make them). `false`, with nothing
+    /// changed, otherwise.
+    pub fn take_changes(&mut self, before: &Document, changes: &Changes, also: &[u32]) -> bool {
+        let same = |num: &u32| same_slot(self.overlay.get(num), before.overlay.get(num));
+        if changes.whole || self.source_identity() != before.source_identity() || !changes.slots.iter().all(|(n, _)| same(n)) || !also.iter().all(same) {
+            return false;
+        }
+        // An object the change points at and does not make (a font the document had) must be here as it was there.
+        let mut pointed = Vec::new();
+        for (_, slot) in &changes.slots {
+            if let Some(Slot::Set(_, o)) = slot
+                && let Some(d) = o.as_dict()
+            {
+                d.iter().filter(|(k, _)| k.as_slice() != b"Parent").for_each(|(_, v)| crate::writer::collect_refs(v, &mut |r| pointed.push(r.num)));
+            }
+        }
+        if !pointed.iter().all(same) {
+            return false;
+        }
+        for (num, slot) in &changes.slots {
+            match slot {
+                Some(s) => self.overlay.insert(*num, s.clone()),
+                None => self.overlay.remove(num),
+            };
+        }
+        self.next_num = self.next_num.max(changes.next_num);
+        true
+    }
+
     /// Delete an object (its number becomes free with the next generation).
     pub fn free(&mut self, r: ObjRef) {
         self.overlay.insert(r.num, Slot::Freed(r.generation.saturating_add(1)));
@@ -2162,6 +2237,43 @@ mod tests {
         assert_eq!(*doc.get(dropped), Object::Null);
         assert!(doc.add(Object::Null).num > chain.num, "a dropped number is not given out again");
         assert_eq!(doc.drop_unreferenced_new(), 1);
+    }
+
+    #[test]
+    fn changes_are_taken_by_a_state_that_holds_what_they_were_made_on() {
+        let mut doc = Document::open(Arc::new(build(&["<< /Type /Catalog >>", "<< /A 1 >>", "<< /B 1 >>"], "/Root 1 0 R"))).unwrap();
+        let older = doc.clone();
+        doc.set(ObjRef::new(3, 0), Object::Int(5));
+        let other = doc.clone(); // 3 differs from `before` below
+        let before = doc.clone();
+        let made = doc.add(Object::Int(6));
+        doc.set(ObjRef::new(2, 0), Object::Array(vec![Object::Ref(made)]));
+        let changes = doc.changes_since(&before);
+        // A state holding 2 (and the number made) as `before` did takes them, sharing the objects.
+        let mut s = older.clone();
+        assert!(s.take_changes(&before, &changes, &[]));
+        assert!(Arc::ptr_eq(&s.get(ObjRef::new(2, 0)), &doc.get(ObjRef::new(2, 0))));
+        assert_eq!(*s.get(made), Object::Int(6));
+        assert!(s.add(Object::Null).num > made.num, "the number made is not given out again there");
+        // What was read (3) must be the same too: `older` has the file's 3, `before` the changed one.
+        let mut s = older.clone();
+        assert!(!s.take_changes(&before, &changes, &[3]));
+        assert!(!s.is_edited(2), "nothing changed when refused");
+        let mut o = other.clone();
+        o.set(ObjRef::new(2, 0), Object::Int(1));
+        assert!(!o.take_changes(&before, &changes, &[]), "2 differs there");
+        // What a changed object points at (here 3, through the new array) must be the same too.
+        let before = doc.clone();
+        doc.set(ObjRef::new(2, 0), Object::Array(vec![Object::Ref(ObjRef::new(3, 0))]));
+        let changes = doc.changes_since(&before);
+        assert!(!older.clone().take_changes(&before, &changes, &[]), "3 differs in the older state");
+        let mut alike = before.clone();
+        alike.set(made, Object::Int(99));
+        assert!(alike.take_changes(&before, &changes, &[]), "3 is the same there (what differs is not pointed at)");
+        // A changed trailer is not made again elsewhere.
+        let mut t = doc.clone();
+        t.trailer_mut().set(b"Info".to_vec(), Object::Null);
+        assert!(!older.clone().take_changes(&doc, &t.changes_since(&doc), &[]));
     }
 
     /// Build a classic-xref file from object bodies (object i+1 = bodies[i]).
