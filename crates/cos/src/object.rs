@@ -241,7 +241,7 @@ impl Stream {
         if chain.is_empty() {
             return self.raw_within(max);
         }
-        pdfcraft_filters::decode_tolerant(&chain, &self.raw, max.min(MAX_DECODED)).map(|(v, _)| v).map_err(|e| CosError::Filter(e.to_string()))
+        pdfcraft_filters::decode_tolerant(&chain, &self.raw, max.min(MAX_DECODED)).map(|(v, _)| v).map_err(CosError::from_filter)
     }
 
     /// Decoded data, bounded by [`MAX_DECODED`]; any corruption is an error.
@@ -250,7 +250,7 @@ impl Stream {
         if chain.is_empty() {
             return self.raw_within(MAX_DECODED);
         }
-        pdfcraft_filters::decode(&chain, &self.raw, MAX_DECODED).map_err(|e| CosError::Filter(e.to_string()))
+        pdfcraft_filters::decode(&chain, &self.raw, MAX_DECODED).map_err(CosError::from_filter)
     }
 
     /// Data after the first filter alone, bounded by `max`: the rest of the chain stays encoded.
@@ -261,7 +261,7 @@ impl Stream {
         if chain.is_empty() {
             return self.raw_within(max);
         }
-        pdfcraft_filters::decode(&chain, &self.raw, max.min(MAX_DECODED)).map_err(|e| CosError::Filter(e.to_string()))
+        pdfcraft_filters::decode(&chain, &self.raw, max.min(MAX_DECODED)).map_err(CosError::from_filter)
     }
 
     fn raw_within(&self, max: usize) -> Result<Vec<u8>, CosError> {
@@ -269,7 +269,7 @@ impl Stream {
         // An empty decoder chain still produces an owned output buffer: check its limit
         // before cloning, including streams whose /Crypt filter was applied on load.
         if self.raw.len() > max {
-            return Err(CosError::Filter(pdfcraft_filters::FilterError::LimitExceeded(max).to_string()));
+            return Err(CosError::DecodeLimit(max));
         }
         Ok(self.raw.to_vec())
     }
@@ -458,7 +458,7 @@ mod tests {
     fn raw_streams_refuse_decoding_past_a_caller_limit() {
         let stream = Stream::from_raw(Dict::new(), b"abc".to_vec());
         for max in [0, 2] {
-            assert!(matches!(stream.decoded_within(max), Err(CosError::Filter(_))));
+            assert!(matches!(stream.decoded_within(max), Err(CosError::DecodeLimit(_))));
         }
     }
 
@@ -467,7 +467,7 @@ mod tests {
         let mut dict = Dict::new();
         dict.set(b"Filter".to_vec(), Object::Array(Vec::new()));
         let stream = Stream::from_raw(dict, b"abc".to_vec());
-        assert!(matches!(stream.decoded_within(2), Err(CosError::Filter(_))));
+        assert!(matches!(stream.decoded_within(2), Err(CosError::DecodeLimit(2))));
     }
 
     #[test]
@@ -478,7 +478,7 @@ mod tests {
         parms.set(b"Name".to_vec(), Object::name("Identity"));
         dict.set(b"DecodeParms".to_vec(), Object::Dict(parms));
         let stream = Stream::from_raw(dict, b"abc".to_vec());
-        assert!(matches!(stream.decoded_within(2), Err(CosError::Filter(_))));
+        assert!(matches!(stream.decoded_within(2), Err(CosError::DecodeLimit(2))));
     }
 
     #[test]
@@ -500,7 +500,7 @@ mod tests {
     #[test]
     fn filtered_streams_preserve_the_caller_limit() {
         let stream = Stream::flate(Dict::new(), b"abc");
-        assert!(matches!(stream.decoded_within(2), Err(CosError::Filter(_))));
+        assert!(matches!(stream.decoded_within(2), Err(CosError::DecodeLimit(2))));
         assert_eq!(stream.decoded_within(3).unwrap(), b"abc");
         assert_eq!(stream.decoded_strict().unwrap(), b"abc");
     }
@@ -513,7 +513,8 @@ mod tests {
         dict.set(b"Filter".to_vec(), Object::name("FlateDecode"));
         let stream = Stream::from_raw(dict, vec![0x78, 0x01, 0x00, 0xfe, 0xff, b'A', 0x01, 0x00, 0x00, 0xff, 0xff]);
         let result = stream.decoded_within(0);
-        assert!(matches!(&result, Err(CosError::Filter(detail)) if detail.contains("exceeds the limit of 0 bytes")), "{result:?}");
+        assert!(matches!(&result, Err(CosError::DecodeLimit(0))), "{result:?}");
+        assert!(result.unwrap_err().to_string().contains("exceeds the limit of 0 bytes"));
         assert_eq!(stream.decoded_within(1).unwrap(), b"A");
         assert_eq!(stream.decoded_strict().unwrap(), b"A");
     }
@@ -529,7 +530,7 @@ mod tests {
             let stream = Stream::from_raw(dict.clone(), encoded);
             assert_eq!(stream.decoded_first_filter_strict(usize::MAX).unwrap(), inner);
             assert_eq!(stream.decoded_strict().unwrap(), data);
-            assert!(matches!(stream.decoded_first_filter_strict(inner.len() - 1), Err(CosError::Filter(_))));
+            assert!(matches!(stream.decoded_first_filter_strict(inner.len() - 1), Err(CosError::DecodeLimit(_))));
             assert!(matches!(Stream::from_raw(dict, corrupt.to_vec()).decoded_first_filter_strict(usize::MAX), Err(CosError::Filter(_))));
         }
     }

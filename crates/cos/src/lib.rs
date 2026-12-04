@@ -42,6 +42,9 @@ pub enum CosError {
     NotADictionary(ObjRef),
     #[error("stream data could not be decoded: {0}")]
     Filter(String),
+    /// A decode refused for passing its output limit: the data is too large to read, not damaged.
+    #[error("stream data could not be decoded: decoded output exceeds the limit of {0} bytes")]
+    DecodeLimit(usize),
     #[error("the document is protected by a password")]
     NeedsPassword,
     #[error("the password is incorrect")]
@@ -55,11 +58,17 @@ pub enum CosError {
 }
 
 impl CosError {
-    /// A decode refused for passing its output limit (the filters' `LimitExceeded`, which
-    /// `Filter` carries as text): the data is too large to read, not damaged.
+    /// A decode refused for passing its output limit ([`CosError::DecodeLimit`]): the data is too large to read,
+    /// not damaged.
     pub fn is_decode_limit(&self) -> bool {
-        let text = pdfcraft_filters::FilterError::LimitExceeded(0).to_string();
-        let prefix = text.split(" 0 ").next().unwrap_or(&text);
-        matches!(self, CosError::Filter(m) if m.starts_with(prefix))
+        matches!(self, CosError::DecodeLimit(_))
+    }
+
+    /// A filter's failure: the limit as [`CosError::DecodeLimit`], the rest as [`CosError::Filter`].
+    pub fn from_filter(e: pdfcraft_filters::FilterError) -> Self {
+        match e {
+            pdfcraft_filters::FilterError::LimitExceeded(n) => CosError::DecodeLimit(n),
+            e => CosError::Filter(e.to_string()),
+        }
     }
 }

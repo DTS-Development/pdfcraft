@@ -1187,7 +1187,7 @@ impl Document {
             return Ok(s.clone());
         }
         if self.limit_refused.lock().map_err(|_| CosError::Poisoned)?.contains(&num) {
-            return Err(CosError::Filter(pdfcraft_filters::FilterError::LimitExceeded(self.stream_limit).to_string()));
+            return Err(CosError::DecodeLimit(self.stream_limit));
         }
         // A file entry that cannot place the stream (one that says it is itself compressed
         // inside another stream, as in #2367, or points nowhere) is tried by the stream's own
