@@ -2357,6 +2357,7 @@ animation effects	Off	Выкл
 	the whole document is being changed for everyone	весь документ изменяется для всех
 	wait until the others have your last changes	подождите, пока остальные получат ваши последние изменения
 	Someone else changed the whole document first: your change to the whole document was cancelled.	Кто-то другой первым изменил весь документ: ваше изменение всего документа отменено.
+	Older undo steps were removed: they would have taken back what someone else just changed.	Старые шаги отмены удалены: они отменили бы то, что кто-то другой только что изменил.
 	The change to the whole document was not taken: {why}.	Изменение всего документа не принято: {why}.
 	Some of your changes the server had not confirmed could not be kept.	Некоторые изменения, не подтверждённые сервером, сохранить не удалось.
 	Simultaneous editing is catching up with the server.	Совместное редактирование синхронизируется с сервером.

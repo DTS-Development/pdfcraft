@@ -673,9 +673,10 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
     let _exact = pdfcraft_edit::ExactText::on(true);
     for step in steps {
         // The baseline first: the page's text as it is before this step.
-        let page = {
+        let (page, pages) = {
             let (Some(st), Some(editor)) = (doc.keysync.as_ref(), doc.editor.as_ref()) else { return Ok(done) };
-            page_ids(&editor.cos, &st.base_ids).iter().position(|p| *p == Some(step.page()))
+            let ids = page_ids(&editor.cos, &st.base_ids);
+            (ids.iter().position(|p| *p == Some(step.page())), ids.len())
         };
         let Some(page) = page else { continue };
         ensure_lines(doc, page);
@@ -705,11 +706,15 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
                 continue;
             }
             let changes = editor.cos.changes_since(&before);
+            let mut budget = Budget::new(tbl.texts.len(), pages);
             // The same in the older states, on the lines they have there (see `locate`); a state that holds the page
             // as it was takes what was written (see `take_changes`), one whose page reads the same is written the same.
             editor.put_in_states(|s| {
                 if reads.as_ref().is_some_and(|r| s.take_changes(&before, &changes, r)) {
                     return true;
+                }
+                if !budget.take() {
+                    return false;
                 }
                 #[cfg(test)]
                 STATE_PUTS.with(|c| c.set(c.get() + 1));
@@ -821,9 +826,13 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
         // A state that holds the page as it was (an edit elsewhere since) takes what was written, sharing it
         // (`take_changes`); one whose page only reads the same is written the same way, without reading it.
         let changes = editor.cos.changes_since(&before);
+        let mut budget = Budget::new(tbl.texts.len(), pages);
         editor.put_in_states(|s| {
             if reads.as_ref().is_some_and(|r| s.take_changes(&before, &changes, r)) {
                 return true;
+            }
+            if !budget.take() {
+                return false;
             }
             #[cfg(test)]
             STATE_PUTS.with(|c| c.set(c.get() + 1));
@@ -1064,6 +1073,36 @@ fn same_contents(a: &pdfcraft_cos::Document, pa: &pdfcraft_cos::Dict, b: &pdfcra
         }
     };
     pa.get(b"Resources") == pb.get(b"Resources") && parts(a, x) == parts(b, y)
+}
+
+/// What one received text step may spend writing into the undo and redo states that do not take it whole
+/// ([`pdfcraft_cos::Document::take_changes`]), in µs: the nearest states are written first, and the first one past
+/// the budget is dropped with all older ones ([`Editor::put_in_states`]), so a long history on the page being
+/// edited together does not make every step it receives slower. The nearest state is always written.
+///
+/// Counted, not timed: a state's cost is estimated from the page's lines and the document's pages (release
+/// measurements: about 20 µs a line to read, locate and write, and 14 µs a page for the page-tree walks), so the
+/// same steps keep the same states on every machine, in tests, and in wasm, which has no clock.
+const STATE_BUDGET_US: u64 = 50_000;
+
+/// The share of [`STATE_BUDGET_US`] a step has left.
+struct Budget {
+    left: u64,
+    cost: u64,
+    first: bool,
+}
+
+impl Budget {
+    fn new(lines: usize, pages: usize) -> Self {
+        Budget { left: STATE_BUDGET_US, cost: 200 + 20 * lines as u64 + 14 * pages as u64, first: true }
+    }
+
+    /// Whether one more state may be written (the cost is taken).
+    fn take(&mut self) -> bool {
+        let ok = std::mem::take(&mut self.first) || self.left >= self.cost;
+        self.left = self.left.saturating_sub(self.cost);
+        ok
+    }
 }
 
 /// Where lines `x..y` of the baseline `tbl` are on an older state's page `r` (the first of them): the state has them

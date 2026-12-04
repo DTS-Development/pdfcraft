@@ -112,6 +112,16 @@ fn now_secs() -> f64 {
     crate::control::now_secs()
 }
 
+/// The interface text of an engine notice ([`pdfcraft_engine::Session::sync_take_notices`]): the engine writes them in
+/// Korean and the notice is known by that text; it is shown in the interface language. One not known here yet comes
+/// as the engine wrote it.
+fn notice_text(n: &str) -> &str {
+    match n {
+        pdfcraft_engine::UNDO_DROPPED => "Older undo steps were removed: they would have taken back what someone else just changed.",
+        other => other,
+    }
+}
+
 impl PdfCraftApp {
     /// The document taking part in simultaneous editing, if any.
     pub(crate) fn sync_doc(&self) -> Option<DocId> {
@@ -496,6 +506,9 @@ impl PdfCraftApp {
         }
         if changed {
             self.sync_doc_changed(doc);
+        }
+        for n in self.session.sync_take_notices(doc) {
+            self.notify_tr(notice_text(n));
         }
         true
     }

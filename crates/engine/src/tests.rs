@@ -8938,6 +8938,40 @@ fn font_hashes_of_many_living_streams_are_kept() {
     assert_eq!(crate::sync_fonts::RAW_HASHED.with(|c| c.get()) - before, 0);
 }
 
+/// A received step on a page with a long history of my edits writes the nearest states within its budget and drops
+/// the older ones (told once): what undo is left takes back my newest edits only, never the other person's line.
+#[test]
+fn a_received_step_past_the_undo_budget_drops_only_the_oldest_states() {
+    let mut rig = Rig::new(2, &big_text_fixture(1, 45));
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    let original = page_text(&rig.peers[0]);
+    let n = 60;
+    for i in 0..n {
+        rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line: i % 40, text: format!("mine {i}") }).unwrap();
+    }
+    rig.settle();
+    let _ = rig.peers[0].s.sync_take_notices(i0);
+    rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 44, text: "theirs".into() }).unwrap();
+    rig.settle();
+    assert_eq!(rig.peers[0].s.sync_take_notices(i0), [crate::UNDO_DROPPED]);
+    assert!(rig.peers[0].s.sync_take_notices(i0).is_empty(), "told once");
+    let mut kept = 0;
+    while rig.peers[0].s.undo(i0).is_ok() {
+        kept += 1;
+    }
+    rig.settle();
+    assert!(kept > 1 && kept < n, "the nearest states are kept, the oldest dropped: {kept}");
+    // My edits before the kept ones stay; the kept ones are taken back; their line stays.
+    let mut want = original.clone();
+    for i in 0..n - kept {
+        want[i % 40] = format!("mine {i}");
+    }
+    want[44] = "theirs".into();
+    for t in all_texts(&rig) {
+        assert_eq!(t, want);
+    }
+}
+
 #[test]
 fn my_undo_of_a_rewrap_leaves_a_line_someone_edited_in_another_paragraph() {
     let mut rig = Rig::new(2, &text_fixture());

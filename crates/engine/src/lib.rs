@@ -48,7 +48,7 @@ mod text_preview;
 pub mod word_count;
 pub mod xfa;
 
-pub use sync_keys::{FIRST_LEASED_ID, HISTORY_REWRITE, SyncHold, SyncOp, SyncReg, blob_hash, blob_refs, order_ops};
+pub use sync_keys::{FIRST_LEASED_ID, HISTORY_REWRITE, SyncHold, SyncOp, SyncReg, UNDO_DROPPED, blob_hash, blob_refs, order_ops};
 pub use annot_sync::{AnnotChanges, AnnotOp, AnnotUpsert, RejectedAnnot, RemoteAnnot, RemoteReport};
 pub use signature_image::{ImageSignaturePreview, SignatureImage};
 pub use signature_scan::{PhotoRect, ScanError, SignaturePhoto, Turn};
@@ -441,6 +441,9 @@ struct Editor {
     stored_pages: Vec<PageLayout>,
     /// The text blocks last computed for one page, reused while the document is unchanged.
     text_blocks: TextBlocksCache,
+    /// [`Self::put_in_states`] dropped undo or redo states since the person was last told
+    /// ([`Session::sync_take_notices`]).
+    states_dropped: bool,
 }
 
 /// A page as far as comments kept by page number care: which page it is, how it is turned and
@@ -529,6 +532,7 @@ impl Editor {
             // The nearest first: past the first one that does not take it, none is kept anyway.
             if let Some(k) = (0..states.len()).rev().find(|k| !put(&mut states[*k].1)) {
                 states.drain(..=k);
+                self.states_dropped = true;
             }
         }
     }
@@ -4102,6 +4106,7 @@ impl Session {
                         keys,
                         appearances: AppearanceCache::default(),
                         text_blocks: TextBlocksCache::default(),
+                        states_dropped: false,
                     }),
                     None,
                 )

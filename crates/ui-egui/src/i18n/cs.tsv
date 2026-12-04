@@ -2518,6 +2518,7 @@ animation effects	Off	Vypnuto
 	the whole document is being changed for everyone	celý dokument se mění pro všechny
 	wait until the others have your last changes	počkejte, až ostatní obdrží vaše poslední změny
 	Someone else changed the whole document first: your change to the whole document was cancelled.	Někdo jiný změnil celý dokument dřív: vaše změna celého dokumentu byla zrušena.
+	Older undo steps were removed: they would have taken back what someone else just changed.	Starší kroky zpět byly odstraněny: vrátily by to, co někdo jiný právě změnil.
 	The change to the whole document was not taken: {why}.	Změna celého dokumentu nebyla přijata: {why}.
 	Some of your changes the server had not confirmed could not be kept.	Některé změny, které server ještě nepotvrdil, nebylo možné zachovat.
 	Simultaneous editing is catching up with the server.	Souběžné úpravy se znovu synchronizují se serverem.

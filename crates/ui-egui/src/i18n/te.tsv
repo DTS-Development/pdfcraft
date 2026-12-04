@@ -2353,6 +2353,7 @@ animation effects	Off	ఆఫ్
 	the whole document is being changed for everyone	అందరికీ పూర్తి పత్రం మారుతోంది
 	wait until the others have your last changes	మీ చివరి మార్పులు ఇతరులకు చేరే వరకు వేచి ఉండండి
 	Someone else changed the whole document first: your change to the whole document was cancelled.	మరొకరు ముందుగా పూర్తి పత్రాన్ని మార్చారు: పూర్తి పత్రానికి మీరు చేసిన మార్పు రద్దయింది.
+	Older undo steps were removed: they would have taken back what someone else just changed.	పాత రద్దు దశలు తొలగించబడ్డాయి: అవి వేరొకరు ఇప్పుడే మార్చిన దాన్ని వెనక్కి తీసుకునేవి.
 	The change to the whole document was not taken: {why}.	పూర్తి పత్రం మార్పు స్వీకరించబడలేదు: {why}.
 	Some of your changes the server had not confirmed could not be kept.	సర్వర్ నిర్ధారించని మీ మార్పుల్లో కొన్నింటిని ఉంచలేకపోయాం.
 	Simultaneous editing is catching up with the server.	ఏకకాల సవరణ సర్వర్‌తో మళ్లీ సమకాలీకరిస్తోంది.

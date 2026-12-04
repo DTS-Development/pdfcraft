@@ -2721,6 +2721,7 @@ certificate	Version	الإصدار
 	the whole document is being changed for everyone	يجري تغيير المستند بأكمله للجميع
 	wait until the others have your last changes	انتظر حتى تصل آخر تغييراتك إلى الآخرين
 	Someone else changed the whole document first: your change to the whole document was cancelled.	غيّر شخص آخر المستند بأكمله أولًا: أُلغي تغييرك على المستند بأكمله.
+	Older undo steps were removed: they would have taken back what someone else just changed.	أُزيلت خطوات تراجع أقدم: كانت ستتراجع عمّا غيّره شخص آخر للتو.
 	The change to the whole document was not taken: {why}.	لم يُقبل تغيير المستند بأكمله: {why}.
 	Some of your changes the server had not confirmed could not be kept.	تعذّر الاحتفاظ ببعض تغييراتك التي لم يؤكدها الخادم.
 	Simultaneous editing is catching up with the server.	يُعاد ضبط التحرير المتزامن مع الخادم.

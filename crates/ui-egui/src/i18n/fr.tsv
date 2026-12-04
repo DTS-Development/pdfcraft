@@ -2444,6 +2444,7 @@ animation effects	Off	Désactivés
 	the whole document is being changed for everyone	le document entier est en cours de modification pour tous
 	wait until the others have your last changes	attendez que les autres aient reçu vos dernières modifications
 	Someone else changed the whole document first: your change to the whole document was cancelled.	Quelqu’un d’autre a modifié le document entier avant vous : votre modification du document entier a été annulée.
+	Older undo steps were removed: they would have taken back what someone else just changed.	Les anciennes étapes d’annulation ont été supprimées : elles auraient annulé ce que quelqu’un d’autre vient de modifier.
 	The change to the whole document was not taken: {why}.	La modification du document entier n’a pas été prise en compte : {why}.
 	Some of your changes the server had not confirmed could not be kept.	Certaines de vos modifications non confirmées par le serveur n’ont pas pu être conservées.
 	Simultaneous editing is catching up with the server.	L’édition simultanée se resynchronise avec le serveur.

@@ -408,6 +408,11 @@ pub fn blob_refs(ops: &[SyncOp]) -> Vec<String> {
     out
 }
 
+/// Told when a received change dropped older undo steps: they would have taken it back (an edit of the same lines),
+/// or writing it into them went past the budget of a step (see `sync_lines`). Known by this text (the host says it
+/// in the interface language).
+pub const UNDO_DROPPED: &str = "다른 사람이 방금 바꾼 것을 되돌리게 되어 오래된 되돌리기 기록 일부를 지웠습니다";
+
 impl Session {
     /// Blobs made here since the last call, for the host to upload (`blob-put`) before it sends the
     /// steps that point at them.
@@ -518,6 +523,12 @@ impl Session {
     /// until it is, edits are not told as steps (see [`Self::sync_take_rewrite`]).
     pub fn sync_rewriting(&self, id: DocId) -> bool {
         self.docs.iter().find(|d| d.id == id).and_then(|d| d.keysync.as_ref()).is_some_and(|st| st.rewriting || st.rewrite.is_some())
+    }
+
+    /// What the person should be told since last asked (a status-bar notice each): so far only [`UNDO_DROPPED`].
+    pub fn sync_take_notices(&mut self, id: DocId) -> Vec<&'static str> {
+        let Some(editor) = self.docs.iter_mut().find(|d| d.id == id).and_then(|d| d.editor.as_mut()) else { return Vec::new() };
+        if std::mem::take(&mut editor.states_dropped) { vec![UNDO_DROPPED] } else { Vec::new() }
     }
 
     /// A range of ids the server leased (`from`, `count`), used after the ones already given.

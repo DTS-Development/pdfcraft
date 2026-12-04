@@ -2444,6 +2444,7 @@ animation effects	Off	オフ
 	the whole document is being changed for everyone	全員の文書全体を変更しています
 	wait until the others have your last changes	最後の変更が他の人に届くまでお待ちください
 	Someone else changed the whole document first: your change to the whole document was cancelled.	他の人が先に文書全体を変更したため、文書全体への変更は取り消されました。
+	Older undo steps were removed: they would have taken back what someone else just changed.	古い元に戻す履歴を削除しました: ほかの人が今変更した内容を元に戻してしまうためです。
 	The change to the whole document was not taken: {why}.	文書全体の変更は反映されませんでした: {why}。
 	Some of your changes the server had not confirmed could not be kept.	サーバーが確認していない変更の一部を保持できませんでした。
 	Simultaneous editing is catching up with the server.	同時編集をサーバーと再同期しています。
