@@ -8443,6 +8443,38 @@ fn page_order_goes_out_and_in_and_undo_leaves_the_others_changes() {
 }
 
 #[test]
+fn my_undo_of_a_new_page_leaves_a_move_someone_made_next_to_it() {
+    let mut a = Session::new().with_clock(|| 1_700_000_000);
+    let ia = a.open("p.pdf", None, Arc::new(fixture(4)), None).unwrap();
+    let mut b = Session::new().with_clock(|| 1_700_000_000);
+    let ib = b.open("p.pdf", None, Arc::new(fixture(4)), None).unwrap();
+    a.sync_keys_start(ia).unwrap();
+    b.sync_keys_start_at(ib, FIRST_LEASED_ID + 1000).unwrap();
+    let ids = |s: &Session, id: DocId| s.sync_page_ids(id).into_iter().flatten().collect::<Vec<u64>>();
+    // A makes a page after the first; B gets it.
+    a.apply(ia, Edit::DuplicatePages { pages: vec![0], at: None }).unwrap();
+    let ops = a.take_sync_ops(ia);
+    for (h, bytes) in a.take_sync_blobs(ia) {
+        b.sync_blob_put(ib, &h, bytes.to_vec()).unwrap();
+    }
+    b.sync_apply(ib, &ops).unwrap();
+    let made = ids(&b, ib)[1];
+    assert_eq!(ids(&a, ia), vec![1, made, 2, 3, 4]);
+    // B moves the last page right after it; A gets that.
+    b.apply(ib, Edit::MovePages { pages: vec![4], to: 2 }).unwrap();
+    let ops = b.take_sync_ops(ib);
+    a.sync_apply(ia, &ops).unwrap();
+    assert_eq!(ids(&a, ia), vec![1, made, 4, 2, 3]);
+    // A takes its page back: B's move stays (after the page before the one taken away), and only the delete goes out.
+    a.undo(ia).unwrap();
+    assert_eq!(ids(&a, ia), vec![1, 4, 2, 3]);
+    let back = a.take_sync_ops(ia);
+    assert!(back.iter().all(|o| !matches!(o, SyncOp::Pages(craft_collab_ot::seq::SeqOp::Mov { .. }))), "the undo moves B's page back: {back:?}");
+    b.sync_apply(ib, &back).unwrap();
+    assert_eq!(ids(&b, ib), vec![1, 4, 2, 3]);
+}
+
+#[test]
 fn a_page_turn_is_a_register_keyed_by_the_page_id() {
     let mut a = Session::new().with_clock(|| 1_700_000_000);
     let ia = a.open("p.pdf", None, Arc::new(fixture(3)), None).unwrap();
@@ -8706,6 +8738,111 @@ fn text_edits_of_different_lines_both_stay_and_the_same_line_goes_to_the_later_w
     rig.settle();
     assert_eq!(page_text(&rig.peers[0])[3], "second");
     assert_eq!(page_text(&rig.peers[1])[3], "second");
+}
+
+/// The lines a take hands out, by page id and line id.
+fn line_steps(ops: &[SyncOp]) -> Vec<(u64, String)> {
+    ops.iter()
+        .filter_map(|o| match o {
+            SyncOp::Text(crate::sync_lines::TextOp::Line { id, text, .. }) => Some((*id, text.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn my_undo_on_a_page_someone_else_edited_takes_back_only_my_line() {
+    let mut rig = Rig::new(2, &text_fixture());
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line: 0, text: "ALPHA".into() }).unwrap();
+    rig.settle();
+    rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 2, text: "BETA".into() }).unwrap();
+    rig.settle();
+    let want = vec!["ALPHA", "three four five", "BETA", "seven eight"];
+    assert_eq!(page_text(&rig.peers[0]), want);
+    // Peer 0 takes back its own edit: peer 1's line stays, and nothing of it goes out as peer 0's.
+    rig.peers[0].s.undo(i0).unwrap();
+    assert_eq!(page_text(&rig.peers[0]), vec!["alpha one two", "three four five", "BETA", "seven eight"]);
+    let ops = rig.peers[0].s.take_sync_ops(i0);
+    let steps = line_steps(&ops);
+    assert!(steps.iter().all(|(_, t)| t != "beta six"), "the undo hands out peer 1's old line: {ops:?}");
+    assert!(steps.iter().any(|(_, t)| t == "alpha one two"), "the undo hands out its own line: {ops:?}");
+    rig.peers[0].client.local_edit(ops);
+    rig.settle();
+    let after = vec!["alpha one two", "three four five", "BETA", "seven eight"];
+    assert_eq!(page_text(&rig.peers[0]), after);
+    assert_eq!(page_text(&rig.peers[1]), after);
+    let (m, mi) = &rig.one;
+    let d = m.docs.iter().find(|d| d.id == *mi).unwrap();
+    let mirror: Vec<String> = pdfcraft_edit::text_lines(&d.editor.as_ref().unwrap().cos, 0).unwrap().into_iter().map(|l| l.text).collect();
+    assert_eq!(mirror, after);
+    // And redo puts peer 0's line back, still beside peer 1's.
+    rig.peers[0].s.redo(i0).unwrap();
+    assert_eq!(page_text(&rig.peers[0]), want);
+}
+
+fn all_texts(rig: &Rig) -> Vec<Vec<String>> {
+    let (m, mi) = &rig.one;
+    let d = m.docs.iter().find(|d| d.id == *mi).unwrap();
+    let mirror: Vec<String> = pdfcraft_edit::text_lines(&d.editor.as_ref().unwrap().cos, 0).unwrap().into_iter().map(|l| l.text).collect();
+    vec![page_text(&rig.peers[0]), page_text(&rig.peers[1]), mirror]
+}
+
+#[test]
+fn my_undo_of_a_line_someone_wrote_over_later_leaves_their_text() {
+    let mut rig = Rig::new(2, &text_fixture());
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line: 0, text: "ALPHA".into() }).unwrap();
+    rig.settle();
+    rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 0, text: "theirs".into() }).unwrap();
+    rig.settle();
+    rig.peers[0].s.undo(i0).unwrap();
+    let ops = rig.peers[0].s.take_sync_ops(i0);
+    assert!(line_steps(&ops).is_empty(), "the undo of a line written over hands out a line: {ops:?}");
+    rig.peers[0].client.local_edit(ops);
+    rig.settle();
+    let want: Vec<String> = ["theirs", "three four five", "beta six", "seven eight"].map(String::from).to_vec();
+    assert_eq!(all_texts(&rig), vec![want.clone(), want.clone(), want]);
+}
+
+#[test]
+fn my_undo_of_a_rewrap_leaves_a_line_someone_edited_in_another_paragraph() {
+    let mut rig = Rig::new(2, &text_fixture());
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    rig.peers[0].s.apply(i0, Edit::EditTextBlock { page: 0, block: 0, text: LONG_PARA.into(), style: Default::default() }).unwrap();
+    rig.settle();
+    let wrapped = page_text(&rig.peers[1]);
+    assert_ne!(wrapped.len(), 4, "the rewrap changes the number of lines: {wrapped:?}");
+    let at = wrapped.iter().position(|t| t == "beta six").unwrap();
+    rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: at, text: "BETA".into() }).unwrap();
+    rig.settle();
+    rig.peers[0].s.undo(i0).unwrap();
+    let ops = rig.peers[0].s.take_sync_ops(i0);
+    assert!(line_steps(&ops).iter().all(|(_, t)| t != "beta six"), "the undo hands out peer 1's old line: {ops:?}");
+    rig.peers[0].client.local_edit(ops);
+    rig.settle();
+    let want: Vec<String> = ["alpha one two", "three four five", "BETA", "seven eight"].map(String::from).to_vec();
+    assert_eq!(all_texts(&rig), vec![want.clone(), want.clone(), want]);
+}
+
+#[test]
+fn my_undo_of_a_rewrap_whose_line_someone_edited_does_not_take_their_edit_back() {
+    let mut rig = Rig::new(2, &text_fixture());
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line: 3, text: "mine".into() }).unwrap();
+    rig.settle();
+    rig.peers[0].s.apply(i0, Edit::EditTextBlock { page: 0, block: 0, text: LONG_PARA.into(), style: Default::default() }).unwrap();
+    rig.settle();
+    rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 0, text: "theirs".into() }).unwrap();
+    rig.settle();
+    // The state before the rewrap has no place for a line the rewrap made: it cannot be gone back to without
+    // taking peer 1's edit back, so it is no longer offered (nor any older one).
+    assert!(rig.peers[0].s.undo(i0).is_err(), "an undo past the rewrap would take peer 1's line back");
+    rig.settle();
+    for t in all_texts(&rig) {
+        assert_eq!(t[0], "theirs");
+        assert_eq!(t.last().unwrap(), "mine");
+    }
 }
 
 #[test]

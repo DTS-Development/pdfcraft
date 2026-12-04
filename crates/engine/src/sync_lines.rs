@@ -678,14 +678,15 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
                 st.desync.get_or_insert(format!("text step {step:?} was refused: {e}"));
                 continue;
             }
-            for s in editor.undo.iter_mut().map(|s| &mut s.1).chain(editor.redo.iter_mut().map(|s| &mut s.1)) {
-                let here = page_ids(s, &st.base_ids).iter().position(|p| *p == Some(step.page()));
-                if let Some(pg) = here
-                    && read_page(s, pg).is_some_and(|r| r.texts == tbl.texts && r.blocks == tbl.blocks && same_places(&r.pos, &tbl.pos))
-                {
-                    let _ = put(s, pg, &at);
-                }
-            }
+            // The same in the older states, on the lines they have there (see `locate`).
+            editor.put_in_states(|s| {
+                let Some(pg) = page_ids(s, &st.base_ids).iter().position(|p| *p == Some(step.page())) else { return true };
+                let Some(r) = read_page(s, pg) else { return false };
+                let Some(mut here) = at.iter().map(|k| locate(&tbl, &r, *k, *k + 1)).collect::<Option<Vec<usize>>>() else { return false };
+                here.sort_unstable();
+                here.dedup();
+                put(s, pg, &here).is_ok()
+            });
             done += 1;
             if own {
                 continue;
@@ -714,18 +715,8 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
             st.desync.get_or_insert(format!("text step {step:?} finds no such line or paragraph here"));
             continue;
         };
-        // The paragraphs the run touches, and every line of them: the new text is written over all of
-        // them, the lines outside the run as they are.
-        let span = match (tbl.blocks.iter().position(|b| b.contains(&x)), tbl.blocks.iter().position(|b| b.contains(&(y - 1)))) {
-            (Some(bi), Some(bj)) if (bi..=bj).all(|k| consecutive(&tbl.blocks[k])) => Some((bi, bj)),
-            _ => None,
-        };
         // Rows with their places are written as they say, line by line; without, as paragraphs.
         let placed = matches!(step, TextOp::Para { .. });
-        if span.is_none() && !placed && matches!(step, TextOp::Para { .. }) {
-            st.desync.get_or_insert(format!("text step {step:?} touches lines that are not in order"));
-            continue;
-        }
         // The runs the author's page has for what this step writes: written as they are, when they came.
         let given_runs: Option<Vec<Vec<WireRun>>> = match step {
             TextOp::Line { runs, .. } if !runs.is_empty() => Some(vec![runs.clone()]),
@@ -733,7 +724,8 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
             _ => None,
         };
         let blobs = &st.blobs;
-        let put = |cos: &mut pdfcraft_cos::Document, page: usize| -> Result<(), pdfcraft_edit::EditError> {
+        // Lines `x..y` of a page whose lines are `texts` in paragraphs `blocks` (the baseline's, or an older state's).
+        let put = |cos: &mut pdfcraft_cos::Document, page: usize, x: usize, y: usize, texts: &[String], blocks: &[Vec<usize>]| -> Result<(), pdfcraft_edit::EditError> {
             // The step names followed lines; the page's own count the lines of its added items too.
             let map = item_map(cos, page);
             let (rx, ry) = raw_span(&map, x, y)?;
@@ -758,15 +750,20 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
                             }
                         }
                     }
-                    let (bi, bj) = span.ok_or_else(|| pdfcraft_edit::EditError::Invalid("the lines are not in order".into()))?;
-                    let (Some(&first), Some(&last)) = (tbl.blocks[bi].first(), tbl.blocks[bj].last()) else {
+                    // The paragraphs the run touches, and every line of them: the new text is written over all of
+                    // them, the lines outside the run as they are.
+                    let (bi, bj) = match (blocks.iter().position(|b| b.contains(&x)), blocks.iter().position(|b| b.contains(&(y - 1)))) {
+                        (Some(bi), Some(bj)) if (bi..=bj).all(|k| consecutive(&blocks[k])) => (bi, bj),
+                        _ => return Err(pdfcraft_edit::EditError::Invalid("the lines are not in order".into())),
+                    };
+                    let (Some(&first), Some(&last)) = (blocks[bi].first(), blocks[bj].last()) else {
                         return Err(pdfcraft_edit::EditError::Invalid("a paragraph has no lines".into()));
                     };
                     // One row per line, each kept as it is: the width only has to be more than any row needs.
                     let style = pdfcraft_edit::BlockStyle { width: Some(14_000.0), ..Default::default() };
-                    let mut all: Vec<&str> = tbl.texts[first..x].iter().map(|t| t.as_str()).collect();
+                    let mut all: Vec<&str> = texts[first..x].iter().map(|t| t.as_str()).collect();
                     all.extend(lines.iter().map(|t| t.as_str()));
-                    all.extend(tbl.texts[y..=last].iter().map(|t| t.as_str()));
+                    all.extend(texts[y..=last].iter().map(|t| t.as_str()));
                     // The later paragraphs go first, so the numbers of the earlier ones hold.
                     for k in (bi + 1..=bj).rev() {
                         pdfcraft_edit::rewrite_block(cos, page, raw_block(&map, k)?, Some(""), &style)?;
@@ -775,19 +772,18 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
                 }
             }
         };
-        if let Err(e) = put(&mut editor.cos, page) {
+        if let Err(e) = put(&mut editor.cos, page, x, y, &tbl.texts, &tbl.blocks) {
             st.desync.get_or_insert(format!("text step {step:?} was refused: {e}"));
             continue;
         }
-        // The same in the older states, where they have the same lines.
-        for s in editor.undo.iter_mut().map(|s| &mut s.1).chain(editor.redo.iter_mut().map(|s| &mut s.1)) {
-            let here = page_ids(s, &st.base_ids).iter().position(|p| *p == Some(step.page()));
-            if let Some(pg) = here
-                && read_page(s, pg).is_some_and(|r| r.texts == tbl.texts && r.blocks == tbl.blocks && same_places(&r.pos, &tbl.pos))
-            {
-                let _ = put(s, pg);
-            }
-        }
+        // The same in the older states, on the lines they have there (see `locate`). A state without the page is older
+        // than it and has nothing to change; a state with the page but not the lines is dropped (`put_in_states`).
+        editor.put_in_states(|s| {
+            let Some(pg) = page_ids(s, &st.base_ids).iter().position(|p| *p == Some(step.page())) else { return true };
+            let Some(r) = read_page(s, pg) else { return false };
+            let Some(sx) = locate(&tbl, &r, x, y) else { return false };
+            put(s, pg, sx, sx + (y - x), &r.texts, &r.blocks).is_ok()
+        });
         done += 1;
         if own {
             continue;
@@ -954,6 +950,32 @@ fn same_contents(a: &pdfcraft_cos::Document, pa: &pdfcraft_cos::Dict, b: &pdfcra
         }
     };
     pa.get(b"Resources") == pb.get(b"Resources") && parts(a, x) == parts(b, y)
+}
+
+/// Where lines `x..y` of the baseline `tbl` are on an older state's page `r` (the first of them): the state has them
+/// in the same places, paired by text in order ([`matched`]) or, between two paired lines with as many lines between
+/// them on both sides, by their place in that run (a line written over since, by someone or by an edit undo would
+/// take back). `None` when the state has no such lines.
+fn locate(tbl: &PageLines, r: &Read, x: usize, y: usize) -> Option<usize> {
+    let mut inv = vec![None; tbl.texts.len()];
+    for (j, i) in matched(&tbl.texts, &r.texts).into_iter().enumerate() {
+        if let Some(i) = i {
+            inv[i] = Some(j);
+        }
+    }
+    let paired = inv.get(x).copied().flatten().filter(|sx| (x..y).all(|i| inv[i] == Some(sx + i - x)));
+    let sx = match paired {
+        Some(sx) => sx,
+        None => {
+            let (t0, s0) = (0..x).rev().find_map(|i| Some((i + 1, inv[i]? + 1))).unwrap_or((0, 0));
+            let (t1, s1) = (y..tbl.texts.len()).find_map(|i| Some((i, inv[i]?))).unwrap_or((tbl.texts.len(), r.texts.len()));
+            if s1 < s0 || t1 - t0 != s1 - s0 {
+                return None;
+            }
+            s0 + (x - t0)
+        }
+    };
+    (x..y).all(|i| inv[i].is_none_or(|k| k == sx + i - x) && same_place(&tbl.pos[i], &r.pos[sx + i - x])).then_some(sx)
 }
 
 /// Which line of `old` each line of `new` is, by the longest run of texts the two share in order (`None`: a line the

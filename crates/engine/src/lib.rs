@@ -520,6 +520,19 @@ impl Clone for TextBlocksCache {
 }
 
 impl Editor {
+    /// Put a change received in shared editing into every undo and redo state with `put`, which says whether the
+    /// state took it (a state with no place for it, older than what it changes, takes it as it is). Going back to a
+    /// state that did not take it would take the change back as this user's own: that state, and every one beyond
+    /// it, is no longer offered.
+    pub(crate) fn put_in_states(&mut self, mut put: impl FnMut(&mut pdfcraft_cos::Document) -> bool) {
+        for states in [&mut self.undo, &mut self.redo] {
+            // The nearest first: past the first one that does not take it, none is kept anyway.
+            if let Some(k) = (0..states.len()).rev().find(|k| !put(&mut states[*k].1)) {
+                states.drain(..=k);
+            }
+        }
+    }
+
     /// The text blocks on `page` (0-based), from the cache when the document hasn't changed.
     fn text_blocks(&self, page: usize) -> Result<Arc<Vec<pdfcraft_edit::TextBlock>>, EditError> {
         if let Ok(cache) = self.text_blocks.0.lock()

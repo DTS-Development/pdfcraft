@@ -184,6 +184,12 @@ fn pass_rank(op: &SyncOp) -> u8 {
     }
 }
 
+/// Where a page goes in `here` (another state's pages): after the nearest of the pages `before` it that `here` has, or
+/// first.
+fn place_after(before: &[Option<u64>], here: &[Option<u64>]) -> usize {
+    before.iter().rev().filter(|p| p.is_some()).find_map(|p| here.iter().position(|x| x == p)).map_or(0, |k| k + 1)
+}
+
 /// Remove the stand-in page once another page is there. Every side does the same, so the sides agree: when
 /// two people delete the last pages between them, all end with the same one blank page, and it goes as soon
 /// as a page comes (the list the steps work on never holds it).
@@ -935,9 +941,7 @@ impl Session {
                     st.desync.get_or_insert(e);
                 }
             }
-            for cos in editor.undo.iter_mut().map(|s| &mut s.1).chain(editor.redo.iter_mut().map(|s| &mut s.1)) {
-                let _ = crate::sync_items::apply(cos, &base, &st.items, &st.blobs, &items);
-            }
+            editor.put_in_states(|cos| crate::sync_items::apply(cos, &base, &st.items, &st.blobs, &items).is_ok());
         }
         // Decorations (an underline), in every state too.
         let decos: Vec<(&str, Option<&str>)> = ops
@@ -953,9 +957,7 @@ impl Session {
                     st.desync.get_or_insert(e);
                 }
             }
-            for cos in editor.undo.iter_mut().map(|s| &mut s.1).chain(editor.redo.iter_mut().map(|s| &mut s.1)) {
-                let _ = crate::sync_deco::apply(cos, &base, &decos);
-            }
+            editor.put_in_states(|cos| crate::sync_deco::apply(cos, &base, &decos).is_ok());
         }
         // The page's own pictures (moved, cropped, replaced, deleted), in every state too.
         let objs: Vec<(&str, Option<&str>)> = ops
@@ -971,9 +973,7 @@ impl Session {
                     st.desync.get_or_insert(e);
                 }
             }
-            for cos in editor.undo.iter_mut().map(|s| &mut s.1).chain(editor.redo.iter_mut().map(|s| &mut s.1)) {
-                let _ = crate::sync_objs::apply(cos, &base, &st.blobs, &mut st.obj_hashes, &objs);
-            }
+            editor.put_in_states(|cos| crate::sync_objs::apply(cos, &base, &st.blobs, &mut st.obj_hashes, &objs).is_ok());
         }
         // What the document now holds for these keys is the baseline: a value that does not round-trip
         // exactly, or a key the document has no place for, must not come back as the user's own change.
@@ -1066,11 +1066,10 @@ impl Session {
                             .map_err(|e| bad(e.to_string()))?;
                     }
                     pdfcraft_organize::delete_pages(&mut editor.cos, &[*i]).map_err(|e| bad(e.to_string()))?;
-                    for s in editor.undo.iter_mut().map(|s| &mut s.1).chain(editor.redo.iter_mut().map(|s| &mut s.1)) {
-                        if let Some(k) = page_ids(s, &st.base_ids).iter().position(|x| *x == Some(*id)) {
-                            let _ = pdfcraft_organize::delete_pages(s, &[k]);
-                        }
-                    }
+                    editor.put_in_states(|s| match page_ids(s, &st.base_ids).iter().position(|x| *x == Some(*id)) {
+                        Some(k) => pdfcraft_organize::delete_pages(s, &[k]).is_ok(),
+                        None => true,
+                    });
                 }
                 SeqOp::Mov { id, from, to } => {
                     if ids.get(*from) != Some(&Some(*id)) {
@@ -1080,21 +1079,15 @@ impl Session {
                         continue;
                     }
                     pdfcraft_organize::move_pages(&mut editor.cos, &[*from], *to).map_err(|e| bad(e.to_string()))?;
-                    // The page that stands before it now, and where the others should put it.
+                    // The pages that stand before it now: the others put it after the nearest one they have.
                     let after: Vec<Option<u64>> = page_ids(&editor.cos, &st.base_ids);
-                    let pred = to.checked_sub(1).and_then(|p| after.get(p).copied().flatten());
-                    for s in editor.undo.iter_mut().map(|s| &mut s.1).chain(editor.redo.iter_mut().map(|s| &mut s.1)) {
+                    let before = &after[..(*to).min(after.len())];
+                    editor.put_in_states(|s| {
                         let here = page_ids(s, &st.base_ids);
-                        let Some(f) = here.iter().position(|x| *x == Some(*id)) else { continue };
+                        let Some(f) = here.iter().position(|x| *x == Some(*id)) else { return true };
                         let rest: Vec<Option<u64>> = here.iter().enumerate().filter(|(i, _)| *i != f).map(|(_, x)| *x).collect();
-                        let at = match pred {
-                            None => Some(0),
-                            Some(p) => rest.iter().position(|x| *x == Some(p)).map(|k| k + 1),
-                        };
-                        if let Some(at) = at {
-                            let _ = pdfcraft_organize::move_pages(s, &[f], at);
-                        }
-                    }
+                        pdfcraft_organize::move_pages(s, &[f], place_after(before, &rest)).is_ok()
+                    });
                 }
                 SeqOp::Ins { i, id, v } => {
                     if ids.contains(&Some(*id)) {
@@ -1119,20 +1112,11 @@ impl Session {
                     };
                     put(&mut editor.cos, at)?;
                     let after: Vec<Option<u64>> = page_ids(&editor.cos, &st.base_ids);
-                    let pred = at.checked_sub(1).and_then(|p| after.get(p).copied().flatten());
-                    for s in editor.undo.iter_mut().map(|s| &mut s.1).chain(editor.redo.iter_mut().map(|s| &mut s.1)) {
+                    let before = &after[..at.min(after.len())];
+                    editor.put_in_states(|s| {
                         let here = page_ids(s, &st.base_ids);
-                        if here.contains(&Some(*id)) {
-                            continue;
-                        }
-                        let k = match pred {
-                            None => Some(0),
-                            Some(p) => here.iter().position(|x| *x == Some(p)).map(|k| k + 1),
-                        };
-                        if let Some(k) = k {
-                            let _ = put(s, k);
-                        }
-                    }
+                        here.contains(&Some(*id)) || put(s, place_after(before, &here)).is_ok()
+                    });
                 }
             }
         }
