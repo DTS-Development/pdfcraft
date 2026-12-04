@@ -923,6 +923,18 @@ fn image_menu(
     }
 }
 
+/// The paragraph editor's text field. Every paragraph opens in this one field.
+fn input_id() -> egui::Id {
+    egui::Id::new("edit-text-line-input")
+}
+
+/// Forget what the text field held before: egui keeps a field's state by id, its own undo history among it, and
+/// Ctrl+Z in a field opened a moment ago gave back the text of the paragraph edited before, which closing then
+/// wrote over this one (also over other people's text on it in shared editing).
+fn forget_field(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(input_id()));
+}
+
 /// Open `block` on `page` in the inline editor. The box's geometry and source are read from the
 /// `lines` handed in, so callers pass the document's current inventory.
 #[allow(clippy::too_many_arguments)]
@@ -939,6 +951,7 @@ fn open_editor(
     view.pending_text_open = None;
     let (Some(l), Some(b)) = (lines.get(block), boxes.get(block)) else { return };
     view.image_selection = None;
+    forget_field(ui.ctx());
     let source_lines = doc.text_lines(page);
     let text = l.editor_text.clone();
     // Screen pixels per point, from the box's width.
@@ -1386,7 +1399,7 @@ pub(crate) fn overlay(ctx: &egui::Context, view: &mut DocView, info: &DocInfo) -
                 let mut layouter =
                     |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| editor_galley(ui, &snapshot, text.as_str(), scale, wrap_width);
                 let output = egui::TextEdit::multiline(&mut ed.text)
-                    .id(egui::Id::new("edit-text-line-input"))
+                    .id(input_id())
                     .font(font.clone())
                     .margin(egui::Margin::ZERO)
                     .layouter(&mut layouter)
@@ -1544,6 +1557,45 @@ mod tests {
         small.prepare(&ctx, doc, Some(&ed), None, 8.0);
         assert_eq!(small.tag, Some(((2048.0 / page.width.max(page.height)) * 1000.0) as u64));
         ctx.end_pass().textures_delta.clear();
+    }
+
+    /// The text the editor field holds after a pass at `time`, with `events` (the field has the keyboard).
+    fn field_pass(ctx: &egui::Context, text: &mut String, time: f64, events: Vec<egui::Event>) {
+        ctx.memory_mut(|m| m.request_focus(input_id()));
+        ctx.run_ui(egui::RawInput { time: Some(time), events, ..Default::default() }, |ui| {
+            ui.add(egui::TextEdit::multiline(&mut *text).id(input_id()));
+        })
+        .textures_delta
+        .clear();
+    }
+
+    #[test]
+    fn undo_in_a_paragraph_just_opened_does_not_bring_back_the_one_edited_before() {
+        // Ctrl+Z right after opening a paragraph gave back the text of the paragraph edited before it (egui keeps
+        // the field's undo history by id); closing then wrote that over the paragraph, in shared editing over
+        // other people's text too.
+        let undo = || vec![egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND }];
+        for forget in [false, true] {
+            let ctx = egui::Context::default();
+            let mut before = "first line".to_string();
+            field_pass(&ctx, &mut before, 0.0, vec![]);
+            before.push('Q');
+            field_pass(&ctx, &mut before, 3.0, vec![]);
+            field_pass(&ctx, &mut before, 5.0, vec![]);
+            // Another paragraph opens, as `open_editor` does.
+            if forget {
+                forget_field(&ctx);
+            }
+            let mut text = "R other line".to_string();
+            field_pass(&ctx, &mut text, 5.1, vec![]);
+            field_pass(&ctx, &mut text, 5.2, undo());
+            if forget {
+                assert_eq!(text, "R other line");
+            } else {
+                // Without forgetting, the test does reach the old history.
+                assert_eq!(text, "first lineQ");
+            }
+        }
     }
 
     #[test]
