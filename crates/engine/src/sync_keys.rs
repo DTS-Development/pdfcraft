@@ -968,12 +968,13 @@ impl Session {
             let Some(name) = op.key.strip_prefix(FIELD) else { continue };
             // A delete of a field is not applied in this slice: fields go with a document rewrite.
             let Some(value) = op.value.as_ref().and_then(|v| v.as_str()).and_then(decode_field) else { continue };
-            for cos in
-                std::iter::once(&mut editor.cos).chain(editor.undo.iter_mut().map(|s| &mut s.1)).chain(editor.redo.iter_mut().map(|s| &mut s.1))
-            {
-                // A state without the field (older than it) or whose field differs in kind skips it.
-                let _ = pdfcraft_forms::set_value(cos, name, &value);
-            }
+            let _ = pdfcraft_forms::set_value(&mut editor.cos, name, &value);
+            // A state without the field (older than it) skips it; one that has it but does not take the value (a
+            // field of another kind there) is no longer gone back to, nor any older one: it would take this back.
+            editor.put_in_states(|cos| {
+                !matches!(pdfcraft_forms::set_value(cos, name, &value),
+                    Err(e) if !matches!(e, pdfcraft_forms::FormError::NoForm | pdfcraft_forms::FormError::NoSuchField(_)))
+            });
             applied += 1;
         }
         // Annotation properties go in together, so a reply finds its parent.

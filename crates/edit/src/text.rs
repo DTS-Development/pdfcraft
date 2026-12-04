@@ -2752,7 +2752,11 @@ fn rewrite_block_from(
             let end = emit.bt_op + ops.get(emit.bt_op..)?.iter().position(|op| op.op.as_slice() == b"ET")?;
             let opened = emit.bt_op.checked_sub(1).filter(|q| ops.get(*q).is_some_and(|op| op.op.as_slice() == b"q" && op.operands.is_empty()))?;
             let closed = ops.get(end + 1).is_some_and(|op| op.op.as_slice() == b"Q" && op.operands.is_empty());
-            let emptied = ops[emit.bt_op..end].iter().enumerate().all(|(i, op)| !shows(op) || drop.contains(&(emit.bt_op + i)));
+            // Marked content (a structure tree's MCID, an optional content group) or a graphics state inside keeps
+            // the old text object: dropping it would leave the structure pointing nowhere, or unpair a `Q`.
+            let emptied = ops[emit.bt_op..end].iter().enumerate().all(|(i, op)| {
+                (!shows(op) || drop.contains(&(emit.bt_op + i))) && !matches!(op.op.as_slice(), b"BDC" | b"BMC" | b"EMC" | b"q" | b"Q")
+            });
             (closed && emptied).then_some((opened, end + 1))
         })
         .flatten();

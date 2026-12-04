@@ -5217,3 +5217,16 @@ fn flattening_comments_keeps_annotations_that_are_not_comments() {
     let without_widget: Vec<&str> = all.iter().copied().filter(|s| *s != "Widget").collect();
     assert_eq!(left(&reopen(&doc)), without_widget, "flattening fields touches no annotation that isn't a widget");
 }
+
+/// A paragraph in its own `q BT … ET Q` with marked content inside (a structure tree's MCID) keeps the marker when
+/// rewritten: the whole wrapper is not replaced then.
+#[test]
+fn rewriting_a_wrapped_paragraph_keeps_its_marked_content() {
+    let mut doc = text_page("q BT /P <</MCID 0>> BDC /F1 12 Tf 20 250 Td (Tagged) Tj EMC ET Q");
+    text::replace_block(&mut doc, 0, 0, "Edited").unwrap();
+    let joined = streams(&reopen(&doc), 0).join("\n");
+    assert!(joined.contains("MCID") && joined.contains("Edited") && !joined.contains("Tagged"), "{joined}");
+    let ops = pdfcraft_content::parse(joined.as_bytes()).ops;
+    let depth = ops.iter().fold(0i32, |d, o| d + o.is("q") as i32 - o.is("Q") as i32);
+    assert_eq!(depth, 0, "q and Q stay paired: {joined}");
+}

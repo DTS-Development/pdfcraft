@@ -1136,10 +1136,21 @@ fn locate_in(tbl: &PageLines, r: &Read, inv: &[Option<usize>], x: usize, y: usiz
             if s1 < s0 || t1 - t0 != s1 - s0 {
                 return None;
             }
-            s0 + (x - t0)
+            let sx = s0 + (x - t0);
+            // Another unpaired line of the run in a paragraph with these may be where their words went (a word
+            // pushed to the next line by an edit before): the place says nothing then.
+            if mixed(&tbl.blocks, t0..t1, x..y) || mixed(&r.blocks, s0..s1, sx..sx + (y - x)) {
+                return None;
+            }
+            sx
         }
     };
     (x..y).all(|i| inv[i].is_none_or(|k| k == sx + i - x) && same_place(&tbl.pos[i], &r.pos[sx + i - x])).then_some(sx)
+}
+
+/// Whether a line of `run` outside `these` is in a paragraph (`blocks`) with one of `these`.
+fn mixed(blocks: &[Vec<usize>], run: std::ops::Range<usize>, these: std::ops::Range<usize>) -> bool {
+    blocks.iter().any(|b| b.iter().any(|i| these.contains(i)) && b.iter().any(|i| run.contains(i) && !these.contains(i)))
 }
 
 /// Which line of `old` each line of `new` is, by the longest run of texts the two share in order (`None`: a line the

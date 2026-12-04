@@ -8006,6 +8006,27 @@ fn sync_registers_follow_edits_undo_and_remote_changes_without_echo() {
     assert_eq!(s.take_sync_ops(id), vec![SyncOp::Reg(SyncReg::set("field:name", serde_json::json!("tMine")))]);
 }
 
+/// A received field value that an undo state has the field for but cannot take (read-only there): that state is
+/// no longer gone back to, as it would take the value back.
+#[test]
+fn a_received_field_value_an_undo_state_cannot_take_drops_that_state() {
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(form_fixture()), None).unwrap();
+    s.sync_keys_start(id).unwrap();
+    s.apply(id, Edit::SetFieldValue { name: "name".into(), value: FieldValue::Text("Ada".into()) }).unwrap();
+    let _ = s.take_sync_ops(id);
+    {
+        let d = s.docs.iter_mut().find(|d| d.id == id).unwrap();
+        let state = &mut d.editor.as_mut().unwrap().undo.last_mut().unwrap().1;
+        let f = pdfcraft_forms::fields(state).into_iter().find(|f| f.name == "ok").unwrap();
+        state.update_dict(f.obj, |d| d.set(b"Ff".to_vec(), pdfcraft_cos::Object::Int(1))).unwrap();
+    }
+    assert!(s.get(id).unwrap().can_undo().is_some());
+    s.sync_apply(id, &[SyncOp::Reg(SyncReg::set("field:ok", serde_json::json!("c1")))]).unwrap();
+    assert_eq!(sync_field(&mut s, id, "ok"), FieldValue::Check(true));
+    assert!(s.get(id).unwrap().can_undo().is_none(), "the state that would take their box back is dropped");
+}
+
 /// What the host does for one editor: the client state machine, the session, a place in the server's log.
 struct Peer {
     s: Session,
@@ -8969,6 +8990,28 @@ fn a_received_step_past_the_undo_budget_drops_only_the_oldest_states() {
     want[44] = "theirs".into();
     for t in all_texts(&rig) {
         assert_eq!(t, want);
+    }
+}
+
+/// A word pushed to the next line of a paragraph (as many lines as before), and someone then edits that next line:
+/// my undo does not put the word in twice (the state before has no line that is theirs, so it is not gone back to).
+#[test]
+fn my_undo_of_a_word_pushed_to_the_next_line_does_not_write_it_twice() {
+    let body = "BT /F1 12 Tf 20 250 Td (one two three four) Tj 0 -14 Td (five six) Tj ET BT /F1 12 Tf 20 150 Td (other) Tj ET";
+    let mut rig = Rig::new(2, &text_fixture_body(body));
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    rig.peers[0].s.apply(i0, Edit::EditTextBlock { page: 0, block: 0, text: "zero one two three four five six".into(), style: Default::default() }).unwrap();
+    rig.settle();
+    assert_eq!(page_text(&rig.peers[1])[..2], ["zero one two", "three four five six"]);
+    rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 1, text: "three four five six end".into() }).unwrap();
+    rig.settle();
+    if rig.peers[0].s.undo(i0).is_ok() {
+        rig.settle();
+    }
+    for t in all_texts(&rig) {
+        let words: Vec<&str> = t.iter().flat_map(|l| l.split(' ')).collect();
+        assert_eq!(words.iter().filter(|w| **w == "three").count(), 1, "{t:?}");
+        assert!(t.iter().any(|l| l.ends_with("end")), "their edit stays: {t:?}");
     }
 }
 
