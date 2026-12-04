@@ -713,12 +713,13 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
                 if reads.as_ref().is_some_and(|r| s.take_changes(&before, &changes, r)) {
                     return true;
                 }
-                if !budget.take() {
-                    return false;
-                }
                 #[cfg(test)]
                 STATE_PUTS.with(|c| c.set(c.get() + 1));
                 let Some((pg, same)) = state_page(s, &st.base_ids, step.page(), was.as_ref()) else { return true };
+                // (A state without the page has nothing to write: it costs nothing.)
+                if !budget.take() {
+                    return false;
+                }
                 if same {
                     return put(s, pg, &at).is_ok();
                 }
@@ -831,12 +832,13 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
             if reads.as_ref().is_some_and(|r| s.take_changes(&before, &changes, r)) {
                 return true;
             }
-            if !budget.take() {
-                return false;
-            }
             #[cfg(test)]
             STATE_PUTS.with(|c| c.set(c.get() + 1));
             let Some((pg, same)) = state_page(s, &st.base_ids, step.page(), was.as_ref()) else { return true };
+            // (A state without the page has nothing to write: it costs nothing.)
+            if !budget.take() {
+                return false;
+            }
             if same {
                 return put(s, pg, x, y, &tbl.texts, &tbl.blocks).is_ok();
             }

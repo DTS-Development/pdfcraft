@@ -8993,6 +8993,29 @@ fn a_received_step_past_the_undo_budget_drops_only_the_oldest_states() {
     }
 }
 
+/// A state older than the page a received step edits has nothing to write and costs none of the budget: my long
+/// history from before the page was made is all kept.
+#[test]
+fn undo_states_without_the_page_take_none_of_the_budget() {
+    let mut rig = Rig::new(2, &big_text_fixture(1, 45));
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    let n = 60;
+    for i in 0..n {
+        rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line: i % 40, text: format!("mine {i}") }).unwrap();
+    }
+    rig.peers[0].s.apply(i0, Edit::DuplicatePages { pages: vec![0], at: None }).unwrap();
+    rig.settle();
+    let _ = rig.peers[0].s.sync_take_notices(i0);
+    rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 1, line: 44, text: "theirs".into() }).unwrap();
+    rig.settle();
+    assert!(rig.peers[0].s.sync_take_notices(i0).is_empty(), "nothing dropped");
+    let mut kept = 0;
+    while rig.peers[0].s.undo(i0).is_ok() {
+        kept += 1;
+    }
+    assert_eq!(kept, n + 1);
+}
+
 /// A word pushed to the next line of a paragraph (as many lines as before), and someone then edits that next line:
 /// my undo does not put the word in twice (the state before has no line that is theirs, so it is not gone back to).
 #[test]
