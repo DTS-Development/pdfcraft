@@ -45,6 +45,7 @@ mod camera_ui;
 mod commands;
 mod comment_props;
 pub mod comments;
+pub mod remote_cursors;
 mod comments_panel;
 mod compare_ui;
 pub mod control;
@@ -441,6 +442,18 @@ pub type HostSaveFn = Box<dyn Fn(&str, &[u8], bool, bool) -> Result<(), String>>
 /// Told every frame whether any tab has unsaved work, so a host page can warn before leaving.
 pub type HostDirtyFn = Box<dyn FnMut(bool)>;
 
+/// Told the edit generation of the document with unsaved work after each pass in which it moved (web,
+/// only for a file opened with `live`). `dirty` only flips, so this is how the page sees editing go on.
+pub type HostEditedFn = Box<dyn FnMut(u64)>;
+
+/// Told where this editor is when that changes (web, only for a file opened with `cursors`): the
+/// region and pos of `collab-cursor`, or `None` when it shows no document.
+pub type HostCursorFn = Box<dyn FnMut(Option<(&str, &serde_json::Value)>)>;
+
+/// The page's latest list of other people's places (`collab-cursors`), waiting to be taken; a newer
+/// list replaces one still waiting.
+pub type CursorsInbox = std::sync::Arc<std::sync::Mutex<Option<Vec<remote_cursors::RemoteCursor>>>>;
+
 pub struct PasswordPrompt {
     pub name: String,
     pub path: Option<String>,
@@ -668,6 +681,21 @@ pub struct PdfCraftApp {
     host_fresh: Option<Option<RightPanel>>,
     /// Reports unsaved work to the embedding page (web, see [`HostDirtyFn`]).
     pub host_dirty: Option<HostDirtyFn>,
+    /// Reports that editing goes on to the embedding page (web, see [`HostEditedFn`]).
+    pub host_edited: Option<HostEditedFn>,
+    /// The file now shown was opened with `live`; the last generation reported for it.
+    host_live: bool,
+    host_edited_last: Option<(DocId, u64)>,
+    /// Where the other people of a shared document are, as the page sends them (web, see [`CursorsInbox`]).
+    pub cursors_inbox: CursorsInbox,
+    /// Reports this editor's place to the embedding page (web, see [`HostCursorFn`]).
+    pub host_cursor: Option<HostCursorFn>,
+    /// The file now shown was opened with `cursors`: places go out and the others' are drawn.
+    host_cursors: bool,
+    /// The place last reported (`None` = nothing yet; `Some(None)` = reported as none).
+    host_cursor_last: Option<Option<remote_cursors::Place>>,
+    /// The others' places now drawn (shared with every tab's view).
+    remote_cursors: std::sync::Arc<Vec<remote_cursors::RemoteCursor>>,
     /// The embedding page's requests for the document's bytes, and where to answer (web, see [`BytesRequest`]).
     pub bytes_inbox: BytesInbox,
     pub host_bytes: Option<HostBytesFn>,
@@ -1077,6 +1105,14 @@ impl PdfCraftApp {
             stored_author: None,
             host_fresh: None,
             host_dirty: None,
+            host_edited: None,
+            host_live: false,
+            host_edited_last: None,
+            cursors_inbox: Default::default(),
+            host_cursor: None,
+            host_cursors: false,
+            host_cursor_last: None,
+            remote_cursors: Default::default(),
             bytes_inbox: Default::default(),
             host_bytes: None,
             stamp_inbox: Default::default(),
@@ -3344,9 +3380,15 @@ impl eframe::App for PdfCraftApp {
             while let Some((name, bytes)) = queue.next() {
                 let mut shares = false;
                 let mut replace = false;
+                let mut live = false;
+                let mut keep_view = false;
+                let mut cursors = false;
                 if let Some(ownership) = rules.pop_front() {
                     shares = ownership.annot_sync;
                     replace = ownership.replace;
+                    live = ownership.live;
+                    keep_view = ownership.keep_view;
+                    cursors = ownership.cursors;
                     self.session.set_open_ownership(ownership);
                 } else if self.host_lock {
                     self.session.set_open_ownership(host_lock::viewer_ownership());
@@ -3355,6 +3397,8 @@ impl eframe::App for PdfCraftApp {
                     self.session.set_open_ownership(Default::default());
                 }
                 // `replace`: the open documents go without asking and the new one is shown.
+                // `keepView` (the web layer sets `replace` with it): what the shown document was showing goes to the new one.
+                let kept = (replace && keep_view).then(|| self.active.and_then(|i| self.views.get(i)).map(canvas::KeptView::capture)).flatten();
                 if replace {
                     for i in (0..self.views.len()).rev() {
                         self.close_tab(i);
@@ -3363,6 +3407,20 @@ impl eframe::App for PdfCraftApp {
                 let activate = replace || !self.startup_superseded;
                 self.expect_opened();
                 let opened = self.open_bytes_with_focus(&name, None, bytes, activate);
+                if opened.is_ok()
+                    && let Some(kept) = kept
+                    && let Some(view) = self.active.and_then(|i| self.views.get_mut(i))
+                {
+                    let pages = self.session.get(view.id).map_or(0, |d| d.info.pages.len());
+                    kept.restore(view, pages);
+                }
+                // The page hears `edited` for this file only when it asked (a file opened later without `live` stops it).
+                self.host_live = live;
+                self.host_edited_last = None;
+                // A new file starts its own places: the list of the last one is dropped (the page sends a new one) and ours is told afresh.
+                self.host_cursors = cursors;
+                self.host_cursor_last = None;
+                self.remote_cursors = Default::default();
                 if shares {
                     self.annot_open_finished(opened.is_ok());
                 }
@@ -3431,6 +3489,20 @@ impl eframe::App for PdfCraftApp {
                 report(dirty);
             }
         }
+        if self.host_live
+            && let Some(i) = self.first_dirty()
+            && let Some(view) = self.views.get(i)
+            && let Some(doc) = self.session.get(view.id)
+        {
+            let seen = (view.id, doc.edit_generation());
+            if self.host_edited_last != Some(seen) {
+                self.host_edited_last = Some(seen);
+                if let Some(report) = self.host_edited.as_mut() {
+                    report(seen.1);
+                }
+            }
+        }
+        self.host_cursors_tick();
         self.poll_updates();
         self.poll_print();
         // Shortcuts deferred last frame: the text field has taken that frame's typing since.
