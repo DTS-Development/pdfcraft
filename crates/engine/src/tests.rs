@@ -11185,5 +11185,27 @@ fn my_undo_of_a_paragraph_someone_wrote_into_later_tells_that_nothing_was_undone
     rig.settle();
     assert!(!rig.broken, "{}", rig.why);
     assert_eq!(page_text(&rig.peers[0]), vec!["alpha one two", "three four five", "BETA six", "seven eight"]);
-    assert_eq!(page_text(&rig.peers[1]), page_text(&rig.peers[0]));
+    assert_eq!(page_look(&rig.peers[1]), page_look(&rig.peers[0]));
+}
+
+/// The same, on a page where the line before the paragraph is written twice: which of the two it is would be a guess,
+/// so the undo state is not written over by guessing; it is dropped (and told), as when its lines are not found. Both
+/// sides still end the same.
+#[test]
+fn a_paragraph_between_lines_written_twice_is_not_guessed_in_my_undo_states() {
+    let page = text_fixture_body(
+        "BT /F1 12 Tf 20 250 Td (alpha one two) Tj 0 -14 Td (three four five) Tj ET BT /F1 12 Tf 20 150 Td (beta six) Tj 0 -14 Td (seven eight) Tj ET \
+         BT /F1 12 Tf 20 80 Td (three four five) Tj ET",
+    );
+    let mut rig = Rig::new(2, &page);
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    let _ = rig.peers[0].s.sync_take_notices(i0);
+    rig.peers[0].s.apply(i0, Edit::EditTextBlock { page: 0, block: 1, text: "beta six seven eight nine".into(), style: Default::default() }).unwrap();
+    rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 2, text: "BETA six".into() }).unwrap();
+    rig.settle();
+    assert!(!rig.broken, "{}", rig.why);
+    assert_eq!(page_look(&rig.peers[0]), page_look(&rig.peers[1]));
+    assert_eq!(page_text(&rig.peers[0]), vec!["alpha one two", "three four five", "BETA six", "seven eight", "three four five"]);
+    assert_eq!(rig.peers[0].s.sync_take_notices(i0), [crate::UNDO_DROPPED]);
+    assert!(matches!(rig.peers[0].s.undo(i0), Err(EditError::NothingToUndo)));
 }

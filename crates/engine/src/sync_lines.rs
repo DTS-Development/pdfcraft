@@ -1183,15 +1183,21 @@ fn locate_in(tbl: &PageLines, r: &Read, inv: &[Option<usize>], x: usize, y: usiz
 
 /// The lines of an older state's page `r` that stand where lines `x..y` of the baseline `tbl` do: those between the
 /// nearest lines before and after the run that both have, paired by text ([`matched`]), when no other line lies between
-/// them and the lines of the run the state also has are among them. `None` when the state has no such lines.
+/// them and the lines of the run the state also has are among them. `None` when the state has no such lines, or when
+/// a neighbour's text is on either page more than once (which line it is would be a guess: writing over someone's
+/// lines by mistake is worse than losing the step).
 fn between(tbl: &PageLines, r: &Read, x: usize, y: usize) -> Option<(usize, usize)> {
     let inv = paired(tbl, r);
+    let once = |i: usize| {
+        let t = &tbl.texts[i];
+        tbl.texts.iter().filter(|u| *u == t).count() == 1 && r.texts.iter().filter(|u| *u == t).count() == 1
+    };
     // The neighbours: the lines right before and right after the run, or the page's ends.
     let s0 = match x.checked_sub(1) {
         None => 0,
-        Some(i) => inv[i]? + 1,
+        Some(i) => once(i).then_some(inv[i]? + 1)?,
     };
-    let s1 = if y == tbl.texts.len() { r.texts.len() } else { inv[y]? };
+    let s1 = if y == tbl.texts.len() { r.texts.len() } else { once(y).then_some(inv[y]?)? };
     (s0 < s1 && (x..y).all(|i| inv[i].is_none_or(|k| (s0..s1).contains(&k)))).then_some((s0, s1))
 }
 
