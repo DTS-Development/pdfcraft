@@ -431,16 +431,17 @@ pub(crate) fn tell_before_step(doc: &mut Document) {
     }
 }
 
-/// After an undo or redo step of page content (`content`): whether it hands the others nothing (see
-/// [`UNDO_NOTHING`]). A rewrite is told otherwise, and comments and form values go by their own channel: those
-/// are not judged.
-pub(crate) fn note_step(doc: &mut Document, content: bool) {
+/// After an undo or redo step of page content that other people's changes came into since it was put on its list
+/// (`judged`): whether it hands the others nothing (see [`UNDO_NOTHING`]). A step nothing came into is not judged: what
+/// hands out nothing there is this side's own (an edit that changed nothing, or one not told as steps), not someone
+/// else's. A rewrite is told otherwise, and comments and form values go by their own channel: those are not judged.
+pub(crate) fn note_step(doc: &mut Document, judged: bool) {
     if doc.keysync.is_none() {
         return;
     }
     let told = Session::diff_sync(doc);
     if let Some(st) = doc.keysync.as_mut() {
-        st.empty_step = content && told.is_empty() && st.rewrite.is_none() && !st.rewriting;
+        st.empty_step = judged && told.is_empty() && st.rewrite.is_none() && !st.rewriting;
         st.stash.extend(told);
     }
 }
@@ -935,6 +936,16 @@ impl Session {
             }
         }
         let done = done?;
+        // Other people's changes came into the undo and redo states (an undo of a step they changed since may then
+        // change nothing: see `note_step`).
+        if done > 0
+            && !own
+            && let Some(editor) = self.doc_mut(id)?.editor.as_mut()
+        {
+            for step in editor.undo.iter_mut().chain(editor.redo.iter_mut()) {
+                step.4 = true;
+            }
+        }
         // A step that did not fit was skipped and the rest applied; the host is told to open the room's saved
         // copy again, so that no one is left with a document that differs from the others.
         match self.doc_mut(id)?.keysync.as_mut().and_then(|st| st.desync.take()) {

@@ -413,8 +413,9 @@ fn scope_of(edit: &Edit) -> Scope {
     }
 }
 
-/// One undo/redo step: its label, the document state, its passwords, and what it changed.
-type Snapshot = (Label, pdfcraft_cos::Document, Keys, Scope);
+/// One undo/redo step: its label, the document state, its passwords, what it changed, and whether other people's
+/// changes came into the state since the step was put on its list (shared editing, see [`sync_keys::note_step`]).
+type Snapshot = (Label, pdfcraft_cos::Document, Keys, Scope, bool);
 
 /// Editing state of a document (absent when the document cannot be edited yet, e.g. encrypted).
 #[derive(Clone)]
@@ -4346,7 +4347,7 @@ impl Session {
         let keys = keys_after(&edit).unwrap_or_else(|| editor.keys.clone());
         let previous_keys = std::mem::replace(&mut editor.keys, keys);
         let scope = scope_of(&edit);
-        editor.undo.push((label, previous, previous_keys, scope));
+        editor.undo.push((label, previous, previous_keys, scope, false));
         if editor.undo.len() > MAX_UNDO {
             editor.undo.remove(0);
         }
@@ -4357,7 +4358,7 @@ impl Session {
         if let Err(e) = refreshed {
             // Roll back: the edit produced something we cannot display.
             if let Some(ed) = doc.editor.as_mut()
-                && let Some((_, prev, keys, _)) = ed.undo.pop()
+                && let Some((_, prev, keys, ..)) = ed.undo.pop()
             {
                 ed.cos = prev;
                 ed.keys = keys;
@@ -4394,7 +4395,7 @@ impl Session {
             st.rewrite.get_or_insert_with(|| format!("{label_text} rewrote the document"));
             st.rewrite_labels.insert(label_text);
             if let Some(editor) = doc.editor.as_ref()
-                && let Some((_, before, _, _)) = editor.undo.last()
+                && let Some((_, before, ..)) = editor.undo.last()
             {
                 sync_lines::carry_over(st, before, &editor.cos);
             }
@@ -4432,25 +4433,27 @@ impl Session {
         Self::check_history_step(doc, true)?;
         let step = doc.editor.as_ref().and_then(|e| e.undo.last()).map(|(l, ..)| l.clone());
         sync_keys::check_hold(doc, sync_keys::step_rewrites(doc, step.as_ref()))?;
+        // Before `tell_before_step`: with no step to take, what changed before stays where `take_sync_ops` finds it.
         if doc.editor.as_ref().is_none_or(|e| e.undo.is_empty()) {
             return Err(EditError::NothingToUndo);
         }
         sync_keys::tell_before_step(doc);
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToUndo)?;
-        let (label, prev, keys, scope) = editor.undo.pop().ok_or(EditError::NothingToUndo)?;
+        let (label, prev, keys, scope, others) = editor.undo.pop().ok_or(EditError::NothingToUndo)?;
         let current = std::mem::replace(&mut editor.cos, prev);
         let current_keys = std::mem::replace(&mut editor.keys, keys);
-        editor.redo.push((label.clone(), current, current_keys, scope));
+        // The state left took in whatever came into the one taken since the step: it goes over with the same mark.
+        editor.redo.push((label.clone(), current, current_keys, scope, others));
         Self::adopt_keys(doc);
         Self::refresh_scoped(doc, scope).inspect_err(|_| Self::show_released(doc))?;
         // A document that shares its annotations has no unsaved annotation work to come back to.
         if doc.sync.is_none() {
             Self::sync_dirty(doc);
         }
-        let before = doc.keysync.as_ref().and(doc.editor.as_ref()).and_then(|e| e.redo.last()).map(|(_, c, _, _)| c.clone());
+        let before = doc.keysync.as_ref().and(doc.editor.as_ref()).and_then(|e| e.redo.last()).map(|(_, c, ..)| c.clone());
         sync_keys::note_history_rewrite(doc, &label, before.as_ref());
         doc.generation += 1;
-        sync_keys::note_step(doc, scope == Scope::Content);
+        sync_keys::note_step(doc, scope == Scope::Content && others);
         Ok(label)
     }
 
@@ -4463,25 +4466,27 @@ impl Session {
         Self::check_history_step(doc, false)?;
         let step = doc.editor.as_ref().and_then(|e| e.redo.last()).map(|(l, ..)| l.clone());
         sync_keys::check_hold(doc, sync_keys::step_rewrites(doc, step.as_ref()))?;
+        // Before `tell_before_step`: with no step to take, what changed before stays where `take_sync_ops` finds it.
         if doc.editor.as_ref().is_none_or(|e| e.redo.is_empty()) {
             return Err(EditError::NothingToRedo);
         }
         sync_keys::tell_before_step(doc);
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToRedo)?;
-        let (label, next, keys, scope) = editor.redo.pop().ok_or(EditError::NothingToRedo)?;
+        let (label, next, keys, scope, others) = editor.redo.pop().ok_or(EditError::NothingToRedo)?;
         let current = std::mem::replace(&mut editor.cos, next);
         let current_keys = std::mem::replace(&mut editor.keys, keys);
-        editor.undo.push((label.clone(), current, current_keys, scope));
+        // The state left took in whatever came into the one taken since the step: it goes over with the same mark.
+        editor.undo.push((label.clone(), current, current_keys, scope, others));
         Self::adopt_keys(doc);
         Self::refresh_scoped(doc, scope).inspect_err(|_| Self::show_released(doc))?;
         // A document that shares its annotations has no unsaved annotation work to come back to.
         if doc.sync.is_none() {
             Self::sync_dirty(doc);
         }
-        let before = doc.keysync.as_ref().and(doc.editor.as_ref()).and_then(|e| e.undo.last()).map(|(_, c, _, _)| c.clone());
+        let before = doc.keysync.as_ref().and(doc.editor.as_ref()).and_then(|e| e.undo.last()).map(|(_, c, ..)| c.clone());
         sync_keys::note_history_rewrite(doc, &label, before.as_ref());
         doc.generation += 1;
-        sync_keys::note_step(doc, scope == Scope::Content);
+        sync_keys::note_step(doc, scope == Scope::Content && others);
         Ok(label)
     }
 
@@ -4870,7 +4875,7 @@ impl Session {
         reopen_as_owner(&editor.cos, &mut editor.keys);
         // Other states with the same restricted access are unlocked too; states opened with
         // other passwords (protection changed and saved since) stay as they are.
-        for (_, cos, keys, _) in editor.undo.iter_mut().chain(editor.redo.iter_mut()) {
+        for (_, cos, keys, ..) in editor.undo.iter_mut().chain(editor.redo.iter_mut()) {
             if cos.permissions().is_some_and(|p| !p.owner) && cos.unlock(password).is_ok() {
                 reopen_as_owner(cos, keys);
             }

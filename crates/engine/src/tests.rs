@@ -10936,6 +10936,47 @@ fn a_whole_document_edit_that_takes_annotations_away_deletes_them_in_the_databas
     assert!(gone.upserts.is_empty());
 }
 
+/// Alone in a room nothing comes into the undo and redo steps: an undo or redo that hands the others nothing is this
+/// side's own (an edit that changed nothing, a move not told as steps), and is not told that someone else had
+/// changed it.
+#[test]
+fn undo_alone_in_a_room_is_never_told_that_someone_else_changed_it() {
+    let moved = {
+        let mut s = Session::new();
+        let id = s.open("p.pdf", None, Arc::new(text_fixture()), None).unwrap();
+        let objects = s.get(id).unwrap().editable_objects(0).unwrap().iter().map(|o| o.target).collect();
+        Edit::MoveObjects { page: 0, objects, offset: [10.0, -5.0] }
+    };
+    let edits = [
+        ("line", Edit::EditTextLine { page: 0, line: 0, text: "ALPHA".into() }),
+        ("same line", Edit::EditTextLine { page: 0, line: 0, text: "alpha one two".into() }),
+        ("paragraph", Edit::EditTextBlock { page: 0, block: 0, text: LONG_PARA.into(), style: Default::default() }),
+        ("added text", Edit::AddText { page: 0, text: AddedText { rect: [40.0, 40.0, 140.0, 60.0], text: "Note".into(), ..Default::default() } }),
+        ("moved objects", moved),
+        (
+            "background",
+            Edit::AddBackground {
+                pages: vec![0],
+                settings: Background { color: [1.0, 0.9, 0.9], opacity: 1.0, ..Background::default() },
+                replace: false,
+                file: None,
+            },
+        ),
+    ];
+    for (what, edit) in edits {
+        let mut s = Session::new().with_clock(|| 1_700_000_000);
+        let id = s.open("p.pdf", None, Arc::new(text_fixture()), None).unwrap();
+        s.sync_keys_start_at(id, FIRST_LEASED_ID).unwrap();
+        s.apply(id, edit).unwrap();
+        let _ = s.take_sync_ops(id);
+        s.undo(id).unwrap();
+        assert!(!s.sync_take_empty_step(id), "{what}: undo");
+        let _ = s.take_sync_ops(id);
+        s.redo(id).unwrap();
+        assert!(!s.sync_take_empty_step(id), "{what}: redo");
+    }
+}
+
 #[test]
 fn my_undo_of_a_line_someone_wrote_over_later_tells_that_nothing_was_undone() {
     // Two windows: b adds at the end of a line, a then writes the same line (the whole line, b's text with it),
@@ -10954,6 +10995,12 @@ fn my_undo_of_a_line_someone_wrote_over_later_tells_that_nothing_was_undone() {
     assert!(ops.is_empty(), "{ops:?}");
     assert_eq!(all_texts(&rig), want);
     assert!(matches!(rig.peers[1].s.undo(i1), Err(EditError::NothingToUndo)));
+    // Its redo changes nothing either: told so too, and nothing goes out.
+    rig.peers[1].s.redo(i1).unwrap();
+    assert!(rig.peers[1].s.sync_take_empty_step(i1), "the redo");
+    let ops = rig.peers[1].s.take_sync_ops(i1);
+    assert!(ops.is_empty(), "{ops:?}");
+    assert_eq!(all_texts(&rig), want);
     // An undo that does take something back is not told so, and still hands out its line.
     rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 2, text: "BETA".into() }).unwrap();
     rig.settle();
