@@ -102,7 +102,7 @@ pub fn page(doc: &Document, index: usize) -> Option<Page> {
         }
         WALKS.with(|w| w.set(w.get() + 1));
         let mut walk = PageTree::new(doc);
-        let mut walked = Walked { root: doc.root(), source: doc.source_identity(), nodes: Vec::new(), leaves: Vec::new() };
+        let mut walked = Walked { root: doc.root(), source: doc.source_identity(), nodes: Vec::new(), leaves: Vec::new(), at: Default::default(), edited: Vec::new() };
         // The catalog too: it names the tree.
         if let Some(r) = doc.root() {
             walked.note(doc, r, &doc.get(r));
@@ -181,9 +181,30 @@ struct Walked {
     /// Each object the walk went through but the leaves, with the changed object when it was changed.
     nodes: Vec<(ObjRef, Option<std::sync::Arc<Object>>)>,
     leaves: Vec<(ObjRef, Inherited)>,
+    /// Where each leaf's object is in `leaves`.
+    at: std::collections::HashMap<u32, usize>,
+    /// The leaves that were changed when the tree was walked (in order): what the file has for them is not known to
+    /// be a page.
+    edited: Vec<usize>,
 }
 
 impl Walked {
+    /// Whether the leaves before `index` are all pages still. One not changed when the tree was walked nor now is the
+    /// page it was (the file's object, read the same); the others are read. Those are found from the changed objects
+    /// when they are fewer than the leaves before (a lookup of a page far into a long document, many times while a
+    /// run of writes is put in), else from the leaves.
+    fn pages_before(&self, doc: &Document, index: usize) -> bool {
+        let is_page = |k: usize| doc.get(self.leaves[k].0).as_dict().is_some_and(|d| !is_pages(d));
+        let walked = self.edited.iter().take_while(|k| **k < index).all(|k| is_page(*k));
+        let edited = doc.edited_numbers();
+        walked
+            && if edited.len() < index {
+                edited.filter_map(|n| self.at.get(&n).copied()).filter(|k| *k < index).all(is_page)
+            } else {
+                self.leaves[..index].iter().enumerate().all(|(k, (r, _))| !doc.is_edited(r.num) || is_page(k))
+            }
+    }
+
     fn note(&mut self, doc: &Document, r: ObjRef, obj: &std::sync::Arc<Object>) {
         self.nodes.push((r, doc.is_edited(r.num).then(|| obj.clone())));
     }
@@ -198,11 +219,10 @@ impl Walked {
     }
 
     /// Leaf `index` as it is now (`Some(None)`: no such page). `None` when it or a leaf before it is no longer a
-    /// page (the pages after it would come earlier: the tree is walked anew). A leaf not changed is the page it was.
+    /// page (the pages after it would come earlier: the tree is walked anew).
     fn page(&self, doc: &Document, index: usize) -> Option<Option<Page>> {
         let Some((node, inherited)) = self.leaves.get(index) else { return Some(None) };
-        let is_page = |r: &ObjRef| doc.get(*r).as_dict().is_some_and(|d| !is_pages(d));
-        if !self.leaves[..index].iter().all(|(r, _)| !doc.is_edited(r.num) || is_page(r)) {
+        if !self.pages_before(doc, index) {
             return None;
         }
         let obj = doc.get(*node);
@@ -302,6 +322,10 @@ impl Iterator for PageTree<'_> {
             if !is_pages(d) {
                 // What the ancestors give: the leaf's own entries are read with the leaf, as it is at each lookup.
                 if let Some(w) = self.walked.as_mut() {
+                    if self.doc.is_edited(node.num) {
+                        w.edited.push(w.leaves.len());
+                    }
+                    w.at.insert(node.num, w.leaves.len());
                     w.leaves.push((node, parent.inherited.clone()));
                 }
                 return Some(leaf(node, d, &parent.inherited));
@@ -450,6 +474,37 @@ mod tests {
             assert_eq!(page(&d, n - 2), pages(&d).pop());
             assert_eq!(page(&d, n - 1), None);
         }
+    }
+
+    /// A tree walked in a copy where a leaf was changed into a page, used for the file it came from (where that leaf
+    /// is no page): the pages after it are not taken one place too late.
+    #[test]
+    fn a_leaf_changed_when_the_tree_was_walked_is_read_in_the_file_it_came_from() {
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let objs = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>", "42", "<< /Type /Page /Parent 2 0 R >>"];
+        let mut offs = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offs.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+        }
+        let x = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for o in offs {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+        let file = Document::open(Arc::new(out)).unwrap();
+        let mut copy = file.clone();
+        let made = ObjRef { num: 3, generation: 0 };
+        copy.set(made, Object::Dict({
+            let mut p = Dict::new();
+            p.set(b"Type".to_vec(), Object::Name(b"Page".to_vec()));
+            p
+        }));
+        let _on = PageCache::on();
+        assert_eq!(page(&copy, 1).map(|p| p.obj.num), Some(4));
+        assert_eq!(page(&file, 1), None);
+        assert_eq!(page(&file, 0).map(|p| p.obj.num), Some(4));
     }
 
     #[test]

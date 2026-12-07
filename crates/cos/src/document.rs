@@ -985,6 +985,11 @@ impl Document {
         self.overlay.contains_key(&num)
     }
 
+    /// The numbers of the objects with an unsaved edit, in order ([`Self::modified_objects`] without a copy).
+    pub fn edited_numbers(&self) -> impl ExactSizeIterator<Item = u32> + '_ {
+        self.overlay.keys().copied()
+    }
+
     pub fn root(&self) -> Option<ObjRef> {
         self.trailer.reference(b"Root")
     }
