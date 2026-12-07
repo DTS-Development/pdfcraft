@@ -11102,7 +11102,7 @@ fn select_mode_edits_reach_the_other_editor_and_so_do_their_undos() {
 /// A move of text lines while someone else writes on the page: both sides end the same with every line's text kept.
 /// When the other writes in another paragraph, the mover's undo, made after that came in, takes the move back (it is
 /// not told that nothing was undone). A write in the moved paragraph itself meets the move as a line edit meets a
-/// paragraph write: the later one wins that paragraph, and the move's undo state goes as that write's does.
+/// paragraph write: the later one wins that paragraph, and the undo takes back what is left of the move.
 #[test]
 fn a_move_of_text_lines_amid_someone_elses_writing_converges_and_its_undo_is_a_real_step() {
     for same_paragraph in [false, true] {
@@ -11126,10 +11126,22 @@ fn a_move_of_text_lines_amid_someone_elses_writing_converges_and_its_undo_is_a_r
         if same_paragraph {
             // The line edit is later and wins the second paragraph: it stays where the other had it.
             let place = |l: &String| l.rsplit('|').next().unwrap().split(',').take(2).collect::<String>();
-            assert_eq!(page_look(&rig.peers[0])[2..].iter().map(place).collect::<Vec<_>>(), before[2..].iter().map(place).collect::<Vec<_>>());
-            // The undo state cannot take that write (its lines are not where the baseline has them) and goes, as it does
-            // after any paragraph write someone wrote into meanwhile.
-            assert!(matches!(rig.peers[0].s.undo(i0), Err(EditError::NothingToUndo)));
+            let places = |v: &[String]| v.iter().map(place).collect::<Vec<_>>();
+            assert_eq!(places(&page_look(&rig.peers[0])[2..]), places(&before[2..]));
+            // The undo takes back what is left of the move (the first paragraph), and the redo puts only that back.
+            let moved = page_look(&rig.peers[0]);
+            rig.peers[0].s.undo(i0).unwrap();
+            assert!(!rig.peers[0].s.sync_take_empty_step(i0), "the first paragraph is taken back");
+            rig.settle();
+            assert!(!rig.broken, "{}", rig.why);
+            assert_eq!(page_look(&rig.peers[0]), page_look(&rig.peers[1]));
+            assert_eq!(page_look(&rig.peers[0])[..2], before[..2]);
+            assert_eq!(page_look(&rig.peers[0])[2..], moved[2..]);
+            rig.peers[0].s.redo(i0).unwrap();
+            assert!(!rig.peers[0].s.sync_take_empty_step(i0));
+            rig.settle();
+            assert_eq!(page_look(&rig.peers[0]), page_look(&rig.peers[1]));
+            assert_eq!(page_look(&rig.peers[0]), moved);
             continue;
         }
         rig.peers[0].s.undo(i0).unwrap();
@@ -11141,3 +11153,37 @@ fn a_move_of_text_lines_amid_someone_elses_writing_converges_and_its_undo_is_a_r
     }
 }
 
+
+/// A paragraph I wrote that someone then wrote a line of: my undo keeps its step (it is not dropped) and, nothing of
+/// mine being left there, is told that nothing was undone, as is its redo. An older step of mine elsewhere on the
+/// page still undoes.
+#[test]
+fn my_undo_of_a_paragraph_someone_wrote_into_later_tells_that_nothing_was_undone() {
+    let mut rig = Rig::new(2, &text_fixture());
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line: 0, text: "ALPHA one two".into() }).unwrap();
+    rig.settle();
+    rig.peers[0].s.apply(i0, Edit::EditTextBlock { page: 0, block: 1, text: "beta six seven eight nine".into(), style: Default::default() }).unwrap();
+    rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 2, text: "BETA six".into() }).unwrap();
+    rig.settle();
+    assert!(!rig.broken, "{}", rig.why);
+    let want = all_texts(&rig);
+    assert_eq!(page_text(&rig.peers[0]), vec!["ALPHA one two", "three four five", "BETA six", "seven eight"]);
+    assert!(rig.peers[0].s.sync_take_notices(i0).is_empty(), "no step was dropped");
+    rig.peers[0].s.undo(i0).unwrap();
+    assert!(rig.peers[0].s.sync_take_empty_step(i0), "the undo");
+    assert!(rig.peers[0].s.take_sync_ops(i0).is_empty());
+    assert_eq!(all_texts(&rig), want);
+    rig.peers[0].s.redo(i0).unwrap();
+    assert!(rig.peers[0].s.sync_take_empty_step(i0), "the redo");
+    assert!(rig.peers[0].s.take_sync_ops(i0).is_empty());
+    assert_eq!(all_texts(&rig), want);
+    // The older step: the first line comes back.
+    rig.peers[0].s.undo(i0).unwrap();
+    rig.peers[0].s.undo(i0).unwrap();
+    assert!(!rig.peers[0].s.sync_take_empty_step(i0));
+    rig.settle();
+    assert!(!rig.broken, "{}", rig.why);
+    assert_eq!(page_text(&rig.peers[0]), vec!["alpha one two", "three four five", "BETA six", "seven eight"]);
+    assert_eq!(page_text(&rig.peers[1]), page_text(&rig.peers[0]));
+}

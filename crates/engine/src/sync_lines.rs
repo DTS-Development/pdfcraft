@@ -776,6 +776,8 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
             TextOp::Para { runs, lines, .. } if !runs.is_empty() && runs.len() == lines.len() => Some(runs.clone()),
             _ => None,
         };
+        // (Rows put where the author has them, whatever lines they go over.)
+        let placed_rows = given_runs.is_some() || matches!(step, TextOp::Para { at, lines, .. } if at.len() == lines.len());
         let blobs = &st.blobs;
         // Lines `x..y` of a page whose lines are `texts` in paragraphs `blocks` (the baseline's, or an older state's).
         let put = |cos: &mut pdfcraft_cos::Document, page: usize, x: usize, y: usize, texts: &[String], blocks: &[Vec<usize>]| -> Result<(), pdfcraft_edit::EditError> {
@@ -853,8 +855,12 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
                 return put(s, pg, x, y, &tbl.texts, &tbl.blocks).is_ok();
             }
             let Some(r) = read_page(s, pg) else { return false };
-            let Some(sx) = locate(&tbl, &r, x, y) else { return false };
-            put(s, pg, sx, sx + (y - x), &r.texts, &r.blocks).is_ok()
+            // A write whose rows say where they go can also go over the state's lines between the same neighbours
+            // (the state has them elsewhere or worded otherwise: an edit of the person's that this write meets).
+            // Undo then takes back only what is left of that edit.
+            let span = locate(&tbl, &r, x, y).map(|sx| (sx, sx + (y - x))).or_else(|| if placed_rows { between(&tbl, &r, x, y) } else { None });
+            let Some((sx, sy)) = span else { return false };
+            put(s, pg, sx, sy, &r.texts, &r.blocks).is_ok()
         });
         done += 1;
         if own {
@@ -1173,6 +1179,20 @@ fn locate_in(tbl: &PageLines, r: &Read, inv: &[Option<usize>], x: usize, y: usiz
         }
     };
     (x..y).all(|i| inv[i].is_none_or(|k| k == sx + i - x) && same_place(&tbl.pos[i], &r.pos[sx + i - x])).then_some(sx)
+}
+
+/// The lines of an older state's page `r` that stand where lines `x..y` of the baseline `tbl` do: those between the
+/// nearest lines before and after the run that both have, paired by text ([`matched`]), when no other line lies between
+/// them and the lines of the run the state also has are among them. `None` when the state has no such lines.
+fn between(tbl: &PageLines, r: &Read, x: usize, y: usize) -> Option<(usize, usize)> {
+    let inv = paired(tbl, r);
+    // The neighbours: the lines right before and right after the run, or the page's ends.
+    let s0 = match x.checked_sub(1) {
+        None => 0,
+        Some(i) => inv[i]? + 1,
+    };
+    let s1 = if y == tbl.texts.len() { r.texts.len() } else { inv[y]? };
+    (s0 < s1 && (x..y).all(|i| inv[i].is_none_or(|k| (s0..s1).contains(&k)))).then_some((s0, s1))
 }
 
 /// Whether a line of `run` outside `these` is in a paragraph (`blocks`) with one of `these`.
