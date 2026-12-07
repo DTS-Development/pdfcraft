@@ -2442,6 +2442,7 @@ animation effects	Off	Kapalı
 	Someone else changed the whole document first: your change to the whole document was cancelled.	Başka biri belgenin tamamını önce değiştirdi: belgenin tamamına yaptığınız değişiklik iptal edildi.
 	Some older undo steps were removed while editing together.	Birlikte düzenleme nedeniyle bazı eski geri alma adımları kaldırıldı.
 	Not undone: someone else has already changed that edit.	Geri alınmadı: başka biri bu düzenlemeyi zaten değiştirdi.
+	Not redone: someone else has already changed that edit.	Yinelenmedi: başka biri bu düzenlemeyi zaten değiştirdi.
 	The change to the whole document was not taken: {why}.	Belgenin tamamındaki değişiklik alınmadı: {why}.
 	Some of your changes the server had not confirmed could not be kept.	Sunucunun henüz onaylamadığı bazı değişiklikleriniz korunamadı.
 	Simultaneous editing is catching up with the server.	Eşzamanlı düzenleme sunucuyla yeniden eşitleniyor.

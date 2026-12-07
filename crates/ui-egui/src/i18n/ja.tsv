@@ -2446,6 +2446,7 @@ animation effects	Off	オフ
 	Someone else changed the whole document first: your change to the whole document was cancelled.	他の人が先に文書全体を変更したため、文書全体への変更は取り消されました。
 	Some older undo steps were removed while editing together.	同時編集中のため、古い元に戻す履歴の一部を削除しました。
 	Not undone: someone else has already changed that edit.	元に戻していません: ほかの人がその編集をすでに変更しています。
+	Not redone: someone else has already changed that edit.	やり直していません: ほかの人がその編集をすでに変更しています。
 	The change to the whole document was not taken: {why}.	文書全体の変更は反映されませんでした: {why}。
 	Some of your changes the server had not confirmed could not be kept.	サーバーが確認していない変更の一部を保持できませんでした。
 	Simultaneous editing is catching up with the server.	同時編集をサーバーと再同期しています。

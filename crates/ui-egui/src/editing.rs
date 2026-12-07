@@ -270,7 +270,11 @@ impl PdfCraftApp {
                 let label = crate::i18n::edit_label(&label);
                 // Someone else wrote over all of it later: nothing changed, and the step is used up.
                 if self.session.sync_take_empty_step(id) {
-                    self.notify_tr(crate::host_sync::notice_text(pdfcraft_engine::UNDO_NOTHING));
+                    self.notify_tr(if undo {
+                        crate::host_sync::notice_text(pdfcraft_engine::UNDO_NOTHING)
+                    } else {
+                        "Not redone: someone else has already changed that edit."
+                    });
                 } else if undo {
                     self.notify_fmt("Undid {label}", &[("label", &label)]);
                 } else {

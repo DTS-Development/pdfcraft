@@ -2422,6 +2422,7 @@ animation effects	Off	Wyłączone
 	Someone else changed the whole document first: your change to the whole document was cancelled.	Ktoś inny wcześniej zmienił cały dokument: twoja zmiana całego dokumentu została anulowana.
 	Some older undo steps were removed while editing together.	Z powodu wspólnej edycji usunięto niektóre starsze kroki cofania.
 	Not undone: someone else has already changed that edit.	Nie cofnięto: ktoś inny już zmienił tę edycję.
+	Not redone: someone else has already changed that edit.	Nie ponowiono: ktoś inny już zmienił tę edycję.
 	The change to the whole document was not taken: {why}.	Zmiana całego dokumentu nie została przyjęta: {why}.
 	Some of your changes the server had not confirmed could not be kept.	Nie udało się zachować części zmian niepotwierdzonych przez serwer.
 	Simultaneous editing is catching up with the server.	Wspólna edycja synchronizuje się ponownie z serwerem.

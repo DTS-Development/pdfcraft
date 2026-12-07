@@ -2723,6 +2723,7 @@ certificate	Version	الإصدار
 	Someone else changed the whole document first: your change to the whole document was cancelled.	غيّر شخص آخر المستند بأكمله أولًا: أُلغي تغييرك على المستند بأكمله.
 	Some older undo steps were removed while editing together.	أُزيلت بعض خطوات التراجع الأقدم بسبب التحرير المشترك.
 	Not undone: someone else has already changed that edit.	لم يتم التراجع: سبق أن غيّر شخص آخر هذا التعديل.
+	Not redone: someone else has already changed that edit.	لم تتم الإعادة: سبق أن غيّر شخص آخر هذا التعديل.
 	The change to the whole document was not taken: {why}.	لم يُقبل تغيير المستند بأكمله: {why}.
 	Some of your changes the server had not confirmed could not be kept.	تعذّر الاحتفاظ ببعض تغييراتك التي لم يؤكدها الخادم.
 	Simultaneous editing is catching up with the server.	يُعاد ضبط التحرير المتزامن مع الخادم.

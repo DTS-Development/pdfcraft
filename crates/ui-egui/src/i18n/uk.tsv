@@ -2468,6 +2468,7 @@ animation effects	Off	Вимкнено
 	Someone else changed the whole document first: your change to the whole document was cancelled.	Хтось інший першим змінив увесь документ: вашу зміну всього документа скасовано.
 	Some older undo steps were removed while editing together.	Через спільне редагування деякі старіші кроки скасування вилучено.
 	Not undone: someone else has already changed that edit.	Не скасовано: хтось інший уже змінив цю правку.
+	Not redone: someone else has already changed that edit.	Не повторено: хтось інший уже змінив цю правку.
 	The change to the whole document was not taken: {why}.	Зміну всього документа не прийнято: {why}.
 	Some of your changes the server had not confirmed could not be kept.	Деякі зміни, не підтверджені сервером, зберегти не вдалося.
 	Simultaneous editing is catching up with the server.	Спільне редагування синхронізується із сервером.

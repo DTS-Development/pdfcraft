@@ -2733,6 +2733,7 @@ compare viewer	Couldn't build the overlay.	Nepavyko sukurti sutapdinimo.
 	Someone else changed the whole document first: your change to the whole document was cancelled.	Kažkas kitas pirmas pakeitė visą dokumentą: jūsų viso dokumento pakeitimas atšauktas.
 	Some older undo steps were removed while editing together.	Dėl bendro redagavimo kai kurie senesni atšaukimo veiksmai pašalinti.
 	Not undone: someone else has already changed that edit.	Neatšaukta: kažkas kitas jau pakeitė šį keitimą.
+	Not redone: someone else has already changed that edit.	Nepakartota: kažkas kitas jau pakeitė šį keitimą.
 	The change to the whole document was not taken: {why}.	Viso dokumento pakeitimas nepriimtas: {why}.
 	Some of your changes the server had not confirmed could not be kept.	Kai kurių serverio nepatvirtintų pakeitimų išsaugoti nepavyko.
 	Simultaneous editing is catching up with the server.	Bendras redagavimas iš naujo derinamas su serveriu.

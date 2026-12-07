@@ -2409,6 +2409,7 @@ animation effects	Off	Изключени
 	Someone else changed the whole document first: your change to the whole document was cancelled.	Някой друг промени пръв целия документ: вашата промяна на целия документ е отменена.
 	Some older undo steps were removed while editing together.	Поради съвместното редактиране някои по-стари стъпки за отмяна бяха премахнати.
 	Not undone: someone else has already changed that edit.	Не е отменено: някой друг вече е променил тази редакция.
+	Not redone: someone else has already changed that edit.	Не е повторено: някой друг вече е променил тази редакция.
 	The change to the whole document was not taken: {why}.	Промяната на целия документ не беше приета: {why}.
 	Some of your changes the server had not confirmed could not be kept.	Някои промени, непотвърдени от сървъра, не можаха да бъдат запазени.
 	Simultaneous editing is catching up with the server.	Съвместното редактиране се синхронизира със сървъра.

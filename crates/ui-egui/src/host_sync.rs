@@ -116,7 +116,8 @@ fn now_secs() -> f64 {
 
 /// The interface text of an engine notice ([`pdfcraft_engine::Session::sync_take_notices`]): the engine writes them in
 /// Korean and the notice is known by that text; it is shown in the interface language. One not known here yet comes
-/// as the engine wrote it.
+/// as the engine wrote it. [`pdfcraft_engine::UNDO_NOTHING`] comes another way, from
+/// [`pdfcraft_engine::Session::sync_take_empty_step`] after an undo (`history_step`).
 pub(crate) fn notice_text(n: &str) -> &str {
     match n {
         pdfcraft_engine::UNDO_DROPPED => "Some older undo steps were removed while editing together.",
@@ -1166,6 +1167,11 @@ mod tests {
             self.h.state_mut().undo();
             self.h.run_steps(2);
         }
+
+        fn redo(&mut self) {
+            self.h.state_mut().redo();
+            self.h.run_steps(2);
+        }
     }
 
     /// The undo of a line someone else wrote over later changes nothing (their line stays): the person is told so,
@@ -1195,6 +1201,31 @@ mod tests {
         step(&mut a, &mut b, 1, "mine again");
         b.undo();
         assert_ne!(b.toast(), nothing);
+    }
+
+    /// The redo of a line someone else wrote over after the undo changes nothing either: it is told as not redone.
+    #[test]
+    fn the_redo_of_a_line_written_over_later_says_nothing_was_redone() {
+        let mut a = Page::joined(text_pdf(3), Ownership::default(), 0, 1000);
+        let mut b = Page::joined(text_pdf(3), Ownership::default(), 0, 100_000);
+        let mut rev = 0;
+        let mut send = |a: &mut Page, b: &mut Page, from: usize| {
+            let p = if from == 0 { &mut *a } else { &mut *b };
+            let m = p.took("collab-changed").remove(0).0;
+            rev += 1;
+            serve(&mut [a, b], from, &m, rev);
+        };
+        assert!(b.edit(Edit::EditTextLine { page: 0, line: 0, text: "mine".into() }));
+        send(&mut a, &mut b, 1);
+        b.undo();
+        assert_ne!(b.toast(), "Not undone: someone else has already changed that edit.");
+        send(&mut a, &mut b, 1);
+        assert!(a.edit(Edit::EditTextLine { page: 0, line: 0, text: "theirs".into() }));
+        send(&mut a, &mut b, 0);
+        b.h.state_mut().toast = None;
+        b.redo();
+        assert_eq!(b.toast(), "Not redone: someone else has already changed that edit.");
+        assert!(b.took("collab-changed").is_empty(), "nothing goes out");
     }
 
     /// Editing the same page together past the undo budget drops old undo states again with nearly every message

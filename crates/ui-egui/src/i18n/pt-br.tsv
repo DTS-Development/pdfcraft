@@ -2460,6 +2460,7 @@ animation effects	Off	Desativados
 	Someone else changed the whole document first: your change to the whole document was cancelled.	Outra pessoa alterou o documento inteiro primeiro: sua alteração no documento inteiro foi cancelada.
 	Some older undo steps were removed while editing together.	Por causa da edição simultânea, algumas etapas antigas de desfazer foram removidas.
 	Not undone: someone else has already changed that edit.	Não desfeito: outra pessoa já alterou essa edição.
+	Not redone: someone else has already changed that edit.	Não refeito: outra pessoa já alterou essa edição.
 	The change to the whole document was not taken: {why}.	A alteração no documento inteiro não foi aplicada: {why}.
 	Some of your changes the server had not confirmed could not be kept.	Algumas alterações ainda não confirmadas pelo servidor não puderam ser mantidas.
 	Simultaneous editing is catching up with the server.	A edição simultânea está se sincronizando com o servidor.

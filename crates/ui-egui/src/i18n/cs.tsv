@@ -2520,6 +2520,7 @@ animation effects	Off	Vypnuto
 	Someone else changed the whole document first: your change to the whole document was cancelled.	Někdo jiný změnil celý dokument dřív: vaše změna celého dokumentu byla zrušena.
 	Some older undo steps were removed while editing together.	Kvůli společným úpravám byly odstraněny některé starší kroky zpět.
 	Not undone: someone else has already changed that edit.	Nevráceno: někdo jiný už tuto úpravu změnil.
+	Not redone: someone else has already changed that edit.	Znovu neprovedeno: někdo jiný už tuto úpravu změnil.
 	The change to the whole document was not taken: {why}.	Změna celého dokumentu nebyla přijata: {why}.
 	Some of your changes the server had not confirmed could not be kept.	Některé změny, které server ještě nepotvrdil, nebylo možné zachovat.
 	Simultaneous editing is catching up with the server.	Souběžné úpravy se znovu synchronizují se serverem.
