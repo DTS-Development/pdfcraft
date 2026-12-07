@@ -658,6 +658,7 @@ pub(crate) fn page_input(
             // Clicking away from an open box commits it: the page sees this click before the box
             // sees its lost focus, so replacing the box first would drop what was typed.
             let open = view.fill_text.replace(TypeBox { page, at: top, text: String::new(), size: text_size, focus: true });
+            forget_type_field(ui.ctx(), view.id);
             open.filter(|tb| !tb.text.trim().is_empty()).map(|tb| {
                 FillAction::Edit(Box::new(typed(tb.page, tb.at, tb.text.trim(), tb.size, crate::comments::page_rotation(info, tb.page), author)))
             })
@@ -697,6 +698,18 @@ pub enum FillAction {
     Refused(String),
 }
 
+/// The text field of the type box: every box of a view opens in this one field.
+fn type_field_id(view: pdfcraft_engine::DocId) -> egui::Id {
+    egui::Id::new(("fill-text-edit", view.0))
+}
+
+/// Forget what the field held before, as a box opens: egui keeps a field's state by id, its own undo history among
+/// it, and Ctrl+Z in a box opened a moment ago gave back the text of the box typed before, which the box then put on
+/// the page as it lost focus.
+fn forget_type_field(ctx: &egui::Context, view: pdfcraft_engine::DocId) {
+    ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(type_field_id(view)));
+}
+
 /// The in-place editor for typed text. Returns the edit once committed.
 pub(crate) fn type_box(ctx: &egui::Context, view: &mut DocView, info: &DocInfo, author: &str) -> Option<Edit> {
     let tb = view.fill_text.clone()?;
@@ -706,6 +719,7 @@ pub(crate) fn type_box(ctx: &egui::Context, view: &mut DocView, info: &DocInfo, 
     let zoom = xf.rect.width() / xf.pw.max(1.0);
     let mut commit = false;
     let mut cancel = false;
+    let view_id = view.id;
     egui::Area::new(egui::Id::new(("fill-text", view.id.0))).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
         let Some(t) = view.fill_text.as_mut() else { return };
         // The box is white in every theme, so the caret must not follow the theme (pale in dark mode) (#655).
@@ -721,7 +735,7 @@ pub(crate) fn type_box(ctx: &egui::Context, view: &mut DocView, info: &DocInfo, 
                 .background_color(Color32::from_rgba_unmultiplied(255, 255, 255, 230))
                 .text_color(Color32::BLACK)
                 .hint_text(tl!("Type text"))
-                .id_salt("fill-text-edit"),
+                .id(type_field_id(view_id)),
         );
         if t.focus {
             r.request_focus();

@@ -376,6 +376,7 @@ pub(crate) fn page_input(
             let rect = [at[0], at[1] - style.size * 1.2, (at[0] + 200.0).min(page_width), at[1]];
             style.rect = rect;
             cv.draft = Some(TextDraft { page, index: None, rect, text: String::new(), style, focus: true });
+            forget_field(ui.ctx(), view.id);
             consumed = true;
             if typed.is_some() {
                 view.pending_edit = typed;
@@ -414,6 +415,7 @@ pub(crate) fn page_input(
             view.pending_edit = Some(edit);
         }
         cv.draft = Some(TextDraft { page, index: Some(i), rect: t.rect, text: t.text.clone(), style: t.clone(), focus: true });
+        forget_field(ui.ctx(), view.id);
         cv.selected = Some((page, i));
         consumed = true;
         return consumed;
@@ -485,6 +487,18 @@ pub(crate) fn after_refresh(view: &mut DocView, added: &[Added]) {
     }
 }
 
+/// The text field of the in-place editor: every box of a view opens in this one field.
+fn field_id(view: pdfcraft_engine::DocId) -> egui::Id {
+    egui::Id::new(("added-text-edit", view.0))
+}
+
+/// Forget what the field held before, as a box opens: egui keeps a field's state by id, its own undo history among
+/// it, and Ctrl+Z in a box opened a moment ago gave back the text of the box typed before, which finishing the box
+/// then wrote onto the page (in shared editing, for the others too).
+fn forget_field(ctx: &egui::Context, view: pdfcraft_engine::DocId) {
+    ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(field_id(view)));
+}
+
 /// The in-place text editor, with Done and Discard beside it. Returns the edit once the text is
 /// committed (a click away, or Done), and whether Done finished adding text. Discard or Escape
 /// throws the draft away.
@@ -523,6 +537,7 @@ pub(crate) fn editor(ctx: &egui::Context, view: &mut DocView, info: &DocInfo, ad
     let (mut commit, mut cancel, mut done) = (false, false, false);
     let mut undrawable = None;
     let memo = &view.content.undrawable;
+    let view_id = view.id;
     egui::Area::new(egui::Id::new(("added-text", view.id.0))).order(egui::Order::Foreground).fixed_pos(r.min).constrain(false).show(ctx, |ui| {
         let Some(t) = view.content.draft.as_mut() else { return };
         ui.set_width(r.width() + 64.0);
@@ -542,7 +557,7 @@ pub(crate) fn editor(ctx: &egui::Context, view: &mut DocView, info: &DocInfo, ad
                     .background_color(if background_ready { Color32::TRANSPARENT } else { Color32::WHITE })
                     .text_color(Color32::from_rgb(cr, cg, cb))
                     .hint_text(tl!("Type text"))
-                    .id_salt("added-text-edit"),
+                    .id(field_id(view_id)),
             );
             if t.focus {
                 resp.request_focus();

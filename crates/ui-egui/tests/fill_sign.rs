@@ -148,6 +148,27 @@ fn clicking_elsewhere_with_add_text_keeps_the_typed_text() {
 }
 
 #[test]
+fn undo_in_a_type_box_just_opened_does_not_bring_back_the_text_typed_before() {
+    // Ctrl+Z right after a type box opened gave back the text of the box typed before (egui keeps the field's undo
+    // history by id, and every box opened in the one field), and the box put that onto the page when it lost focus.
+    let mut h = harness();
+    h.state_mut().execute("sign.fill.text");
+    click(&mut h, 50.0, 250.0);
+    h.event(egui::Event::Text("Ada Lovelace".into()));
+    // Unchanged for a while: egui keeps "Ada Lovelace" as an undo point.
+    h.run_steps(8);
+    click(&mut h, 50.0, 150.0);
+    h.run_steps(2);
+    assert_eq!(items(&h), vec![("FreeText".to_string(), Some("Ada Lovelace".to_string()))]);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(2);
+    assert_eq!(h.state().views[0].fill_text.as_ref().map(|t| t.text.as_str()), Some(""), "the new box stays empty");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    assert_eq!(items(&h), vec![("FreeText".to_string(), Some("Ada Lovelace".to_string()))], "nothing more on the page");
+}
+
+#[test]
 fn fill_text_size_controls_new_text_and_survives_settings_restore() {
     let mut h = harness();
     h.state_mut().execute("sign.fill.text");

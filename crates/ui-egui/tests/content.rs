@@ -218,6 +218,44 @@ fn clicking_elsewhere_keeps_the_text_and_starts_a_new_box() {
 }
 
 #[test]
+fn undo_in_a_text_box_just_opened_does_not_bring_back_the_text_typed_before() {
+    // Ctrl+Z right after a text box opened gave back the text of the box typed before (egui keeps the field's undo
+    // history by id, and every box opened in the one field), and finishing the box wrote that onto the page.
+    let mut h = harness();
+    assert!(h.state_mut().execute("edit.text"));
+    h.run_steps(2);
+    let p = at(&h, 40.0, 100.0);
+    click(&mut h, p);
+    h.event(egui::Event::Text("First".into()));
+    // Unchanged for a while: egui keeps "First" as an undo point.
+    h.run_steps(8);
+    // A new box.
+    let p = at(&h, 40.0, 200.0);
+    click(&mut h, p);
+    assert_eq!(texts(&h), ["First"]);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(2);
+    assert_eq!(h.state().views[0].content.draft.as_ref().map(|d| d.text.as_str()), Some(""), "the new box stays empty");
+    h.event(egui::Event::Text("Second".into()));
+    h.run_steps(8);
+    h.get_by_label("Done adding text").click();
+    h.run_steps(3);
+    assert_eq!(texts(&h), ["First", "Second"]);
+    // Retyping an added text opens in the same field.
+    assert!(h.state_mut().execute("edit.text"));
+    h.run_steps(2);
+    let p = at(&h, 42.0, 100.0);
+    click(&mut h, p);
+    assert_eq!(h.state().views[0].content.draft.as_ref().and_then(|d| d.index), Some(0), "retyping the first text");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(2);
+    assert_eq!(h.state().views[0].content.draft.as_ref().map(|d| d.text.as_str()), Some("First"), "the text keeps its own words");
+    h.get_by_label("Done adding text").click();
+    h.run_steps(3);
+    assert_eq!(texts(&h), ["First", "Second"]);
+}
+
+#[test]
 fn typing_moving_styling_and_deleting_added_content() {
     let mut h = harness();
     assert!(h.state_mut().execute("edit.text"));
