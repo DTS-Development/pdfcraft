@@ -413,9 +413,20 @@ fn scope_of(edit: &Edit) -> Scope {
     }
 }
 
-/// One undo/redo step: its label, the document state, its passwords, what it changed, and whether other people's
-/// changes came into the state since the step was put on its list (shared editing, see [`sync_keys::note_step`]).
-type Snapshot = (Label, pdfcraft_cos::Document, Keys, Scope, bool);
+/// One undo/redo step.
+#[derive(Clone)]
+struct Snapshot {
+    label: Label,
+    /// The document state.
+    cos: pdfcraft_cos::Document,
+    /// Its passwords.
+    keys: Keys,
+    /// What the step changed.
+    scope: Scope,
+    /// Other people's changes came into the state since the step was put on its list (shared editing, see
+    /// [`sync_keys::note_step`]).
+    others: bool,
+}
 
 /// Editing state of a document (absent when the document cannot be edited yet, e.g. encrypted).
 #[derive(Clone)]
@@ -536,7 +547,7 @@ impl Editor {
     pub(crate) fn put_in_lists(&mut self, mut put: impl FnMut(usize, &mut pdfcraft_cos::Document) -> bool) {
         for (list, states) in [&mut self.undo, &mut self.redo].into_iter().enumerate() {
             // The nearest first: past the first one that does not take it, none is kept anyway.
-            if let Some(k) = (0..states.len()).rev().find(|k| !put(list, &mut states[*k].1)) {
+            if let Some(k) = (0..states.len()).rev().find(|k| !put(list, &mut states[*k].cos)) {
                 states.drain(..=k);
                 self.states_dropped = true;
             }
@@ -870,12 +881,12 @@ impl Document {
 
     /// What Undo would undo, in parts, for an interface that says it in another language.
     pub fn undo_label(&self) -> Option<&Label> {
-        self.editor.as_ref().and_then(|e| e.undo.last()).map(|(l, ..)| l)
+        self.editor.as_ref().and_then(|e| e.undo.last()).map(|s| &s.label)
     }
 
     /// What Redo would redo, in parts.
     pub fn redo_label(&self) -> Option<&Label> {
-        self.editor.as_ref().and_then(|e| e.redo.last()).map(|(l, ..)| l)
+        self.editor.as_ref().and_then(|e| e.redo.last()).map(|s| &s.label)
     }
 
     pub fn editable(&self) -> bool {
@@ -4347,7 +4358,7 @@ impl Session {
         let keys = keys_after(&edit).unwrap_or_else(|| editor.keys.clone());
         let previous_keys = std::mem::replace(&mut editor.keys, keys);
         let scope = scope_of(&edit);
-        editor.undo.push((label, previous, previous_keys, scope, false));
+        editor.undo.push(Snapshot { label, cos: previous, keys: previous_keys, scope, others: false });
         if editor.undo.len() > MAX_UNDO {
             editor.undo.remove(0);
         }
@@ -4358,7 +4369,7 @@ impl Session {
         if let Err(e) = refreshed {
             // Roll back: the edit produced something we cannot display.
             if let Some(ed) = doc.editor.as_mut()
-                && let Some((_, prev, keys, ..)) = ed.undo.pop()
+                && let Some(Snapshot { cos: prev, keys, .. }) = ed.undo.pop()
             {
                 ed.cos = prev;
                 ed.keys = keys;
@@ -4395,7 +4406,7 @@ impl Session {
             st.rewrite.get_or_insert_with(|| format!("{label_text} rewrote the document"));
             st.rewrite_labels.insert(label_text);
             if let Some(editor) = doc.editor.as_ref()
-                && let Some((_, before, ..)) = editor.undo.last()
+                && let Some(Snapshot { cos: before, .. }) = editor.undo.last()
             {
                 sync_lines::carry_over(st, before, &editor.cos);
             }
@@ -4431,7 +4442,7 @@ impl Session {
         }
         doc.edit_notices.clear();
         Self::check_history_step(doc, true)?;
-        let step = doc.editor.as_ref().and_then(|e| e.undo.last()).map(|(l, ..)| l.clone());
+        let step = doc.editor.as_ref().and_then(|e| e.undo.last()).map(|s| s.label.clone());
         sync_keys::check_hold(doc, sync_keys::step_rewrites(doc, step.as_ref()))?;
         // Before `tell_before_step`: with no step to take, what changed before stays where `take_sync_ops` finds it.
         if doc.editor.as_ref().is_none_or(|e| e.undo.is_empty()) {
@@ -4439,18 +4450,18 @@ impl Session {
         }
         sync_keys::tell_before_step(doc);
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToUndo)?;
-        let (label, prev, keys, scope, others) = editor.undo.pop().ok_or(EditError::NothingToUndo)?;
+        let Snapshot { label, cos: prev, keys, scope, others } = editor.undo.pop().ok_or(EditError::NothingToUndo)?;
         let current = std::mem::replace(&mut editor.cos, prev);
         let current_keys = std::mem::replace(&mut editor.keys, keys);
         // The state left took in whatever came into the one taken since the step: it goes over with the same mark.
-        editor.redo.push((label.clone(), current, current_keys, scope, others));
+        editor.redo.push(Snapshot { label: label.clone(), cos: current, keys: current_keys, scope, others });
         Self::adopt_keys(doc);
         Self::refresh_scoped(doc, scope).inspect_err(|_| Self::show_released(doc))?;
         // A document that shares its annotations has no unsaved annotation work to come back to.
         if doc.sync.is_none() {
             Self::sync_dirty(doc);
         }
-        let before = doc.keysync.as_ref().and(doc.editor.as_ref()).and_then(|e| e.redo.last()).map(|(_, c, ..)| c.clone());
+        let before = doc.keysync.as_ref().and(doc.editor.as_ref()).and_then(|e| e.redo.last()).map(|s| s.cos.clone());
         sync_keys::note_history_rewrite(doc, &label, before.as_ref());
         doc.generation += 1;
         sync_keys::note_step(doc, scope == Scope::Content && others);
@@ -4464,7 +4475,7 @@ impl Session {
         }
         doc.edit_notices.clear();
         Self::check_history_step(doc, false)?;
-        let step = doc.editor.as_ref().and_then(|e| e.redo.last()).map(|(l, ..)| l.clone());
+        let step = doc.editor.as_ref().and_then(|e| e.redo.last()).map(|s| s.label.clone());
         sync_keys::check_hold(doc, sync_keys::step_rewrites(doc, step.as_ref()))?;
         // Before `tell_before_step`: with no step to take, what changed before stays where `take_sync_ops` finds it.
         if doc.editor.as_ref().is_none_or(|e| e.redo.is_empty()) {
@@ -4472,18 +4483,18 @@ impl Session {
         }
         sync_keys::tell_before_step(doc);
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToRedo)?;
-        let (label, next, keys, scope, others) = editor.redo.pop().ok_or(EditError::NothingToRedo)?;
+        let Snapshot { label, cos: next, keys, scope, others } = editor.redo.pop().ok_or(EditError::NothingToRedo)?;
         let current = std::mem::replace(&mut editor.cos, next);
         let current_keys = std::mem::replace(&mut editor.keys, keys);
         // The state left took in whatever came into the one taken since the step: it goes over with the same mark.
-        editor.undo.push((label.clone(), current, current_keys, scope, others));
+        editor.undo.push(Snapshot { label: label.clone(), cos: current, keys: current_keys, scope, others });
         Self::adopt_keys(doc);
         Self::refresh_scoped(doc, scope).inspect_err(|_| Self::show_released(doc))?;
         // A document that shares its annotations has no unsaved annotation work to come back to.
         if doc.sync.is_none() {
             Self::sync_dirty(doc);
         }
-        let before = doc.keysync.as_ref().and(doc.editor.as_ref()).and_then(|e| e.undo.last()).map(|(_, c, ..)| c.clone());
+        let before = doc.keysync.as_ref().and(doc.editor.as_ref()).and_then(|e| e.undo.last()).map(|s| s.cos.clone());
         sync_keys::note_history_rewrite(doc, &label, before.as_ref());
         doc.generation += 1;
         sync_keys::note_step(doc, scope == Scope::Content && others);
@@ -4875,7 +4886,7 @@ impl Session {
         reopen_as_owner(&editor.cos, &mut editor.keys);
         // Other states with the same restricted access are unlocked too; states opened with
         // other passwords (protection changed and saved since) stay as they are.
-        for (_, cos, keys, ..) in editor.undo.iter_mut().chain(editor.redo.iter_mut()) {
+        for Snapshot { cos, keys, .. } in editor.undo.iter_mut().chain(editor.redo.iter_mut()) {
             if cos.permissions().is_some_and(|p| !p.owner) && cos.unlock(password).is_ok() {
                 reopen_as_owner(cos, keys);
             }
@@ -4892,7 +4903,7 @@ impl Session {
         // The saved file opens with the passwords it was saved with. The current snapshot may
         // be an older revision (undo past that save), so its own base is not the saved file.
         let mut candidates = vec![editor.saved_keys.clone(), editor.keys.clone()];
-        candidates.extend(editor.undo.iter().rev().map(|s| s.2.clone()));
+        candidates.extend(editor.undo.iter().rev().map(|s| s.keys.clone()));
         candidates.push(Keys::default());
         let (cos, keys) = candidates
             .into_iter()

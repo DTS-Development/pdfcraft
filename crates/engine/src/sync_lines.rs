@@ -671,6 +671,84 @@ pub(crate) fn diff_text(st: &mut KeySync, cos: &pdfcraft_cos::Document) -> Vec<T
     out
 }
 
+/// A paragraph write that brings the runs of its rows (written as they are, see `write_step`).
+fn with_runs(step: &TextOp) -> bool {
+    matches!(step, TextOp::Para { runs, lines, .. } if !runs.is_empty() && runs.len() == lines.len())
+}
+
+/// A paragraph write whose rows say where they go, whatever lines they go over ([`between`]).
+fn placed_rows(step: &TextOp) -> bool {
+    matches!(step, TextOp::Para { at, lines, .. } if at.len() == lines.len()) || with_runs(step)
+}
+
+/// Write `step` over lines `x..y` of page `page` whose lines are `texts` in paragraphs `blocks` (the baseline's, or an
+/// older state's).
+#[allow(clippy::too_many_arguments)]
+fn write_step(
+    cos: &mut pdfcraft_cos::Document,
+    page: usize,
+    step: &TextOp,
+    blobs: &BTreeMap<String, std::sync::Arc<Vec<u8>>>,
+    x: usize,
+    y: usize,
+    texts: &[String],
+    blocks: &[Vec<usize>],
+) -> Result<(), pdfcraft_edit::EditError> {
+    // Rows with their places are written as they say, line by line; without, as paragraphs.
+    let placed = matches!(step, TextOp::Para { .. });
+    // The runs the author's page has for what this step writes: written as they are, when they came.
+    let given_runs: Option<Vec<Vec<WireRun>>> = match step {
+        TextOp::Line { runs, .. } if !runs.is_empty() => Some(vec![runs.clone()]),
+        TextOp::Para { runs, .. } if with_runs(step) => Some(runs.clone()),
+        _ => None,
+    };
+    // The step names followed lines; the page's own count the lines of its added items too.
+    let map = item_map(cos, page);
+    let (rx, ry) = raw_span(&map, x, y)?;
+    if let Some(rows) = &given_runs {
+        let invalid = |m: String| pdfcraft_edit::EditError::Invalid(m);
+        let parsed = unwire(rows).ok_or_else(|| invalid("the runs of the step do not read".into()))?;
+        let fonts = crate::sync_fonts::resolve(cos, page, &wanted_fonts(rows), blobs).map_err(invalid)?;
+        return pdfcraft_edit::place_lines(cos, page, rx, ry, &parsed, &fonts.names, &fonts.install).map(|_| ());
+    }
+    match step {
+        TextOp::Drop { .. } => Ok(()),
+        TextOp::Line { text, .. } => pdfcraft_edit::replace_line(cos, page, rx, text).map(|_| ()),
+        TextOp::Para { lines, at, .. } => {
+            if placed {
+                // The places the author gave, or (a line edit that became a write) the old lines' own.
+                let given: Option<Vec<[f64; 2]>> =
+                    (at.len() == lines.len()).then(|| at.iter().map(|p| [p[0] as f64 / 100.0, p[1] as f64 / 100.0]).collect());
+                if let Some(places) = given.or_else(|| derive_places(cos, page, rx, ry, lines.len())) {
+                    let rows: Vec<(String, [f64; 2])> = lines.iter().cloned().zip(places).collect();
+                    if pdfcraft_edit::rewrite_lines(cos, page, rx, ry, &rows).is_ok() {
+                        return Ok(());
+                    }
+                }
+            }
+            // The paragraphs the run touches, and every line of them: the new text is written over all of
+            // them, the lines outside the run as they are.
+            let (bi, bj) = match (blocks.iter().position(|b| b.contains(&x)), blocks.iter().position(|b| b.contains(&(y - 1)))) {
+                (Some(bi), Some(bj)) if (bi..=bj).all(|k| consecutive(&blocks[k])) => (bi, bj),
+                _ => return Err(pdfcraft_edit::EditError::Invalid("the lines are not in order".into())),
+            };
+            let (Some(&first), Some(&last)) = (blocks[bi].first(), blocks[bj].last()) else {
+                return Err(pdfcraft_edit::EditError::Invalid("a paragraph has no lines".into()));
+            };
+            // One row per line, each kept as it is: the width only has to be more than any row needs.
+            let style = pdfcraft_edit::BlockStyle { width: Some(14_000.0), ..Default::default() };
+            let mut all: Vec<&str> = texts[first..x].iter().map(|t| t.as_str()).collect();
+            all.extend(lines.iter().map(|t| t.as_str()));
+            all.extend(texts[y..=last].iter().map(|t| t.as_str()));
+            // The later paragraphs go first, so the numbers of the earlier ones hold.
+            for k in (bi + 1..=bj).rev() {
+                pdfcraft_edit::rewrite_block(cos, page, raw_block(&map, k)?, Some(""), &style)?;
+            }
+            pdfcraft_edit::rewrite_block(cos, page, raw_block(&map, bi)?, Some(&all.join("\n")), &style).map(|_| ())
+        }
+    }
+}
+
 /// Put the text steps of `ops` into the working document and every undo and redo state. The page lines
 /// follow (unless `own`: the steps are the user's, the next take sends them). A step that finds no line
 /// (the page or the line is gone) is skipped; one the document refuses is reported through `desync`.
@@ -681,7 +759,10 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
     }
     let mut done = 0;
     let _exact = pdfcraft_edit::ExactText::on(true);
-    for step in steps {
+    let mut budget = Budget::new();
+    let mut k = 0;
+    while let Some(&step) = steps.get(k) {
+        k += 1;
         // The baseline first: the page's text as it is before this step.
         let (page, pages) = {
             let (Some(st), Some(editor)) = (doc.keysync.as_ref(), doc.editor.as_ref()) else { return Ok(done) };
@@ -716,8 +797,9 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
                 continue;
             }
             let changes = editor.cos.changes_since(&before);
-            let mut budget = Budget::new(tbl.texts.len(), pages);
-            // The same in the older states, on the lines they have there (see `locate`); a state that holds the page
+            budget.arm();
+            let cost = Budget::cost(tbl.texts.len(), pages);
+            // The same in the older states, on the lines they have there (see `locate_in`); a state that holds the page
             // as it was takes what was written (see `take_changes`), one whose page reads the same is written the same.
             editor.put_in_lists(|list, s| {
                 if reads.as_ref().is_some_and(|r| s.take_changes(&before, &changes, r)) {
@@ -727,7 +809,7 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
                 STATE_PUTS.with(|c| c.set(c.get() + 1));
                 let Some((pg, same)) = state_page(s, &st.base_ids, step.page(), was.as_ref()) else { return true };
                 // (A state without the page has nothing to write: it costs nothing.)
-                if !budget.take(list) {
+                if !budget.take(list, cost) {
                     return false;
                 }
                 if same {
@@ -754,132 +836,133 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
             st.lines.insert(step.page(), next);
             continue;
         }
-        // Which line, or which run of lines (and the paragraphs it touches).
-        let run: Option<(usize, usize)> = match step {
-            TextOp::Line { id, .. } => tbl.ids.iter().position(|x| x == id).map(|i| (i, i + 1)),
-            TextOp::Drop { .. } => None,
-            TextOp::Para { old, .. } => old
-                .first()
-                .and_then(|f| tbl.ids.iter().position(|x| x == f))
-                .filter(|x| tbl.ids.get(*x..*x + old.len()).is_some_and(|w| w == old.as_slice()))
-                .map(|x| (x, x + old.len())),
-        };
-        let Some((x, y)) = run else {
-            st.desync.get_or_insert(format!("text step {step:?} finds no such line or paragraph here"));
-            continue;
-        };
-        // Rows with their places are written as they say, line by line; without, as paragraphs.
-        let placed = matches!(step, TextOp::Para { .. });
-        // The runs the author's page has for what this step writes: written as they are, when they came.
-        let given_runs: Option<Vec<Vec<WireRun>>> = match step {
-            TextOp::Line { runs, .. } if !runs.is_empty() => Some(vec![runs.clone()]),
-            TextOp::Para { runs, lines, .. } if !runs.is_empty() && runs.len() == lines.len() => Some(runs.clone()),
-            _ => None,
-        };
-        // (Rows put where the author has them, whatever lines they go over.)
-        let placed_rows = given_runs.is_some() || matches!(step, TextOp::Para { at, lines, .. } if at.len() == lines.len());
-        let blobs = &st.blobs;
-        // Lines `x..y` of a page whose lines are `texts` in paragraphs `blocks` (the baseline's, or an older state's).
-        let put = |cos: &mut pdfcraft_cos::Document, page: usize, x: usize, y: usize, texts: &[String], blocks: &[Vec<usize>]| -> Result<(), pdfcraft_edit::EditError> {
-            // The step names followed lines; the page's own count the lines of its added items too.
-            let map = item_map(cos, page);
-            let (rx, ry) = raw_span(&map, x, y)?;
-            if let Some(rows) = &given_runs {
-                let invalid = |m: String| pdfcraft_edit::EditError::Invalid(m);
-                let parsed = unwire(rows).ok_or_else(|| invalid("the runs of the step do not read".into()))?;
-                let fonts = crate::sync_fonts::resolve(cos, page, &wanted_fonts(rows), blobs).map_err(invalid)?;
-                return pdfcraft_edit::place_lines(cos, page, rx, ry, &parsed, &fonts.names, &fonts.install).map(|_| ());
-            }
-            match step {
-                TextOp::Drop { .. } => Ok(()),
-                TextOp::Line { text, .. } => pdfcraft_edit::replace_line(cos, page, rx, text).map(|_| ()),
-                TextOp::Para { lines, at, .. } => {
-                    if placed {
-                        // The places the author gave, or (a line edit that became a write) the old lines' own.
-                        let given: Option<Vec<[f64; 2]>> =
-                            (at.len() == lines.len()).then(|| at.iter().map(|p| [p[0] as f64 / 100.0, p[1] as f64 / 100.0]).collect());
-                        if let Some(places) = given.or_else(|| derive_places(cos, page, rx, ry, lines.len())) {
-                            let rows: Vec<(String, [f64; 2])> = lines.iter().cloned().zip(places).collect();
-                            if pdfcraft_edit::rewrite_lines(cos, page, rx, ry, &rows).is_ok() {
-                                return Ok(());
-                            }
-                        }
-                    }
-                    // The paragraphs the run touches, and every line of them: the new text is written over all of
-                    // them, the lines outside the run as they are.
-                    let (bi, bj) = match (blocks.iter().position(|b| b.contains(&x)), blocks.iter().position(|b| b.contains(&(y - 1)))) {
-                        (Some(bi), Some(bj)) if (bi..=bj).all(|k| consecutive(&blocks[k])) => (bi, bj),
-                        _ => return Err(pdfcraft_edit::EditError::Invalid("the lines are not in order".into())),
-                    };
-                    let (Some(&first), Some(&last)) = (blocks[bi].first(), blocks[bj].last()) else {
-                        return Err(pdfcraft_edit::EditError::Invalid("a paragraph has no lines".into()));
-                    };
-                    // One row per line, each kept as it is: the width only has to be more than any row needs.
-                    let style = pdfcraft_edit::BlockStyle { width: Some(14_000.0), ..Default::default() };
-                    let mut all: Vec<&str> = texts[first..x].iter().map(|t| t.as_str()).collect();
-                    all.extend(lines.iter().map(|t| t.as_str()));
-                    all.extend(texts[y..=last].iter().map(|t| t.as_str()));
-                    // The later paragraphs go first, so the numbers of the earlier ones hold.
-                    for k in (bi + 1..=bj).rev() {
-                        pdfcraft_edit::rewrite_block(cos, page, raw_block(&map, k)?, Some(""), &style)?;
-                    }
-                    pdfcraft_edit::rewrite_block(cos, page, raw_block(&map, bi)?, Some(&all.join("\n")), &style).map(|_| ())
-                }
-            }
-        };
+        // A run of paragraph writes on this page that bring their runs (a move of many paragraphs is one each) goes in
+        // together: the page is read once for all of them, not once each, and so is a state that holds the page as it
+        // was (`take_changes`). Each is still written as it would be alone, in order, here and in the states, so the
+        // page and the states come out the same however the changes are batched.
         let was = page_look(&editor.cos, page);
         // (Only when there are states to take it.)
         let (before, reads) = (editor.cos.clone(), if editor.undo.is_empty() && editor.redo.is_empty() { None } else { read_nums(&editor.cos, page) });
-        if let Err(e) = put(&mut editor.cos, page, x, y, &tbl.texts, &tbl.blocks) {
-            st.desync.get_or_insert(format!("text step {step:?} was refused: {e}"));
+        // The baseline's ids and texts as the writes leave them.
+        let (mut ids, mut texts) = (tbl.ids.clone(), tbl.texts.clone());
+        let mut wrote: Vec<(&TextOp, usize, usize)> = Vec::new();
+        // Before each write after the first, for the states (when there are any): how the page looked, and the
+        // document then, read only if a state needs the page's lines as they were there (see below).
+        let mut marks: Vec<(Option<Look>, pdfcraft_cos::Document, Vec<u64>)> = Vec::new();
+        let states = !(editor.undo.is_empty() && editor.redo.is_empty());
+        let mut next_step = Some(step);
+        while let Some(step) = next_step.take() {
+            // Which line, or which run of lines (and the paragraphs it touches).
+            let run: Option<(usize, usize)> = match step {
+                TextOp::Line { id, .. } => ids.iter().position(|x| x == id).map(|i| (i, i + 1)),
+                TextOp::Drop { .. } => None,
+                TextOp::Para { old, .. } => old
+                    .first()
+                    .and_then(|f| ids.iter().position(|x| x == f))
+                    .filter(|x| ids.get(*x..*x + old.len()).is_some_and(|w| w == old.as_slice()))
+                    .map(|x| (x, x + old.len())),
+            };
+            match run {
+                None => {
+                    st.desync.get_or_insert(format!("text step {step:?} finds no such line or paragraph here"));
+                }
+                Some((x, y)) => {
+                    let mark = (states && !wrote.is_empty()).then(|| (page_look(&editor.cos, page), editor.cos.clone(), ids.clone()));
+                    match write_step(&mut editor.cos, page, step, &st.blobs, x, y, &tbl.texts, &tbl.blocks) {
+                        Err(e) => {
+                            st.desync.get_or_insert(format!("text step {step:?} was refused: {e}"));
+                        }
+                        Ok(()) => {
+                            marks.extend(mark);
+                        if let TextOp::Para { seed, lines, .. } = step {
+                            ids.splice(x..y, made(*seed, lines.len()));
+                            texts.splice(x..y, lines.iter().cloned());
+                        }
+                            wrote.push((step, x, y));
+                        }
+                    }
+                }
+            }
+            // The next step joins the run when it is another such write on this page.
+            if let Some(&n) = steps.get(k).filter(|n| n.page() == step.page() && with_runs(n) && with_runs(step)) {
+                k += 1;
+                next_step = Some(n);
+            }
+        }
+        if wrote.is_empty() {
             continue;
         }
-        // The same in the older states, on the lines they have there (see `locate`). A state without the page is older
-        // than it and has nothing to change; a state with the page but not the lines is dropped (`put_in_states`).
+        // The same in the older states, on the lines they have there (see `locate_in`). A state without the page is
+        // older than it and has nothing to change; a state with the page but not the lines is dropped (`put_in_states`).
         // A state that holds the page as it was (an edit elsewhere since) takes what was written, sharing it
         // (`take_changes`); one whose page only reads the same is written the same way, without reading it.
         let changes = editor.cos.changes_since(&before);
-        let mut budget = Budget::new(tbl.texts.len(), pages);
+        budget.arm();
+        let cost = Budget::cost(tbl.texts.len(), pages) * wrote.len() as u64;
+        let blobs = &st.blobs;
+        // The page's lines before each write after the first (with the ids they had then), read when a state needs them.
+        let mut lines_at: Vec<Option<PageLines>> = vec![None; marks.len()];
         editor.put_in_lists(|list, s| {
             if reads.as_ref().is_some_and(|r| s.take_changes(&before, &changes, r)) {
                 return true;
             }
             #[cfg(test)]
             STATE_PUTS.with(|c| c.set(c.get() + 1));
-            let Some((pg, same)) = state_page(s, &st.base_ids, step.page(), was.as_ref()) else { return true };
+            let Some((pg, mut same)) = state_page(s, &st.base_ids, step.page(), was.as_ref()) else { return true };
             // (A state without the page has nothing to write: it costs nothing.)
-            if !budget.take(list) {
+            if !budget.take(list, cost) {
                 return false;
             }
-            if same {
-                return put(s, pg, x, y, &tbl.texts, &tbl.blocks).is_ok();
+            for (i, (step, x, y)) in wrote.iter().enumerate() {
+                // The baseline as it was before this write, and whether the state's page reads as the page did then.
+                let tbl = match i.checked_sub(1) {
+                    None => &tbl,
+                    Some(m) => {
+                        let (look, cos, ids) = &marks[m];
+                        same = look.as_ref().is_some_and(|w| page_look(s, pg).is_some_and(|l| same_look(&l, w)));
+                        if lines_at[m].is_none() && !same {
+                            let Some(now) = read_page(cos, page) else { return false };
+                            lines_at[m] = Some(PageLines { ids: ids.clone(), ..fresh(&now) });
+                        }
+                        match &lines_at[m] {
+                            Some(t) => t,
+                            None => &tbl,
+                        }
+                    }
+                };
+                let ok = if same {
+                    write_step(s, pg, step, blobs, *x, *y, &tbl.texts, &tbl.blocks).is_ok()
+                } else {
+                    let Some(r) = read_page(s, pg) else { return false };
+                    let inv = paired(tbl, &r);
+                    // A paragraph write whose rows say where they go can also go over the state's lines between the same
+                    // neighbours (the state has them elsewhere or worded otherwise: an edit of the person's that this
+                    // write meets). Undo then takes back only what is left of that edit. Not a line edit: one line between
+                    // two neighbours would also go over the lines of the person's around it, which their undo would then
+                    // lose.
+                    let span = locate_in(tbl, &r, &inv, *x, *y)
+                        .map(|sx| (sx, sx + (y - x)))
+                        .or_else(|| if placed_rows(step) { between(tbl, &r, &inv, *x, *y) } else { None });
+                    span.is_some_and(|(sx, sy)| write_step(s, pg, step, blobs, sx, sy, &r.texts, &r.blocks).is_ok())
+                };
+                if !ok {
+                    return false;
+                }
             }
-            let Some(r) = read_page(s, pg) else { return false };
-            // A write whose rows say where they go can also go over the state's lines between the same neighbours
-            // (the state has them elsewhere or worded otherwise: an edit of the person's that this write meets).
-            // Undo then takes back only what is left of that edit.
-            let span = locate(&tbl, &r, x, y).map(|sx| (sx, sx + (y - x))).or_else(|| if placed_rows { between(&tbl, &r, x, y) } else { None });
-            let Some((sx, sy)) = span else { return false };
-            put(s, pg, sx, sy, &r.texts, &r.blocks).is_ok()
+            true
         });
-        done += 1;
+        done += wrote.len();
         if own {
             continue;
         }
         // The baseline moves to what the page now holds.
         let Some(now) = read_page(&editor.cos, page) else { continue };
         let mut next = PageLines { ids: tbl.ids.clone(), texts: now.texts.clone(), blocks: now.blocks.clone(), pos: now.pos.clone(), looks: now.looks.clone() };
-        if let TextOp::Para { seed, lines, .. } = step {
-            let mut texts = tbl.texts[..x].to_vec();
-            texts.extend(lines.iter().cloned());
-            texts.extend_from_slice(&tbl.texts[y..]);
+        if wrote.iter().any(|(s, ..)| matches!(s, TextOp::Para { .. })) {
             if texts == now.texts {
-                let mut ids = tbl.ids[..x].to_vec();
-                ids.extend(made(*seed, lines.len()));
-                ids.extend_from_slice(&tbl.ids[y..]);
                 next.ids = ids;
             } else {
-                st.desync.get_or_insert(format!("the paragraph did not come out as the others' did: {step:?} on {:?} gave {:?}", tbl.texts, now.texts));
+                st.desync.get_or_insert(format!("the paragraph did not come out as the others' did: {:?} on {:?} gave {:?}", wrote, tbl.texts, now.texts));
                 next = fresh(&now);
             }
         } else if now.texts.len() != tbl.texts.len() {
@@ -1105,49 +1188,51 @@ fn same_contents(a: &pdfcraft_cos::Document, pa: &pdfcraft_cos::Dict, b: &pdfcra
     pa.get(b"Resources") == pb.get(b"Resources") && parts(a, x) == parts(b, y)
 }
 
-/// What one received text step may spend writing into the undo and redo states that do not take it whole
-/// ([`pdfcraft_cos::Document::take_changes`]), in µs: the nearest states are written first, and the first one past
-/// the budget is dropped with all older ones ([`Editor::put_in_states`]), so a long history on the page being
-/// edited together does not make every step it receives slower. The nearest state of each list (undo, redo) is
-/// always written: what was just undone can still be redone.
+/// What one received change (all its text steps together) may spend writing into the undo and redo states that do
+/// not take it whole ([`pdfcraft_cos::Document::take_changes`]), in µs: the nearest states are written first, and the
+/// first one past the budget is dropped with all older ones ([`Editor::put_in_states`]), so a long history on the
+/// page being edited together does not make every change it receives slower, however many steps the change has (a
+/// move of many paragraphs is one step each). The nearest state of each list (undo, redo) always takes every step:
+/// what was just undone can still be redone.
 ///
 /// Counted, not timed: a state's cost is estimated from the page's lines and the document's pages (release
 /// measurements: about 20 µs a line to read, locate and write, and 14 µs a page for the page-tree walks), so the
 /// same steps keep the same states on every machine, in tests, and in wasm, which has no clock.
 const STATE_BUDGET_US: u64 = 50_000;
 
-/// The share of [`STATE_BUDGET_US`] a step has left, for the undo and redo lists together.
+/// The share of [`STATE_BUDGET_US`] a received change has left, for the undo and redo lists together.
 struct Budget {
     left: u64,
-    cost: u64,
-    /// The nearest state of each list (undo, redo) is still to come: it is written whatever is left.
+    /// The nearest state of each list (undo, redo) is still to come for this step: it is written whatever is left.
     first: [bool; 2],
 }
 
 impl Budget {
-    fn new(lines: usize, pages: usize) -> Self {
-        Budget { left: STATE_BUDGET_US, cost: 200 + 20 * lines as u64 + 14 * pages as u64, first: [true; 2] }
+    fn new() -> Self {
+        Budget { left: STATE_BUDGET_US, first: [true; 2] }
     }
 
-    /// Whether one more state of `list` (0 undo, 1 redo) may be written (the cost is taken). Past the budget by at
-    /// most one state, for the nearest redo state.
-    fn take(&mut self, list: usize) -> bool {
-        let ok = std::mem::take(&mut self.first[list]) || self.left >= self.cost;
-        self.left = self.left.saturating_sub(self.cost);
+    /// What writing one step into a state costs, on a page of `lines` lines in a document of `pages` pages.
+    fn cost(lines: usize, pages: usize) -> u64 {
+        200 + 20 * lines as u64 + 14 * pages as u64
+    }
+
+    /// The next step (or run of steps written together) begins: the nearest states are to take it too.
+    fn arm(&mut self) {
+        self.first = [true; 2];
+    }
+
+    /// Whether one more state of `list` (0 undo, 1 redo) may be written at `cost` (it is taken). Past the budget
+    /// only for the nearest states.
+    fn take(&mut self, list: usize, cost: u64) -> bool {
+        let ok = std::mem::take(&mut self.first[list]) || self.left >= cost;
+        self.left = self.left.saturating_sub(cost);
         ok
     }
 }
 
-/// Where lines `x..y` of the baseline `tbl` are on an older state's page `r` (the first of them): the state has them
-/// in the same places, paired by text in order ([`matched`]) or, between two paired lines with as many lines between
-/// them on both sides, by their place in that run (a line written over since, by someone or by an edit undo would
-/// take back). `None` when the state has no such lines.
-fn locate(tbl: &PageLines, r: &Read, x: usize, y: usize) -> Option<usize> {
-    locate_in(tbl, r, &paired(tbl, r), x, y)
-}
-
 /// The line of the state's page `r` each baseline line is paired with by text ([`matched`]); made once per state for
-/// [`locate_in`].
+/// [`locate_in`] and [`between`].
 fn paired(tbl: &PageLines, r: &Read) -> Vec<Option<usize>> {
     let mut inv = vec![None; tbl.texts.len()];
     for (j, i) in matched(&tbl.texts, &r.texts).into_iter().enumerate() {
@@ -1158,7 +1243,10 @@ fn paired(tbl: &PageLines, r: &Read) -> Vec<Option<usize>> {
     inv
 }
 
-/// [`locate`] with the pairing `inv` already made ([`paired`]).
+/// Where lines `x..y` of the baseline `tbl` are on an older state's page `r` (the first of them): the state has them
+/// in the same places, paired by text in order ([`matched`]) or, between two paired lines with as many lines between
+/// them on both sides, by their place in that run (a line written over since, by someone or by an edit undo would
+/// take back). `None` when the state has no such lines. `inv` is the pairing, made once per state ([`paired`]).
 fn locate_in(tbl: &PageLines, r: &Read, inv: &[Option<usize>], x: usize, y: usize) -> Option<usize> {
     let paired = inv.get(x).copied().flatten().filter(|sx| (x..y).all(|i| inv[i] == Some(sx + i - x)));
     let sx = match paired {
@@ -1186,8 +1274,8 @@ fn locate_in(tbl: &PageLines, r: &Read, inv: &[Option<usize>], x: usize, y: usiz
 /// them and the lines of the run the state also has are among them. `None` when the state has no such lines, or when
 /// a neighbour's text is on either page more than once (which line it is would be a guess: writing over someone's
 /// lines by mistake is worse than losing the step).
-fn between(tbl: &PageLines, r: &Read, x: usize, y: usize) -> Option<(usize, usize)> {
-    let inv = paired(tbl, r);
+/// `inv` is the pairing [`locate_in`] was given ([`paired`]).
+fn between(tbl: &PageLines, r: &Read, inv: &[Option<usize>], x: usize, y: usize) -> Option<(usize, usize)> {
     let once = |i: usize| {
         let t = &tbl.texts[i];
         tbl.texts.iter().filter(|u| *u == t).count() == 1 && r.texts.iter().filter(|u| *u == t).count() == 1

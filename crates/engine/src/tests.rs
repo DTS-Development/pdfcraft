@@ -7128,7 +7128,7 @@ mod annot_sync {
             v.sort();
             v
         };
-        e.undo.iter().map(|x| of(&x.1)).chain(e.redo.iter().map(|x| of(&x.1))).chain(std::iter::once(of(&e.cos))).collect()
+        e.undo.iter().map(|x| of(&x.cos)).chain(e.redo.iter().map(|x| of(&x.cos))).chain(std::iter::once(of(&e.cos))).collect()
     }
 
     /// A host stamp is an ordinary annotation to the diff: it goes out once, owned by the actor,
@@ -8017,7 +8017,7 @@ fn a_received_field_value_an_undo_state_cannot_take_drops_that_state() {
     let _ = s.take_sync_ops(id);
     {
         let d = s.docs.iter_mut().find(|d| d.id == id).unwrap();
-        let state = &mut d.editor.as_mut().unwrap().undo.last_mut().unwrap().1;
+        let state = &mut d.editor.as_mut().unwrap().undo.last_mut().unwrap().cos;
         let f = pdfcraft_forms::fields(state).into_iter().find(|f| f.name == "ok").unwrap();
         state.update_dict(f.obj, |d| d.set(b"Ff".to_vec(), pdfcraft_cos::Object::Int(1))).unwrap();
     }
@@ -11208,4 +11208,222 @@ fn a_paragraph_between_lines_written_twice_is_not_guessed_in_my_undo_states() {
     assert_eq!(page_text(&rig.peers[0]), vec!["alpha one two", "three four five", "BETA six", "seven eight", "three four five"]);
     assert_eq!(rig.peers[0].s.sync_take_notices(i0), [crate::UNDO_DROPPED]);
     assert!(matches!(rig.peers[0].s.undo(i0), Err(EditError::NothingToUndo)));
+}
+
+/// A list paragraph (a, b, c, d) I take a line out of; then someone writes the next line (c). My undo state holds
+/// a, b, c, d: the one line they wrote is not where b and c both were. Their line is not written over my two (which
+/// would take b out of my undo without a word): my undo brings b back, or the state is dropped and that is told.
+#[test]
+fn my_undo_of_a_line_taken_out_of_a_list_is_not_lost_when_someone_writes_the_next_line() {
+    let page = text_fixture_body(
+        "BT /F1 12 Tf 20 250 Td (alpha one) Tj 0 -14 Td (beta two) Tj 0 -14 Td (gamma three) Tj 0 -14 Td (delta four) Tj ET \
+         BT /F1 12 Tf 20 120 Td (other words) Tj ET",
+    );
+    let mut rig = Rig::new(2, &page);
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    let _ = rig.peers[0].s.sync_take_notices(i0);
+    rig.peers[0].s.apply(i0, Edit::EditTextBlock { page: 0, block: 0, text: "alpha one\ngamma three\ndelta four".into(), style: Default::default() }).unwrap();
+    rig.settle();
+    assert!(!rig.broken, "{}", rig.why);
+    assert_eq!(page_text(&rig.peers[0]), vec!["alpha one", "gamma three", "delta four", "other words"]);
+    rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 1, text: "GAMMA three".into() }).unwrap();
+    rig.settle();
+    assert!(!rig.broken, "{}", rig.why);
+    assert_eq!(page_text(&rig.peers[0]), vec!["alpha one", "GAMMA three", "delta four", "other words"]);
+    if rig.peers[0].s.sync_take_notices(i0) == [crate::UNDO_DROPPED] {
+        assert!(matches!(rig.peers[0].s.undo(i0), Err(EditError::NothingToUndo)), "the state is dropped and told");
+    } else {
+        rig.peers[0].s.undo(i0).unwrap();
+        rig.settle();
+        assert!(!rig.broken, "{}", rig.why);
+        assert!(page_text(&rig.peers[0]).iter().any(|t| t == "beta two"), "the line I took out comes back: {:?}", page_text(&rig.peers[0]));
+        assert_eq!(page_look(&rig.peers[0]), page_look(&rig.peers[1]));
+    }
+}
+
+/// Timing, not a check: what receiving a move of all the text of a large page costs (one paragraph write per
+/// paragraph moved), with and without undo states of the receiver's own on that page. Run with `--ignored --nocapture`.
+#[test]
+#[ignore]
+fn time_receiving_a_move_of_all_the_text_of_a_page() {
+    for (paras, history) in [(20, 0), (20, 10), (40, 0), (40, 10), (80, 0), (80, 10)] {
+        let lines = paras * 2;
+        let mut rig = Rig::new(2, &paragraphs_fixture(paras));
+        let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+        for i in 0..history {
+            rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: i % lines, text: format!("mine {i}") }).unwrap();
+        }
+        rig.settle();
+        let text: Vec<ObjectTarget> =
+            rig.peers[0].s.get(i0).unwrap().editable_objects(0).unwrap().iter().map(|o| o.target).filter(|t| t.kind == ObjectKind::Text).collect();
+        let moved = text.len();
+        rig.peers[0].s.apply(i0, Edit::MoveObjects { page: 0, objects: text, offset: [3.0, -2.0] }).unwrap();
+        let ops = rig.peers[0].s.take_sync_ops(i0);
+        let reads = crate::sync_lines::READS.with(|c| c.get());
+        let t = std::time::Instant::now();
+        rig.peers[1].s.sync_apply(i1, &ops).unwrap();
+        let took = t.elapsed();
+        let reads = crate::sync_lines::READS.with(|c| c.get()) - reads;
+        assert_eq!(page_look_of(&rig.peers[0].s, i0), page_look_of(&rig.peers[1].s, i1));
+        let notices = rig.peers[1].s.sync_take_notices(i1);
+        let mut kept = 0;
+        while rig.peers[1].s.undo(i1).is_ok() {
+            kept += 1;
+        }
+        eprintln!("{paras} paragraphs, {history} undo states: {moved} objects, {} ops, {reads} page reads, received in {took:?}; notices {notices:?}, undo steps left {kept}", ops.len());
+    }
+}
+
+/// One tall page of `paras` paragraphs of two lines each, a blank line apart.
+fn paragraphs_fixture(paras: usize) -> Vec<u8> {
+    let top = 40 + paras * 60;
+    let body: String = (0..paras)
+        .map(|p| format!("BT /F1 10 Tf 40 {} Td (paragraph {p} the quick brown fox) Tj 0 -12 Td (jumps over the lazy dog {p}) Tj ET\n", top - p * 60))
+        .collect();
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        format!("<< /Type /Pages /Kids [4 0 R] /Count 1 /MediaBox [0 0 600 {}] >>", top + 40).into_bytes(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Resources << /Font << /F1 3 0 R >> >> >>".to_vec(),
+        format!("<< /Length {} >>\nstream\n{body}\nendstream", body.len()).into_bytes(),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(o);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    out
+}
+
+/// A move of every paragraph of a page comes as one paragraph write each; the side that receives it reads the page
+/// once for all of them, not once each, and writes its undo states within one budget for the whole change (not one
+/// per write): the nearest state takes every write, older ones past the budget are dropped and that is told.
+#[test]
+fn a_move_of_many_paragraphs_is_received_with_one_page_read_and_one_budget() {
+    let mut rig = Rig::new(3, &paragraphs_fixture(20));
+    let (i0, i1, i2) = (rig.peers[0].id, rig.peers[1].id, rig.peers[2].id);
+    for i in 0..30 {
+        rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: (i * 3) % 40, text: format!("mine {i}") }).unwrap();
+    }
+    rig.settle();
+    let _ = rig.peers[1].s.sync_take_notices(i1);
+    let text: Vec<ObjectTarget> =
+        rig.peers[0].s.get(i0).unwrap().editable_objects(0).unwrap().iter().map(|o| o.target).filter(|t| t.kind == ObjectKind::Text).collect();
+    assert_eq!(text.len(), 20);
+    rig.peers[0].s.apply(i0, Edit::MoveObjects { page: 0, objects: text, offset: [3.0, -2.0] }).unwrap();
+    let ops = rig.peers[0].s.take_sync_ops(i0);
+    assert_eq!(ops.len(), 20, "one write a paragraph");
+    // Without undo states: the page is read once after the writes (and once before if the side has changes of its
+    // own), not once a write.
+    let reads = crate::sync_lines::READS.with(|c| c.get());
+    rig.peers[2].s.sync_apply(i2, &ops).unwrap();
+    let reads = crate::sync_lines::READS.with(|c| c.get()) - reads;
+    assert!((1..=2).contains(&reads), "{reads}");
+    // With them: one budget for the change. A state costs 20 writes of a 40-line page here (about 20 ms of the
+    // 50): the nearest and one more are written, the third is dropped with the older ones.
+    let puts = crate::sync_lines::STATE_PUTS.with(|c| c.get());
+    rig.peers[1].s.sync_apply(i1, &ops).unwrap();
+    assert_eq!(crate::sync_lines::STATE_PUTS.with(|c| c.get()) - puts, 3);
+    assert_eq!(rig.peers[1].s.sync_take_notices(i1), [crate::UNDO_DROPPED]);
+    for p in 1..3 {
+        assert_eq!(page_look_of(&rig.peers[0].s, i0), page_look_of(&rig.peers[p].s, rig.peers[p].id));
+    }
+    let mut kept = 0;
+    while rig.peers[1].s.undo(i1).is_ok() {
+        kept += 1;
+    }
+    // (The nearest at least; the second only if its lines are found there.)
+    assert!((1..=2).contains(&kept), "{kept}");
+}
+
+/// [`my_undo_of_a_paragraph_someone_wrote_into_later_tells_that_nothing_was_undone`] at the top of the page: the
+/// paragraph has no line before it, the state's lines from its first on are the ones written over.
+#[test]
+fn my_undo_of_the_first_paragraph_someone_wrote_into_later_tells_that_nothing_was_undone() {
+    let mut rig = Rig::new(2, &text_fixture());
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    rig.peers[0].s.apply(i0, Edit::EditTextLine { page: 0, line: 3, text: "SEVEN eight".into() }).unwrap();
+    rig.settle();
+    rig.peers[0].s.apply(i0, Edit::EditTextBlock { page: 0, block: 0, text: "alpha one two three four five six".into(), style: Default::default() }).unwrap();
+    rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 0, text: "ALPHA one two".into() }).unwrap();
+    rig.settle();
+    assert!(!rig.broken, "{}", rig.why);
+    let want = all_texts(&rig);
+    assert_eq!(want[0][0], "ALPHA one two");
+    assert!(rig.peers[0].s.sync_take_notices(i0).is_empty(), "no step was dropped");
+    rig.peers[0].s.undo(i0).unwrap();
+    assert!(rig.peers[0].s.sync_take_empty_step(i0), "nothing of mine is left in the paragraph");
+    assert_eq!(all_texts(&rig), want);
+    // The older step: the last line comes back.
+    rig.peers[0].s.undo(i0).unwrap();
+    assert!(!rig.peers[0].s.sync_take_empty_step(i0));
+    rig.settle();
+    assert!(!rig.broken, "{}", rig.why);
+    assert_eq!(page_text(&rig.peers[0]).last().unwrap(), "seven eight");
+    assert_eq!(page_look(&rig.peers[1]), page_look(&rig.peers[0]));
+}
+
+/// The neighbour after my paragraph is written like a line my undo state still has inside the paragraph: paired
+/// by text in order, it would be taken for that line, and the other's write would go over only part of my old
+/// paragraph in the state (its other lines staying, so my undo would bring back a mix). The neighbour's text being
+/// on the state's page twice, the state is not guessed at: it is dropped, and that is told.
+#[test]
+fn a_neighbour_written_like_a_line_of_my_old_paragraph_is_not_guessed_in_my_undo_states() {
+    let page = text_fixture_body(
+        "BT /F1 12 Tf 20 270 Td (alpha) Tj ET \
+         BT /F1 12 Tf 20 220 Td (q one) Tj 0 -14 Td (dup line) Tj 0 -14 Td (q two) Tj ET \
+         BT /F1 12 Tf 20 120 Td (dup line) Tj ET BT /F1 12 Tf 20 60 Td (zed) Tj ET",
+    );
+    let mut rig = Rig::new(2, &page);
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    let _ = rig.peers[0].s.sync_take_notices(i0);
+    rig.peers[0].s.apply(i0, Edit::EditTextBlock { page: 0, block: 1, text: "new one\nnew two".into(), style: Default::default() }).unwrap();
+    rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 1, text: "Q ONE".into() }).unwrap();
+    rig.settle();
+    assert!(!rig.broken, "{}", rig.why);
+    assert_eq!(page_look(&rig.peers[0]), page_look(&rig.peers[1]));
+    assert_eq!(rig.peers[0].s.sync_take_notices(i0), [crate::UNDO_DROPPED], "{:?}", page_text(&rig.peers[0]));
+    assert!(matches!(rig.peers[0].s.undo(i0), Err(EditError::NothingToUndo)));
+}
+
+/// Two paragraphs moved (one write each, applied together on the other side) while someone else rewrites one of
+/// them with more lines: everyone ends with the same page, and the undo states of both stay usable.
+#[test]
+fn a_move_of_paragraphs_meets_a_rewrite_of_one_of_them_with_more_lines() {
+    for which in 0..3 {
+        let mut rig = Rig::new(2, &paragraphs_fixture(3));
+        let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+        let text: Vec<ObjectTarget> =
+            rig.peers[0].s.get(i0).unwrap().editable_objects(0).unwrap().iter().map(|o| o.target).filter(|t| t.kind == ObjectKind::Text).collect();
+        assert_eq!(text.len(), 3);
+        rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 5, text: "mine".into() }).unwrap();
+        rig.settle();
+        rig.peers[0].s.apply(i0, Edit::MoveObjects { page: 0, objects: text[..2].to_vec(), offset: [4.0, -3.0] }).unwrap();
+        rig.peers[1]
+            .s
+            .apply(i1, Edit::EditTextBlock { page: 0, block: which, text: "one\ntwo\nthree\nfour".into(), style: Default::default() })
+            .unwrap();
+        rig.settle();
+        assert!(!rig.broken, "{which}: {}", rig.why);
+        assert_eq!(page_look(&rig.peers[0]), page_look(&rig.peers[1]), "{which}");
+        for p in 0..2 {
+            let id = rig.peers[p].id;
+            while rig.peers[p].s.undo(id).is_ok() {
+                rig.settle();
+                assert!(!rig.broken, "{which} undo {p}: {}", rig.why);
+            }
+        }
+        rig.settle();
+        assert!(!rig.broken, "{which}: {}", rig.why);
+        assert_eq!(page_look(&rig.peers[0]), page_look(&rig.peers[1]), "{which} after undo");
+    }
 }

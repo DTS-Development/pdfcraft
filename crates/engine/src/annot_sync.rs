@@ -980,7 +980,7 @@ impl Session {
         let own_placed: Vec<&RemoteAnnot> = current_only.iter().filter(|a| placed.contains(a.annot_id.as_str())).collect();
         if !on_states.is_empty() || !deletes.is_empty() || !before.is_empty() {
             let any_mine = on_states.iter().any(|a| cached_mine.contains(&a.annot_id));
-            for (_, state, ..) in editor.undo.iter_mut().chain(editor.redo.iter_mut()) {
+            for crate::Snapshot { cos: state, .. } in editor.undo.iter_mut().chain(editor.redo.iter_mut()) {
                 let here: HashSet<String> = if any_mine {
                     let mut names = HashSet::new();
                     walk(state, |_, _, _, _, d| names.extend(nm_of(state, d)));
@@ -1062,7 +1062,7 @@ impl Session {
             return Ok(());
         }
         let step = if undo { editor.undo.last() } else { editor.redo.last() };
-        let Some((_, target, ..)) = step else { return Ok(()) };
+        let Some(crate::Snapshot { cos: target, .. }) = step else { return Ok(()) };
         Ok(check_step(&editor.cos, target, actor)?)
     }
 }

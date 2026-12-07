@@ -435,6 +435,10 @@ pub(crate) fn tell_before_step(doc: &mut Document) {
 /// (`judged`): whether it hands the others nothing (see [`UNDO_NOTHING`]). A step nothing came into is not judged: what
 /// hands out nothing there is this side's own (an edit that changed nothing, or one not told as steps), not someone
 /// else's. A rewrite is told otherwise, and comments and form values go by their own channel: those are not judged.
+///
+/// (The mark is broad: any change received, on any page or of any kind, marks every step. So a step of this side's
+/// own that changed nothing, taken after something came in, is told as if someone else's change had taken it back.
+/// The view does not make such steps: it does not write a line with the text it has.)
 pub(crate) fn note_step(doc: &mut Document, judged: bool) {
     if doc.keysync.is_none() {
         return;
@@ -931,19 +935,22 @@ impl Session {
         // The streams the changes replaced, here and in the undo steps they were also put in, are dropped:
         // otherwise every confirmed change from anyone stays in the copy and in each save of it.
         if let Some(editor) = self.doc_mut(id)?.editor.as_mut() {
-            for cos in std::iter::once(&mut editor.cos).chain(editor.undo.iter_mut().map(|s| &mut s.1)).chain(editor.redo.iter_mut().map(|s| &mut s.1)) {
+            for cos in std::iter::once(&mut editor.cos).chain(editor.undo.iter_mut().map(|s| &mut s.cos)).chain(editor.redo.iter_mut().map(|s| &mut s.cos)) {
                 cos.drop_unreferenced_new();
             }
         }
         let done = done?;
         // Other people's changes came into the undo and redo states (an undo of a step they changed since may then
-        // change nothing: see `note_step`).
+        // change nothing: see `note_step`). Not marked on an error: most put nothing in (a blob missing, this side's
+        // own steps not taken first). One that went in and failed after (the view could not be refreshed) is not
+        // marked either: an undo it emptied is then not told as someone else's (rare, and only the notice differs).
+        // One with a step that did not fit comes here and is marked.
         if done > 0
             && !own
             && let Some(editor) = self.doc_mut(id)?.editor.as_mut()
         {
             for step in editor.undo.iter_mut().chain(editor.redo.iter_mut()) {
-                step.4 = true;
+                step.others = true;
             }
         }
         // A step that did not fit was skipped and the rest applied; the host is told to open the room's saved
@@ -997,8 +1004,8 @@ impl Session {
             {
                 if let Some(deg) = op.value.as_ref().and_then(|v| v.as_str()).and_then(|v| v.parse::<i64>().ok()) {
                     for cos in std::iter::once(&mut editor.cos)
-                        .chain(editor.undo.iter_mut().map(|s| &mut s.1))
-                        .chain(editor.redo.iter_mut().map(|s| &mut s.1))
+                        .chain(editor.undo.iter_mut().map(|s| &mut s.cos))
+                        .chain(editor.redo.iter_mut().map(|s| &mut s.cos))
                     {
                         set_turn(cos, &base, id, deg);
                     }
@@ -1035,7 +1042,7 @@ impl Session {
         let notes_done = !notes.is_empty();
         if notes_done {
             for cos in
-                std::iter::once(&mut editor.cos).chain(editor.undo.iter_mut().map(|s| &mut s.1)).chain(editor.redo.iter_mut().map(|s| &mut s.1))
+                std::iter::once(&mut editor.cos).chain(editor.undo.iter_mut().map(|s| &mut s.cos)).chain(editor.redo.iter_mut().map(|s| &mut s.cos))
             {
                 crate::sync_annots::apply(cos, &notes);
             }
