@@ -11247,7 +11247,7 @@ fn my_undo_of_a_line_taken_out_of_a_list_is_not_lost_when_someone_writes_the_nex
 #[ignore]
 fn time_receiving_a_move_of_all_the_text_of_a_page() {
     let only = std::env::var("PAGES").ok().and_then(|v| v.parse::<usize>().ok());
-    let cases = [0, 299, 999].into_iter().filter(|b| only.is_none_or(|o| o == b + 1));
+    let cases = [0, 299, 999, 1999, 9999].into_iter().filter(|b| only.is_none_or(|o| o == b + 1));
     for (blank, (paras, history)) in cases.flat_map(|b| [(20, 0), (20, 10), (40, 0), (40, 10), (80, 0), (80, 10)].map(|c| (b, c))) {
         let lines = paras * 2;
         let mut rig = Rig::new(2, &paragraphs_fixture_after(blank, paras));
@@ -11262,11 +11262,11 @@ fn time_receiving_a_move_of_all_the_text_of_a_page() {
         let moved = text.len();
         rig.peers[0].s.apply(i0, Edit::MoveObjects { page, objects: text, offset: [3.0, -2.0] }).unwrap();
         let ops = rig.peers[0].s.take_sync_ops(i0);
-        let reads = crate::sync_lines::READS.with(|c| c.get());
+        let (reads, walks) = (crate::sync_lines::READS.with(|c| c.get()), pdfcraft_model::page_walks());
         let t = std::time::Instant::now();
         rig.peers[1].s.sync_apply(i1, &ops).unwrap();
         let took = t.elapsed();
-        let reads = crate::sync_lines::READS.with(|c| c.get()) - reads;
+        let (reads, walks) = (crate::sync_lines::READS.with(|c| c.get()) - reads, pdfcraft_model::page_walks() - walks);
         let look = |p: usize| {
             let d = rig.peers[p].s.docs.iter().find(|d| d.id == rig.peers[p].id).unwrap();
             pdfcraft_edit::text_lines(&d.editor.as_ref().unwrap().cos, page).unwrap().into_iter().map(|l| format!("{} | {:?}", l.text, l.origin_xy())).collect::<Vec<_>>()
@@ -11277,7 +11277,42 @@ fn time_receiving_a_move_of_all_the_text_of_a_page() {
         while rig.peers[1].s.undo(i1).is_ok() {
             kept += 1;
         }
-        eprintln!("{} pages, {paras} paragraphs, {history} undo states: {moved} objects, {} ops, {reads} page reads, received in {took:?}; notices {notices:?}, undo steps left {kept}", blank + 1, ops.len());
+        eprintln!("{} pages, {paras} paragraphs, {history} undo states: {moved} objects, {} ops, {reads} page reads, {walks} page-tree walks, received in {took:?}; notices {notices:?}, undo steps left {kept}", blank + 1, ops.len());
+    }
+}
+
+/// A move of the text of the last page of a long document (more pages than the document keeps of the file's objects:
+/// they are read anew after a walk of the tree) walks the page tree once for every write and undo state of it.
+#[test]
+fn a_move_on_the_last_page_of_a_long_document_walks_its_page_tree_once() {
+    for blank in [1999, 9999] {
+        let mut rig = Rig::new(2, &paragraphs_fixture_after(blank, 20));
+        let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+        let page = blank;
+        for i in 0..3 {
+            rig.peers[1].s.apply(i1, Edit::EditTextLine { page, line: 39 - i, text: format!("mine {i}") }).unwrap();
+        }
+        rig.settle();
+        let text: Vec<ObjectTarget> =
+            rig.peers[0].s.get(i0).unwrap().editable_objects(page).unwrap().iter().map(|o| o.target).filter(|t| t.kind == ObjectKind::Text).collect();
+        rig.peers[0].s.apply(i0, Edit::MoveObjects { page, objects: text[..17].to_vec(), offset: [3.0, -2.0] }).unwrap();
+        let ops = rig.peers[0].s.take_sync_ops(i0);
+        assert_eq!(ops.len(), 17);
+        let walks = pdfcraft_model::page_walks();
+        rig.peers[1].s.sync_apply(i1, &ops).unwrap();
+        assert_eq!(pdfcraft_model::page_walks() - walks, 1, "{} pages", blank + 1);
+        // (Older states past the budget may be dropped and told; the nearest takes every write.)
+        rig.peers[1].s.undo(i1).unwrap();
+        rig.settle();
+        assert!(!rig.broken, "{}", rig.why);
+        // My last edit is undone on both sides; the one before stays.
+        let text = |p: &Peer| {
+            let d = p.s.docs.iter().find(|d| d.id == p.id).unwrap();
+            pdfcraft_edit::text_lines(&d.editor.as_ref().unwrap().cos, page).unwrap().into_iter().map(|l| l.text).collect::<Vec<_>>()
+        };
+        let got = text(&rig.peers[0]);
+        assert!(got.iter().any(|l| l == "jumps over the lazy dog 18") && got.iter().any(|l| l == "mine 1"), "{got:?}");
+        assert_eq!(got, text(&rig.peers[1]));
     }
 }
 

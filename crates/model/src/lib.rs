@@ -93,13 +93,21 @@ pub fn page(doc: &Document, index: usize) -> Option<Page> {
     let cached = CACHE.with(|c| {
         let mut c = c.borrow_mut();
         let trees = c.as_mut()?;
-        if let Some(found) = trees.iter().find(|t| t.holds(doc)).and_then(|t| t.page(doc, index)) {
-            return Some(found);
+        if let Some(k) = trees.iter().position(|t| t.holds(doc)) {
+            match trees[k].page(doc, index) {
+                Some(found) => return Some(found),
+                // (Not kept: it would be found first again.)
+                None => drop(trees.remove(k)),
+            }
         }
+        WALKS.with(|w| w.set(w.get() + 1));
         let mut walk = PageTree::new(doc);
+        let mut walked = Walked { root: doc.root(), source: doc.source_identity(), nodes: Vec::new(), leaves: Vec::new() };
         // The catalog too: it names the tree.
-        let nodes = doc.root().map(|r| (r, doc.get(r))).into_iter().collect();
-        walk.walked = Some(Walked { root: doc.root(), nodes, leaves: Vec::new() });
+        if let Some(r) = doc.root() {
+            walked.note(doc, r, &doc.get(r));
+        }
+        walk.walked = Some(walked);
         let all: Vec<Page> = walk.by_ref().collect();
         if let Some(t) = walk.walked.take() {
             if trees.len() >= CACHED_TREES {
@@ -122,15 +130,27 @@ const CACHED_TREES: usize = 4;
 std::thread_local! {
     /// The page trees walked while a [`PageCache`] is on (`None`: off).
     static CACHE: std::cell::RefCell<Option<Vec<Walked>>> = const { std::cell::RefCell::new(None) };
+    /// How many trees [`page`] has walked with the cache on (see [`page_walks`]).
+    static WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many page trees [`page`] has walked on this thread while a [`PageCache`] was on: for tests that pin that a
+/// tree is walked once.
+#[doc(hidden)]
+pub fn page_walks() -> usize {
+    WALKS.with(|w| w.get())
 }
 
 /// While it lives, [`page`] keeps the page trees it walks: many edits of one page of a long document (each looks
 /// the page up, often several times) then walk the tree once, not once a lookup. Nothing of a leaf is kept, only
-/// where it is: the page is read as it is at each lookup. A tree is used again only for a document that has the
-/// same objects for its catalog, every node and every `/Kids` array (the same `Arc`s); otherwise it is walked anew.
+/// where it is: the page is read as it is at each lookup. A tree is used again only for a document that reads the
+/// same for its catalog, every node and every `/Kids` array: one from the same file in which none of them is
+/// changed, or each changed one is the same changed object (a copy of the document, an undo state); and in which
+/// no page up to the one looked up has been changed into something else than a page. Otherwise it is walked anew.
 pub struct PageCache(bool);
 
 impl PageCache {
+    #[must_use = "the cache is on only while the guard lives"]
     pub fn on() -> Self {
         CACHE.with(|c| {
             let mut c = c.borrow_mut();
@@ -154,19 +174,37 @@ impl Drop for PageCache {
 /// A walked page tree: every object it went through but the leaves, and each leaf with what it inherits.
 struct Walked {
     root: Option<ObjRef>,
-    nodes: Vec<(ObjRef, std::sync::Arc<Object>)>,
+    /// The file the objects not changed were read from: in a document from the same one, such an object (not changed
+    /// there either) reads the same. (Not the objects as read: those of the file are read anew once the document's
+    /// cache of them has let them go, as a walk of a long tree does.)
+    source: pdfcraft_cos::SourceIdentity,
+    /// Each object the walk went through but the leaves, with the changed object when it was changed.
+    nodes: Vec<(ObjRef, Option<std::sync::Arc<Object>>)>,
     leaves: Vec<(ObjRef, Inherited)>,
 }
 
 impl Walked {
-    fn holds(&self, doc: &Document) -> bool {
-        doc.root() == self.root && self.nodes.iter().all(|(r, o)| std::sync::Arc::ptr_eq(&doc.get(*r), o))
+    fn note(&mut self, doc: &Document, r: ObjRef, obj: &std::sync::Arc<Object>) {
+        self.nodes.push((r, doc.is_edited(r.num).then(|| obj.clone())));
     }
 
-    /// Leaf `index` as it is now (`Some(None)`: no such page). `None` when the leaf is no longer a page (the tree is
-    /// then walked anew).
+    fn holds(&self, doc: &Document) -> bool {
+        doc.root() == self.root
+            && doc.source_identity() == self.source
+            && self.nodes.iter().all(|(r, o)| match o {
+                None => !doc.is_edited(r.num),
+                Some(o) => doc.is_edited(r.num) && std::sync::Arc::ptr_eq(&doc.get(*r), o),
+            })
+    }
+
+    /// Leaf `index` as it is now (`Some(None)`: no such page). `None` when it or a leaf before it is no longer a
+    /// page (the pages after it would come earlier: the tree is walked anew). A leaf not changed is the page it was.
     fn page(&self, doc: &Document, index: usize) -> Option<Option<Page>> {
         let Some((node, inherited)) = self.leaves.get(index) else { return Some(None) };
+        let is_page = |r: &ObjRef| doc.get(*r).as_dict().is_some_and(|d| !is_pages(d));
+        if !self.leaves[..index].iter().all(|(r, _)| !doc.is_edited(r.num) || is_page(r)) {
+            return None;
+        }
         let obj = doc.get(*node);
         let d = obj.as_dict()?;
         if is_pages(d) {
@@ -257,7 +295,7 @@ impl Iterator for PageTree<'_> {
             let Some(d) = obj.as_dict() else {
                 // (Kept: should it become a page, the tree is another.)
                 if let Some(w) = self.walked.as_mut() {
-                    w.nodes.push((node, obj.clone()));
+                    w.note(self.doc, node, &obj);
                 }
                 continue;
             };
@@ -275,13 +313,13 @@ impl Iterator for PageTree<'_> {
                 }
             }
             if let Some(w) = self.walked.as_mut() {
-                w.nodes.push((node, obj.clone()));
+                w.note(self.doc, node, &obj);
             }
             let owner = match d.get(b"Kids") {
                 Some(Object::Ref(r)) => {
                     let kids = self.doc.get(*r);
                     if let Some(w) = self.walked.as_mut() {
-                        w.nodes.push((*r, kids.clone()));
+                        w.note(self.doc, *r, &kids);
                     }
                     kids
                 }
@@ -368,6 +406,50 @@ mod tests {
         })
         .unwrap();
         assert_eq!(page(&d, 1), None);
+    }
+
+    /// A file of `n` pages in one node, each its own object.
+    fn long_doc(n: usize) -> Document {
+        let kids: String = (0..n).map(|i| format!("{} 0 R ", 3 + i)).collect();
+        let mut objs = vec!["<< /Type /Catalog /Pages 2 0 R >>".to_string(), format!("<< /Type /Pages /Kids [{kids}] /Count {n} /MediaBox [0 0 600 800] >>")];
+        objs.extend((0..n).map(|i| format!("<< /Type /Page /Parent 2 0 R /Rotate {} >>", (i % 4) * 90)));
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offs = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offs.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+        }
+        let x = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for o in offs {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+        Document::open(Arc::new(out)).unwrap()
+    }
+
+    /// A tree longer than the document keeps of the file's objects (they are read anew after a walk) is walked once
+    /// for many lookups, in the document as it is changed and in a copy of it.
+    #[test]
+    fn a_long_page_tree_is_walked_once_with_the_cache_on() {
+        for n in [2000, 10000] {
+            let mut d = long_doc(n);
+            let last = ObjRef { num: 2 + n as u32, generation: 0 };
+            let _on = PageCache::on();
+            let walks = page_walks();
+            for i in 0..20 {
+                assert_eq!(page(&d, n - 1).map(|p| p.obj), Some(last));
+                d.update_dict(last, |dict| dict.set(b"Rotate".to_vec(), Object::Int(90 * (i % 4)))).unwrap();
+                assert_eq!(page(&d, n - 1).unwrap().rotation(&d), 90 * (i % 4));
+                assert_eq!(page(&d.clone(), n - 2).map(|p| p.obj.num), Some(1 + n as u32));
+            }
+            assert_eq!(page_walks() - walks, 1, "{n} pages");
+            assert_eq!(page(&d, n - 1), pages(&d).pop());
+            // A page before it that is no longer a page: the pages after it come one earlier.
+            d.set(ObjRef { num: 3, generation: 0 }, Object::Null);
+            assert_eq!(page(&d, n - 2), pages(&d).pop());
+            assert_eq!(page(&d, n - 1), None);
+        }
     }
 
     #[test]
