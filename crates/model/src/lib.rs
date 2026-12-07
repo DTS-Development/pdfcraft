@@ -87,6 +87,112 @@ pub fn pages(doc: &Document) -> Vec<Page> {
     PageTree::new(doc).collect()
 }
 
+/// Leaf page `index` (0-based) of [`pages`]. While a [`PageCache`] is on, the tree is not walked again for a
+/// document whose tree is the one last walked (only the leaf is read, as it is now).
+pub fn page(doc: &Document, index: usize) -> Option<Page> {
+    let cached = CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let trees = c.as_mut()?;
+        if let Some(found) = trees.iter().find(|t| t.holds(doc)).and_then(|t| t.page(doc, index)) {
+            return Some(found);
+        }
+        let mut walk = PageTree::new(doc);
+        // The catalog too: it names the tree.
+        let nodes = doc.root().map(|r| (r, doc.get(r))).into_iter().collect();
+        walk.walked = Some(Walked { root: doc.root(), nodes, leaves: Vec::new() });
+        let all: Vec<Page> = walk.by_ref().collect();
+        if let Some(t) = walk.walked.take() {
+            if trees.len() >= CACHED_TREES {
+                trees.remove(0);
+            }
+            trees.push(t);
+        }
+        Some(all.into_iter().nth(index))
+    });
+    match cached {
+        Some(found) => found,
+        None => PageTree::new(doc).nth(index),
+    }
+}
+
+/// How many page trees a [`PageCache`] keeps (the working document and the states of an undo list can have
+/// different ones).
+const CACHED_TREES: usize = 4;
+
+std::thread_local! {
+    /// The page trees walked while a [`PageCache`] is on (`None`: off).
+    static CACHE: std::cell::RefCell<Option<Vec<Walked>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// While it lives, [`page`] keeps the page trees it walks: many edits of one page of a long document (each looks
+/// the page up, often several times) then walk the tree once, not once a lookup. Nothing of a leaf is kept, only
+/// where it is: the page is read as it is at each lookup. A tree is used again only for a document that has the
+/// same objects for its catalog, every node and every `/Kids` array (the same `Arc`s); otherwise it is walked anew.
+pub struct PageCache(bool);
+
+impl PageCache {
+    pub fn on() -> Self {
+        CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            let was = c.is_some();
+            if !was {
+                *c = Some(Vec::new());
+            }
+            PageCache(was)
+        })
+    }
+}
+
+impl Drop for PageCache {
+    fn drop(&mut self) {
+        if !self.0 {
+            CACHE.with(|c| *c.borrow_mut() = None);
+        }
+    }
+}
+
+/// A walked page tree: every object it went through but the leaves, and each leaf with what it inherits.
+struct Walked {
+    root: Option<ObjRef>,
+    nodes: Vec<(ObjRef, std::sync::Arc<Object>)>,
+    leaves: Vec<(ObjRef, Inherited)>,
+}
+
+impl Walked {
+    fn holds(&self, doc: &Document) -> bool {
+        doc.root() == self.root && self.nodes.iter().all(|(r, o)| std::sync::Arc::ptr_eq(&doc.get(*r), o))
+    }
+
+    /// Leaf `index` as it is now (`Some(None)`: no such page). `None` when the leaf is no longer a page (the tree is
+    /// then walked anew).
+    fn page(&self, doc: &Document, index: usize) -> Option<Option<Page>> {
+        let Some((node, inherited)) = self.leaves.get(index) else { return Some(None) };
+        let obj = doc.get(*node);
+        let d = obj.as_dict()?;
+        if is_pages(d) {
+            return None;
+        }
+        Some(Some(leaf(*node, d, inherited)))
+    }
+}
+
+fn is_pages(d: &Dict) -> bool {
+    d.name(b"Type") == Some(b"Pages") || (d.contains(b"Kids") && d.name(b"Type") != Some(b"Page"))
+}
+
+/// A leaf page with what it inherits filled in.
+fn leaf(node: ObjRef, d: &Dict, inherited: &Inherited) -> Page {
+    let mut dict = d.clone();
+    for (key, owner) in INHERITABLE.iter().zip(inherited) {
+        if !dict.contains(key)
+            && let Some(value) = owner.as_ref().and_then(|o| o.as_dict()).and_then(|d| d.get(key))
+        {
+            dict.set(key.to_vec(), value.clone());
+        }
+    }
+    Page { obj: node, dict }
+}
+
 // Retain the owner of each inherited value rather than deep-cloning direct Resources on
 // every edge. Only the final Page dictionaries need owned copies of those values.
 type Inherited = [Option<std::sync::Arc<Object>>; 4];
@@ -112,6 +218,8 @@ struct PageTree<'a> {
     // One cursor per ancestor, never one entry per child. This also preserves the first
     // depth-first occurrence's attributes when malformed trees share a child.
     pending: Vec<Children>,
+    /// What the walk went through, when it is kept ([`page`]).
+    walked: Option<Walked>,
 }
 
 impl<'a> PageTree<'a> {
@@ -121,7 +229,7 @@ impl<'a> PageTree<'a> {
             .into_iter()
             .map(|r| Children { owner: std::sync::Arc::new(Object::Array(vec![Object::Ref(r)])), next: 0, inherited: Default::default() })
             .collect();
-        Self { doc, seen: Default::default(), pending }
+        Self { doc, seen: Default::default(), pending, walked: None }
     }
 }
 
@@ -146,32 +254,41 @@ impl Iterator for PageTree<'_> {
                 continue;
             }
             let obj = self.doc.get(node);
-            let Some(d) = obj.as_dict() else { continue };
+            let Some(d) = obj.as_dict() else {
+                // (Kept: should it become a page, the tree is another.)
+                if let Some(w) = self.walked.as_mut() {
+                    w.nodes.push((node, obj.clone()));
+                }
+                continue;
+            };
+            if !is_pages(d) {
+                // What the ancestors give: the leaf's own entries are read with the leaf, as it is at each lookup.
+                if let Some(w) = self.walked.as_mut() {
+                    w.leaves.push((node, parent.inherited.clone()));
+                }
+                return Some(leaf(node, d, &parent.inherited));
+            }
             let mut inherited = parent.inherited.clone();
             for (key, owner) in INHERITABLE.iter().zip(&mut inherited) {
                 if d.contains(key) {
                     *owner = Some(obj.clone());
                 }
             }
-            let is_pages = d.name(b"Type") == Some(b"Pages") || (d.contains(b"Kids") && d.name(b"Type") != Some(b"Page"));
-            if is_pages {
-                let owner = match d.get(b"Kids") {
-                    Some(Object::Ref(r)) => self.doc.get(*r),
-                    Some(Object::Array(_)) => obj.clone(),
-                    _ => continue,
-                };
-                self.pending.push(Children { owner, next: 0, inherited });
-            } else {
-                let mut dict = d.clone();
-                for (key, owner) in INHERITABLE.iter().zip(&inherited) {
-                    if !dict.contains(key)
-                        && let Some(value) = owner.as_ref().and_then(|o| o.as_dict()).and_then(|d| d.get(key))
-                    {
-                        dict.set(key.to_vec(), value.clone());
-                    }
-                }
-                return Some(Page { obj: node, dict });
+            if let Some(w) = self.walked.as_mut() {
+                w.nodes.push((node, obj.clone()));
             }
+            let owner = match d.get(b"Kids") {
+                Some(Object::Ref(r)) => {
+                    let kids = self.doc.get(*r);
+                    if let Some(w) = self.walked.as_mut() {
+                        w.nodes.push((*r, kids.clone()));
+                    }
+                    kids
+                }
+                Some(Object::Array(_)) => obj.clone(),
+                _ => continue,
+            };
+            self.pending.push(Children { owner, next: 0, inherited });
         }
         None
     }
@@ -207,6 +324,50 @@ mod tests {
         }
         out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
         Document::open(Arc::new(out)).unwrap()
+    }
+
+    /// With the cache on, a page is found from the tree walked before but read as it is now; a document whose tree
+    /// changed (or a copy with another tree) is walked anew.
+    #[test]
+    fn a_page_found_with_the_cache_on_is_read_as_it_is_now() {
+        let mut d = doc(180);
+        let root = ObjRef { num: 2, generation: 0 };
+        let leaf = ObjRef { num: 3, generation: 0 };
+        let _on = PageCache::on();
+        assert_eq!(page(&d, 0), pages(&d).into_iter().next());
+        assert_eq!(page(&d, 1), None);
+        // The leaf's own entries: what it has now, and what it inherits once it no longer has it.
+        d.update_dict(leaf, |dict| dict.set(b"Rotate".to_vec(), Object::Int(90))).unwrap();
+        assert_eq!(page(&d, 0).unwrap().rotation(&d), 90);
+        d.update_dict(leaf, |dict| {
+            dict.remove(b"Rotate");
+        })
+        .unwrap();
+        assert_eq!(page(&d, 0).unwrap().rotation(&d), 180);
+        assert_eq!(page(&d, 0), pages(&d).into_iter().next());
+        // Another page: the tree is another.
+        let before = d.clone();
+        let added = d.add(Object::Dict({
+            let mut p = Dict::new();
+            p.set(b"Type".to_vec(), Object::Name(b"Page".to_vec()));
+            p.set(b"Parent".to_vec(), Object::Ref(root));
+            p
+        }));
+        d.update_dict(root, |dict| {
+            dict.set(b"Kids".to_vec(), Object::Array(vec![Object::Ref(leaf), Object::Ref(added)]));
+            dict.set(b"Count".to_vec(), Object::Int(2));
+        })
+        .unwrap();
+        assert_eq!(page(&d, 1).map(|p| p.obj), Some(added));
+        assert_eq!(page(&before, 1), None);
+        assert_eq!(page(&d, 1), pages(&d).into_iter().nth(1));
+        // A page that became a node of the tree is not taken for a page.
+        d.update_dict(added, |dict| {
+            dict.set(b"Type".to_vec(), Object::Name(b"Pages".to_vec()));
+            dict.set(b"Kids".to_vec(), Object::Array(Vec::new()));
+        })
+        .unwrap();
+        assert_eq!(page(&d, 1), None);
     }
 
     #[test]

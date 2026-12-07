@@ -11246,47 +11246,61 @@ fn my_undo_of_a_line_taken_out_of_a_list_is_not_lost_when_someone_writes_the_nex
 #[test]
 #[ignore]
 fn time_receiving_a_move_of_all_the_text_of_a_page() {
-    for (paras, history) in [(20, 0), (20, 10), (40, 0), (40, 10), (80, 0), (80, 10)] {
+    let only = std::env::var("PAGES").ok().and_then(|v| v.parse::<usize>().ok());
+    let cases = [0, 299, 999].into_iter().filter(|b| only.is_none_or(|o| o == b + 1));
+    for (blank, (paras, history)) in cases.flat_map(|b| [(20, 0), (20, 10), (40, 0), (40, 10), (80, 0), (80, 10)].map(|c| (b, c))) {
         let lines = paras * 2;
-        let mut rig = Rig::new(2, &paragraphs_fixture(paras));
+        let mut rig = Rig::new(2, &paragraphs_fixture_after(blank, paras));
         let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+        let page = blank;
         for i in 0..history {
-            rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: i % lines, text: format!("mine {i}") }).unwrap();
+            rig.peers[1].s.apply(i1, Edit::EditTextLine { page, line: i % lines, text: format!("mine {i}") }).unwrap();
         }
         rig.settle();
         let text: Vec<ObjectTarget> =
-            rig.peers[0].s.get(i0).unwrap().editable_objects(0).unwrap().iter().map(|o| o.target).filter(|t| t.kind == ObjectKind::Text).collect();
+            rig.peers[0].s.get(i0).unwrap().editable_objects(page).unwrap().iter().map(|o| o.target).filter(|t| t.kind == ObjectKind::Text).collect();
         let moved = text.len();
-        rig.peers[0].s.apply(i0, Edit::MoveObjects { page: 0, objects: text, offset: [3.0, -2.0] }).unwrap();
+        rig.peers[0].s.apply(i0, Edit::MoveObjects { page, objects: text, offset: [3.0, -2.0] }).unwrap();
         let ops = rig.peers[0].s.take_sync_ops(i0);
         let reads = crate::sync_lines::READS.with(|c| c.get());
         let t = std::time::Instant::now();
         rig.peers[1].s.sync_apply(i1, &ops).unwrap();
         let took = t.elapsed();
         let reads = crate::sync_lines::READS.with(|c| c.get()) - reads;
-        assert_eq!(page_look_of(&rig.peers[0].s, i0), page_look_of(&rig.peers[1].s, i1));
+        let look = |p: usize| {
+            let d = rig.peers[p].s.docs.iter().find(|d| d.id == rig.peers[p].id).unwrap();
+            pdfcraft_edit::text_lines(&d.editor.as_ref().unwrap().cos, page).unwrap().into_iter().map(|l| format!("{} | {:?}", l.text, l.origin_xy())).collect::<Vec<_>>()
+        };
+        assert_eq!(look(0), look(1));
         let notices = rig.peers[1].s.sync_take_notices(i1);
         let mut kept = 0;
         while rig.peers[1].s.undo(i1).is_ok() {
             kept += 1;
         }
-        eprintln!("{paras} paragraphs, {history} undo states: {moved} objects, {} ops, {reads} page reads, received in {took:?}; notices {notices:?}, undo steps left {kept}", ops.len());
+        eprintln!("{} pages, {paras} paragraphs, {history} undo states: {moved} objects, {} ops, {reads} page reads, received in {took:?}; notices {notices:?}, undo steps left {kept}", blank + 1, ops.len());
     }
 }
 
 /// One tall page of `paras` paragraphs of two lines each, a blank line apart.
 fn paragraphs_fixture(paras: usize) -> Vec<u8> {
+    paragraphs_fixture_after(0, paras)
+}
+
+/// [`paragraphs_fixture`]'s page after `blank` pages without text (the page is the last).
+fn paragraphs_fixture_after(blank: usize, paras: usize) -> Vec<u8> {
     let top = 40 + paras * 60;
     let body: String = (0..paras)
         .map(|p| format!("BT /F1 10 Tf 40 {} Td (paragraph {p} the quick brown fox) Tj 0 -12 Td (jumps over the lazy dog {p}) Tj ET\n", top - p * 60))
         .collect();
-    let objs: Vec<Vec<u8>> = vec![
+    let kids: String = (0..blank).map(|b| format!("{} 0 R ", 6 + b)).chain(std::iter::once("4 0 R".to_string())).collect();
+    let mut objs: Vec<Vec<u8>> = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-        format!("<< /Type /Pages /Kids [4 0 R] /Count 1 /MediaBox [0 0 600 {}] >>", top + 40).into_bytes(),
+        format!("<< /Type /Pages /Kids [{kids}] /Count {} /MediaBox [0 0 600 {}] >>", blank + 1, top + 40).into_bytes(),
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
         b"<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Resources << /Font << /F1 3 0 R >> >> >>".to_vec(),
         format!("<< /Length {} >>\nstream\n{body}\nendstream", body.len()).into_bytes(),
     ];
+    objs.extend((0..blank).map(|_| b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> >>".to_vec()));
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::new();
     for (i, o) in objs.iter().enumerate() {
@@ -11426,4 +11440,98 @@ fn a_move_of_paragraphs_meets_a_rewrite_of_one_of_them_with_more_lines() {
         assert!(!rig.broken, "{which}: {}", rig.why);
         assert_eq!(page_look(&rig.peers[0]), page_look(&rig.peers[1]), "{which} after undo");
     }
+}
+
+/// A move whose first paragraph comes out otherwise than its rows say (here two rows drawn on one baseline, read as
+/// one line): the lines the later writes of the same message were aimed at have shifted. That is a resync, as when
+/// the writes come one by one; an undo state of the receiver's is not written on lines read from the shifted page
+/// (they are not the lines the writes were aimed at): it is dropped. (My edit is in the last paragraph: the state
+/// then reads otherwise than the page all along. One that the first write made the same as the page goes on the same.)
+#[test]
+fn a_move_whose_first_paragraph_comes_out_otherwise_drops_my_undo_state_and_resyncs() {
+    let mine = 5;
+    let mut rig = Rig::new(2, &paragraphs_fixture(3));
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: mine, text: "mine".into() }).unwrap();
+    rig.settle();
+    let _ = rig.peers[1].s.sync_take_notices(i1);
+    let text: Vec<ObjectTarget> =
+        rig.peers[0].s.get(i0).unwrap().editable_objects(0).unwrap().iter().map(|o| o.target).filter(|t| t.kind == ObjectKind::Text).collect();
+    rig.peers[0].s.apply(i0, Edit::MoveObjects { page: 0, objects: text, offset: [3.0, -2.0] }).unwrap();
+    let mut ops = rig.peers[0].s.take_sync_ops(i0);
+    assert_eq!(ops.len(), 3);
+    // The first paragraph's second row on the first row's baseline, further right.
+    let SyncOp::Text(crate::sync_lines::TextOp::Para { runs, .. }) = &mut ops[0] else { panic!("{:?}", ops[0]) };
+    let hex = |b: &str| b.bytes().map(|x| format!("{x:02x}")).collect::<String>();
+    let (from, to) = (hex(" 208 Tm"), hex(" 220 Tm"));
+    assert!(runs[1][0].body.contains(&from));
+    runs[1][0].body = runs[1][0].body.replace(&format!("{}{}", hex(" 43"), from), &format!("{}{}", hex(" 196"), to));
+    let got = rig.peers[1].s.sync_apply(i1, &ops);
+    assert!(matches!(&got, Err(EditError::Invalid(m)) if m.starts_with("resync")), "{mine}: {got:?}");
+    assert_eq!(rig.peers[1].s.sync_take_notices(i1), [crate::UNDO_DROPPED], "{mine}");
+}
+
+
+/// Two paragraphs rewritten with more lines and taken together are two paragraph writes with their runs on one page.
+/// Put back after a reset (the side's own steps, see `sync_reapply`), the second goes where the first left its lines:
+/// the page comes out as the person wrote it, and the steps go out again.
+#[test]
+fn two_paragraph_rewrites_with_more_lines_put_back_after_a_reset_come_out_as_written() {
+    let mut a = Session::new().with_clock(|| 1_700_000_000);
+    let mut b = Session::new().with_clock(|| 1_700_000_000);
+    let ai = a.open("p.pdf", None, Arc::new(paragraphs_fixture(3)), None).unwrap();
+    let bi = b.open("p.pdf", None, Arc::new(paragraphs_fixture(3)), None).unwrap();
+    a.sync_keys_start_at(ai, FIRST_LEASED_ID).unwrap();
+    b.sync_keys_start_at(bi, FIRST_LEASED_ID + 1000).unwrap();
+    b.apply(bi, Edit::EditTextBlock { page: 0, block: 0, text: "a one\na two\na three".into(), style: Default::default() }).unwrap();
+    b.apply(bi, Edit::EditTextBlock { page: 0, block: 1, text: "b one\nb two\nb three".into(), style: Default::default() }).unwrap();
+    let want = look_at(&b, bi);
+    let pending = b.take_sync_ops(bi);
+    let paras = pending.iter().filter(|o| matches!(o, SyncOp::Text(crate::sync_lines::TextOp::Para { runs, lines, .. }) if runs.len() == lines.len() && lines.len() == 3)).count();
+    assert_eq!(paras, 2, "{pending:?}");
+    // The room's copy is the file as it was (B's steps never came in).
+    let copy = a.save_bytes(ai).unwrap();
+    b.reload(bi, copy).unwrap();
+    b.sync_keys_start_meta(bi, FIRST_LEASED_ID + 1100, a.sync_meta(ai).as_deref()).unwrap();
+    assert_eq!(b.sync_reapply(bi, &pending).unwrap(), pending.len());
+    assert_eq!(look_at(&b, bi), want);
+    let again = b.take_sync_ops(bi);
+    a.sync_apply(ai, &again).unwrap();
+    assert_eq!(look_at(&a, ai), want);
+}
+
+
+/// [`a_move_of_many_paragraphs_is_received_with_one_page_read_and_one_budget`] when my undo state is not the page
+/// the writes make (my edit is in a paragraph not moved): the state is read and written once a write, on the page's
+/// lines as each write before left them (read once each, from the page as it was with those writes put in again).
+/// What that costs, pinned: about two page reads a write.
+#[test]
+fn a_move_of_paragraphs_around_my_edit_reads_my_state_once_a_write() {
+    let mut rig = Rig::new(2, &paragraphs_fixture(20));
+    let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+    rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 39, text: "mine".into() }).unwrap();
+    rig.settle();
+    let text: Vec<ObjectTarget> =
+        rig.peers[0].s.get(i0).unwrap().editable_objects(0).unwrap().iter().map(|o| o.target).filter(|t| t.kind == ObjectKind::Text).collect();
+    assert_eq!(text.len(), 20);
+    rig.peers[0].s.apply(i0, Edit::MoveObjects { page: 0, objects: text[..19].to_vec(), offset: [3.0, -2.0] }).unwrap();
+    let ops = rig.peers[0].s.take_sync_ops(i0);
+    assert_eq!(ops.len(), 19);
+    let reads = crate::sync_lines::READS.with(|c| c.get());
+    let t = std::time::Instant::now();
+    rig.peers[1].s.sync_apply(i1, &ops).unwrap();
+    let took = t.elapsed();
+    let reads = crate::sync_lines::READS.with(|c| c.get()) - reads;
+    eprintln!("{} writes around my edit: {reads} page reads, {took:?}", ops.len());
+    // The state once a write, the page as each write before left it once (not before the first), the page after.
+    assert_eq!(reads, 19 + 18 + 1);
+    assert!(rig.peers[1].s.sync_take_notices(i1).is_empty());
+    assert_eq!(page_look(&rig.peers[0]), page_look(&rig.peers[1]));
+    // My edit is still mine to undo; the moved paragraphs stay where they were moved.
+    rig.peers[1].s.undo(i1).unwrap();
+    assert!(!rig.peers[1].s.sync_take_empty_step(i1));
+    rig.settle();
+    assert!(!rig.broken, "{}", rig.why);
+    assert_eq!(page_text(&rig.peers[0]).last().unwrap(), "jumps over the lazy dog 19");
+    assert_eq!(page_look(&rig.peers[0]), page_look(&rig.peers[1]));
 }

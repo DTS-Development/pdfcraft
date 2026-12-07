@@ -58,7 +58,7 @@ fn content_hash(cos: &Cos, img: &PageImage, hashes: &mut Hashes) -> String {
 
 /// The part of the page a picture shows when it is not cropped: the page's crop box.
 fn page_box(cos: &Cos, page: usize) -> Option<[f64; 4]> {
-    pdfcraft_model::pages(cos).get(page).map(|p| p.crop(cos))
+    pdfcraft_model::page(cos, page).map(|p| p.crop(cos))
 }
 
 /// The page's pictures (not added items) with their [`pdfcraft_edit::page_images`] index.
@@ -74,7 +74,7 @@ fn kept_ids(cos: &Cos, p: &pdfcraft_model::Page, count: usize) -> Option<Vec<u64
 
 /// The names of page `page`'s pictures: kept ones, or their places (1, 2, …) when the page keeps none.
 fn ids_of(cos: &Cos, page: usize, count: usize) -> Option<Vec<u64>> {
-    ids_in(cos, &pdfcraft_model::pages(cos).into_iter().nth(page)?, count)
+    ids_in(cos, &pdfcraft_model::page(cos, page)?, count)
 }
 
 /// [`ids_of`] of a page already found.
@@ -91,7 +91,7 @@ fn int_list(cos: &Cos, page: &pdfcraft_model::Page, key: &[u8]) -> Vec<u64> {
 
 /// Keep the names of page `page`'s pictures, and `gone` among those deleted.
 fn keep_ids(cos: &mut Cos, page: usize, ids: &[u64], gone: Option<u64>) {
-    let Some(p) = pdfcraft_model::pages(cos).into_iter().nth(page) else { return };
+    let Some(p) = pdfcraft_model::page(cos, page) else { return };
     let mut was = int_list(cos, &p, GONE);
     if let Some(g) = gone.filter(|g| !was.contains(g)) {
         was.push(g);
@@ -194,7 +194,7 @@ pub(crate) fn names_after_delete(cos: &Cos, page: usize, index: usize) -> Option
     let mut ids = ids_of(cos, page, pics.len())?;
     let at = pics.iter().position(|(i, _)| *i == index)?;
     let gone = ids.remove(at);
-    Some((pdfcraft_model::pages(cos).into_iter().nth(page)?.obj, ids, gone))
+    Some((pdfcraft_model::page(cos, page)?.obj, ids, gone))
 }
 
 /// Keep the names [`names_after_delete`] gave, when the page now draws that many pictures (the delete was done).

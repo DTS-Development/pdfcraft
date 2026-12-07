@@ -123,7 +123,7 @@ pub(crate) fn font_hash(doc: &Document, font: &Object) -> String {
 
 /// The fonts of page `page`'s resources: resource name and the object it holds.
 pub(crate) fn page_fonts(doc: &Document, page: usize) -> Vec<(String, Object)> {
-    let Some(p) = pdfcraft_model::pages(doc).into_iter().nth(page) else { return Vec::new() };
+    let Some(p) = pdfcraft_model::page(doc, page) else { return Vec::new() };
     let Some(res) = p.dict.get(b"Resources").and_then(|r| doc.resolve(r).as_dict().cloned()) else { return Vec::new() };
     let Some(fonts) = res.get(b"Font").and_then(|r| doc.resolve(r).as_dict().cloned()) else { return Vec::new() };
     fonts.iter().map(|(k, v)| (String::from_utf8_lossy(k).into_owned(), v.clone())).collect()

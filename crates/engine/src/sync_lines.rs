@@ -324,7 +324,7 @@ pub(crate) fn refuse_item_text(doc: &crate::Document, edit: &crate::Edit) -> Res
 type ItemMap = Option<(Vec<usize>, Vec<Option<usize>>)>;
 
 fn item_map(cos: &pdfcraft_cos::Document, page: usize) -> ItemMap {
-    let entries = pdfcraft_model::pages(cos).get(page).and_then(|p| p.dict.get(b"Contents").cloned())?;
+    let entries = pdfcraft_model::page(cos, page).and_then(|p| p.dict.get(b"Contents").cloned())?;
     let entries = match &*cos.resolve(&entries) {
         pdfcraft_cos::Object::Array(a) => a.clone(),
         _ => vec![entries],
@@ -749,6 +749,14 @@ fn write_step(
     }
 }
 
+/// The working page before a write of a run after the first (see `apply_text`): how it looked, and the baseline's ids
+/// and texts as the writes before had left them.
+struct Mark {
+    look: Option<Look>,
+    ids: Vec<u64>,
+    texts: Vec<String>,
+}
+
 /// Put the text steps of `ops` into the working document and every undo and redo state. The page lines
 /// follow (unless `own`: the steps are the user's, the next take sends them). A step that finds no line
 /// (the page or the line is gone) is skipped; one the document refuses is reported through `desync`.
@@ -759,6 +767,9 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
     }
     let mut done = 0;
     let _exact = pdfcraft_edit::ExactText::on(true);
+    // Each write looks its page up several times (the edit, the fonts, the look), in the working document and in the
+    // states: the page tree is walked once, not each time (a move of many paragraphs on a page of a long document).
+    let pages_found = pdfcraft_model::PageCache::on();
     let mut budget = Budget::new();
     let mut k = 0;
     while let Some(&step) = steps.get(k) {
@@ -798,7 +809,7 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
             }
             let changes = editor.cos.changes_since(&before);
             budget.arm();
-            let cost = Budget::cost(tbl.texts.len(), pages);
+            let cost = Budget::cost(tbl.texts.len(), pages, 1);
             // The same in the older states, on the lines they have there (see `locate_in`); a state that holds the page
             // as it was takes what was written (see `take_changes`), one whose page reads the same is written the same.
             editor.put_in_lists(|list, s| {
@@ -840,15 +851,21 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
         // together: the page is read once for all of them, not once each, and so is a state that holds the page as it
         // was (`take_changes`). Each is still written as it would be alone, in order, here and in the states, so the
         // page and the states come out the same however the changes are batched.
+        // (So when every write comes out as its rows say. When one does not, the run ends in a resync, as one by one;
+        // only on the way there it differs: the later writes of the run still go in here, where one by one they found
+        // their lines no more, and a state that needs the page's lines between is dropped, see `Mark`.)
+        // (`own`, the person's steps put back after the others': one by one the baseline did not move, so a second
+        // write of the run went at the place its lines had before the first. A take can hold several such writes on a
+        // page that change its number of lines (paragraphs rewritten with more or fewer lines, then taken together);
+        // in a run each goes where the writes before left its lines, which is where the person wrote it.)
         let was = page_look(&editor.cos, page);
         // (Only when there are states to take it.)
         let (before, reads) = (editor.cos.clone(), if editor.undo.is_empty() && editor.redo.is_empty() { None } else { read_nums(&editor.cos, page) });
         // The baseline's ids and texts as the writes leave them.
         let (mut ids, mut texts) = (tbl.ids.clone(), tbl.texts.clone());
         let mut wrote: Vec<(&TextOp, usize, usize)> = Vec::new();
-        // Before each write after the first, for the states (when there are any): how the page looked, and the
-        // document then, read only if a state needs the page's lines as they were there (see below).
-        let mut marks: Vec<(Option<Look>, pdfcraft_cos::Document, Vec<u64>)> = Vec::new();
+        // Before each write after the first, for the states (when there are any).
+        let mut marks: Vec<Mark> = Vec::new();
         let states = !(editor.undo.is_empty() && editor.redo.is_empty());
         let mut next_step = Some(step);
         while let Some(step) = next_step.take() {
@@ -867,17 +884,21 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
                     st.desync.get_or_insert(format!("text step {step:?} finds no such line or paragraph here"));
                 }
                 Some((x, y)) => {
-                    let mark = (states && !wrote.is_empty()).then(|| (page_look(&editor.cos, page), editor.cos.clone(), ids.clone()));
+                    let mark = (states && !wrote.is_empty())
+                        .then(|| Mark { look: page_look(&editor.cos, page), ids: ids.clone(), texts: texts.clone() });
+                    // (The texts and paragraphs are those of the run's baseline, not of the page as the writes before left
+                    // it: a write in the run brings its runs and does not read them, see `write_step`.)
+                    debug_assert!(wrote.is_empty() || with_runs(step));
                     match write_step(&mut editor.cos, page, step, &st.blobs, x, y, &tbl.texts, &tbl.blocks) {
                         Err(e) => {
                             st.desync.get_or_insert(format!("text step {step:?} was refused: {e}"));
                         }
                         Ok(()) => {
                             marks.extend(mark);
-                        if let TextOp::Para { seed, lines, .. } = step {
-                            ids.splice(x..y, made(*seed, lines.len()));
-                            texts.splice(x..y, lines.iter().cloned());
-                        }
+                            if let TextOp::Para { seed, lines, .. } = step {
+                                ids.splice(x..y, made(*seed, lines.len()));
+                                texts.splice(x..y, lines.iter().cloned());
+                            }
                             wrote.push((step, x, y));
                         }
                     }
@@ -898,10 +919,14 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
         // (`take_changes`); one whose page only reads the same is written the same way, without reading it.
         let changes = editor.cos.changes_since(&before);
         budget.arm();
-        let cost = Budget::cost(tbl.texts.len(), pages) * wrote.len() as u64;
+        let cost = Budget::cost(tbl.texts.len(), pages, wrote.len());
         let blobs = &st.blobs;
-        // The page's lines before each write after the first (with the ids they had then), read when a state needs them.
+        // The page's lines before each write after the first (with the ids they had then), read when a state needs them:
+        // from the page as it was, with the writes before put in again (a write comes out the same each time it is
+        // made; that copies of the room agree byte for byte rests on it too). `replay` is that page and how many of the
+        // writes it has; a state that needs an earlier one starts it again.
         let mut lines_at: Vec<Option<PageLines>> = vec![None; marks.len()];
+        let mut replay: Option<(pdfcraft_cos::Document, usize)> = None;
         editor.put_in_lists(|list, s| {
             if reads.as_ref().is_some_and(|r| s.take_changes(&before, &changes, r)) {
                 return true;
@@ -918,10 +943,26 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
                 let tbl = match i.checked_sub(1) {
                     None => &tbl,
                     Some(m) => {
-                        let (look, cos, ids) = &marks[m];
+                        let Mark { look, ids, texts } = &marks[m];
                         same = look.as_ref().is_some_and(|w| page_look(s, pg).is_some_and(|l| same_look(&l, w)));
                         if lines_at[m].is_none() && !same {
+                            if replay.as_ref().is_none_or(|(_, n)| *n > m + 1) {
+                                replay = Some((before.clone(), 0));
+                            }
+                            let Some((cos, n)) = replay.as_mut() else { return false };
+                            while *n <= m {
+                                let (step, x, y) = wrote[*n];
+                                if write_step(cos, page, step, blobs, x, y, &tbl.texts, &tbl.blocks).is_err() {
+                                    return false;
+                                }
+                                *n += 1;
+                            }
                             let Some(now) = read_page(cos, page) else { return false };
+                            // A write before came out otherwise than its rows say (the run ends in a resync): the lines
+                            // this one was aimed at are not where the ids put them. The state is not guessed at.
+                            if now.texts != *texts {
+                                return false;
+                            }
                             lines_at[m] = Some(PageLines { ids: ids.clone(), ..fresh(&now) });
                         }
                         match &lines_at[m] {
@@ -971,6 +1012,7 @@ pub(crate) fn apply_text(doc: &mut crate::Document, ops: &[SyncOp], own: bool) -
         }
         st.lines.insert(step.page(), next);
     }
+    drop(pages_found);
     if done > 0 {
         let was_seen = doc.keysync.as_ref().is_some_and(|st| st.seen == doc.generation);
         doc.generation += 1;
@@ -1133,7 +1175,7 @@ fn read_from(cos: &pdfcraft_cos::Document, dict: &pdfcraft_cos::Dict) -> Look {
 /// add the font numbers here then.
 fn read_nums(cos: &pdfcraft_cos::Document, page: usize) -> Option<Vec<u32>> {
     use pdfcraft_cos::Object;
-    let p = pdfcraft_model::pages(cos).into_iter().nth(page)?;
+    let p = pdfcraft_model::page(cos, page)?;
     let raw = cos.get(p.obj);
     let dict = raw.as_dict()?;
     let mut nums = vec![p.obj.num];
@@ -1151,7 +1193,7 @@ fn read_nums(cos: &pdfcraft_cos::Document, page: usize) -> Option<Vec<u32>> {
 
 /// [`read_from`] page `page` of `cos`.
 fn page_look(cos: &pdfcraft_cos::Document, page: usize) -> Option<Look> {
-    pdfcraft_model::pages(cos).into_iter().nth(page).map(|p| read_from(cos, &p.dict))
+    pdfcraft_model::page(cos, page).map(|p| read_from(cos, &p.dict))
 }
 
 /// Where the page with id `id` is in an undo or redo state, and whether it reads as `was` (then its text is the one
@@ -1196,8 +1238,9 @@ fn same_contents(a: &pdfcraft_cos::Document, pa: &pdfcraft_cos::Dict, b: &pdfcra
 /// what was just undone can still be redone.
 ///
 /// Counted, not timed: a state's cost is estimated from the page's lines and the document's pages (release
-/// measurements: about 20 µs a line to read, locate and write, and 14 µs a page for the page-tree walks), so the
-/// same steps keep the same states on every machine, in tests, and in wasm, which has no clock.
+/// measurements: about 20 µs a line to read, locate and write, and 4 µs a page to find the page in a state, once for
+/// a run of writes), so the same steps keep the same states on every machine, in tests, and in wasm, which has no
+/// clock.
 const STATE_BUDGET_US: u64 = 50_000;
 
 /// The share of [`STATE_BUDGET_US`] a received change has left, for the undo and redo lists together.
@@ -1212,9 +1255,10 @@ impl Budget {
         Budget { left: STATE_BUDGET_US, first: [true; 2] }
     }
 
-    /// What writing one step into a state costs, on a page of `lines` lines in a document of `pages` pages.
-    fn cost(lines: usize, pages: usize) -> u64 {
-        200 + 20 * lines as u64 + 14 * pages as u64
+    /// What writing `writes` steps (a run written together) into a state costs, on a page of `lines` lines in a
+    /// document of `pages` pages: the page is found once for the run ([`pdfcraft_model::PageCache`]).
+    fn cost(lines: usize, pages: usize, writes: usize) -> u64 {
+        4 * pages as u64 + writes as u64 * (200 + 20 * lines as u64)
     }
 
     /// The next step (or run of steps written together) begins: the nearest states are to take it too.

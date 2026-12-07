@@ -90,7 +90,7 @@ fn spans(doc: &Document, page: &pdfcraft_model::Page) -> (Pieces, Vec<Op>, Vec<S
 
 /// The decorations on page `page` (0-based), in content order.
 pub fn decos(doc: &Document, page: usize) -> Vec<Deco> {
-    let Some(p) = pdfcraft_model::pages(doc).into_iter().nth(page) else { return Vec::new() };
+    let Some(p) = pdfcraft_model::page(doc, page) else { return Vec::new() };
     spans(doc, &p).2.into_iter().map(|(d, _)| d).collect()
 }
 
@@ -101,7 +101,7 @@ pub fn decos_all(doc: &Document) -> Vec<Vec<Deco>> {
 
 /// Remove the decorations at these places of [`decos`]' list.
 pub fn remove_decos(doc: &mut Document, page: usize, which: &[usize]) -> Result<(), EditError> {
-    let p = pdfcraft_model::pages(doc).into_iter().nth(page).ok_or(EditError::NoSuchPage(page))?;
+    let p = pdfcraft_model::page(doc, page).ok_or(EditError::NoSuchPage(page))?;
     let (pieces, ops, found) = spans(doc, &p);
     let drop: std::collections::HashSet<usize> = which.iter().filter_map(|k| found.get(*k)).flat_map(|(_, r)| r.clone()).collect();
     if drop.is_empty() {
@@ -116,7 +116,7 @@ pub fn remove_decos(doc: &mut Document, page: usize, which: &[usize]) -> Result<
 
 /// Draw `deco` on top of page `page` (0-based), in a stream of its own.
 pub fn add_deco(doc: &mut Document, page: usize, deco: &Deco) -> Result<(), EditError> {
-    let p = pdfcraft_model::pages(doc).into_iter().nth(page).ok_or(EditError::NoSuchPage(page))?;
+    let p = pdfcraft_model::page(doc, page).ok_or(EditError::NoSuchPage(page))?;
     let m: Vec<String> = deco.ctm.iter().map(|v| fmt(*v)).collect();
     let mut content = format!("q {} cm /PCDeco BMC\n", m.join(" ")).into_bytes();
     content.extend_from_slice(&deco.ops);
