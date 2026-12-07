@@ -594,10 +594,20 @@ pub(crate) fn diff_text(st: &mut KeySync, cos: &pdfcraft_cos::Document) -> Vec<T
                 let nbk = &now.blocks[bi];
                 let obk = &old.blocks[bi];
                 let changed = pairs.iter().any(|(i, _)| *i == bi) && sig(&old, bi) != sig(&now_t, bi);
-                // A line that only moved is not a text change: it goes as a run.
+                // A paragraph whose lines moved (a move of the page's text) is written anew where it now is, on its
+                // own: a line edit someone makes meanwhile then meets only its paragraph.
                 if obk.len() == nbk.len() && obk.iter().zip(nbk).any(|(o, n)| !same_place(&old.pos[*o], &now.pos[*n])) {
-                    fits = false;
-                    break;
+                    let seed = st.ids.take();
+                    made.push(TextOp::Para {
+                        page: pid,
+                        old: obk.iter().map(|l| old.ids[*l]).collect(),
+                        seed,
+                        lines: now.block_lines(bi),
+                        at: places(&now.pos, nbk),
+                        runs: wire_rows(st, cos, pi, &now, nbk, &mut wire),
+                    });
+                    ids.extend((0..nbk.len()).map(|k| line_id(seed, k)));
+                    continue;
                 }
                 if !changed {
                     if obk.len() != nbk.len() {
@@ -978,7 +988,13 @@ pub(crate) fn before_edit(doc: &mut crate::Document, edit: &crate::Edit) {
     if doc.keysync.is_none() {
         return;
     }
-    if let crate::Edit::EditTextLine { page, .. } | crate::Edit::EditTextBlock { page, .. } = edit {
+    // A move of the page's own text lines changes them as a text edit does: their new places go out as line steps.
+    let text_page = match edit {
+        crate::Edit::EditTextLine { page, .. } | crate::Edit::EditTextBlock { page, .. } => Some(page),
+        crate::Edit::MoveObjects { page, objects, .. } if objects.iter().any(|o| o.kind == pdfcraft_edit::ObjectKind::Text) => Some(page),
+        _ => None,
+    };
+    if let Some(page) = text_page {
         let told = crate::Session::diff_sync(doc);
         if let Some(st) = doc.keysync.as_mut() {
             st.stash.extend(told);

@@ -11014,3 +11014,130 @@ fn my_undo_of_a_line_someone_wrote_over_later_tells_that_nothing_was_undone() {
     rig.peers[1].s.redo(i1).unwrap();
     assert!(!rig.peers[1].s.sync_take_empty_step(i1));
 }
+
+/// What page 1 draws as one editor sees it: its lines (text, font, place), its own pictures and its added items.
+type Whole = (Vec<String>, Vec<(Vec<f64>, String)>, Vec<String>);
+
+/// Page 1 as one editor sees it (see [`Whole`]).
+fn page_whole(p: &Peer) -> Whole {
+    let d = p.s.get(p.id).unwrap();
+    let added = d.added().iter().filter(|a| a.page == 0).map(|a| format!("{:?}", a.content)).collect();
+    (page_look(p), page_pictures(p), added)
+}
+
+/// Every edit the Select mode makes (moving text, pictures and added items, alone or together; a picture's own box,
+/// turn, flip, crop, replacement and delete; an added item resized or deleted) reaches the other editor, and so does its undo:
+/// both end the same, with no reset (but for the undo of a picture's delete, which opens the room's copy again).
+#[test]
+fn select_mode_edits_reach_the_other_editor_and_so_do_their_undos() {
+    let note = || Edit::AddText { page: 0, text: AddedText { rect: [150.0, 200.0, 250.0, 220.0], text: "Note".into(), ..Default::default() } };
+    let kinds = |p: &Peer, k: &[ObjectKind]| -> Vec<ObjectTarget> {
+        p.s.get(p.id).unwrap().editable_objects(0).unwrap().iter().map(|o| o.target).filter(|t| k.contains(&t.kind)).collect()
+    };
+    type Make = Box<dyn Fn(&Peer) -> Edit>;
+    let mv = |k: &'static [ObjectKind]| -> Make { Box::new(move |p: &Peer| Edit::MoveObjects { page: 0, objects: kinds(p, k), offset: [10.0, -5.0] }) };
+    let one_line: Make = Box::new(move |p: &Peer| Edit::MoveObjects { page: 0, objects: kinds(p, &[ObjectKind::Text])[..1].to_vec(), offset: [0.0, 30.0] });
+    let pic = |change: fn() -> ImageEdit| -> Make { Box::new(move |_: &Peer| Edit::EditPageImage { page: 0, index: 1, change: change() }) };
+    let added_index = |p: &Peer| p.s.get(p.id).unwrap().added().iter().position(|a| a.page == 0).unwrap();
+    let cases: Vec<(&str, Make)> = vec![
+        ("text moved", mv(&[ObjectKind::Text])),
+        ("one line moved", one_line),
+        ("picture moved", mv(&[ObjectKind::Image])),
+        ("added item moved", mv(&[ObjectKind::Added])),
+        ("all moved", mv(&[ObjectKind::Text, ObjectKind::Image, ObjectKind::Added])),
+        ("picture box", pic(|| ImageEdit::Move([100.0, 20.0, 160.0, 70.0]))),
+        ("picture turned", pic(|| ImageEdit::Rotate(1))),
+        ("picture flipped", pic(|| ImageEdit::Flip { horizontal: true })),
+        ("picture cropped", pic(|| ImageEdit::Crop([100.0, 20.0, 120.0, 50.0]))),
+        ("picture replaced", pic(|| ImageEdit::Replace { name: "q.png".into(), bytes: quadrant_png() })),
+        ("picture deleted", pic(|| ImageEdit::Delete)),
+        (
+            "added item resized",
+            Box::new(move |p: &Peer| {
+                let i = added_index(p);
+                let a = &p.s.get(p.id).unwrap().added()[i];
+                Edit::UpdateContent { page: 0, index: i, content: a.content.with_rect([150.0, 190.0, 290.0, 230.0]) }
+            }),
+        ),
+        ("added item deleted", Box::new(move |p: &Peer| Edit::DeleteContent { page: 0, index: added_index(p) })),
+    ];
+    let mut bad = Vec::new();
+    for (what, make) in &cases {
+        let mut rig = Rig::new(2, &picture_fixture());
+        let i0 = rig.peers[0].id;
+        rig.peers[0].s.apply(i0, note()).unwrap();
+        rig.settle();
+        let before = page_whole(&rig.peers[0]);
+        let edit = make(&rig.peers[0]);
+        rig.peers[0].s.apply(i0, edit).unwrap();
+        rig.settle();
+        let (a, b) = (page_whole(&rig.peers[0]), page_whole(&rig.peers[1]));
+        if rig.broken {
+            bad.push(format!("{what}: reset ({})", rig.why));
+            continue;
+        }
+        if a == before {
+            bad.push(format!("{what}: the edit changed nothing"));
+        }
+        if a.0 != b.0 || !same_pictures(&a.1, &b.1) || a.2 != b.2 {
+            bad.push(format!("{what}: the sides differ\n  0: {a:?}\n  1: {b:?}"));
+            continue;
+        }
+        rig.peers[0].s.undo(i0).unwrap();
+        assert!(!rig.peers[0].s.sync_take_empty_step(i0), "{what}: undo");
+        rig.settle();
+        let (a, b) = (page_whole(&rig.peers[0]), page_whole(&rig.peers[1]));
+        if *what == "picture deleted" {
+            // A picture that comes back has no name the others know: the room's copy is opened again (see `sync_objs`).
+            assert!(rig.broken, "{what}: the undo is told as a reset");
+        } else if rig.broken {
+            bad.push(format!("{what}: undo reset ({})", rig.why));
+        } else if a.0 != b.0 || !same_pictures(&a.1, &b.1) || a.2 != b.2 {
+            bad.push(format!("{what}: after the undo the sides differ\n  0: {a:?}\n  1: {b:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// A move of text lines while someone else writes on the page: both sides end the same with every line's text kept.
+/// When the other writes in another paragraph, the mover's undo, made after that came in, takes the move back (it is
+/// not told that nothing was undone). A write in the moved paragraph itself meets the move as a line edit meets a
+/// paragraph write: the later one wins that paragraph, and the move's undo state goes as that write's does.
+#[test]
+fn a_move_of_text_lines_amid_someone_elses_writing_converges_and_its_undo_is_a_real_step() {
+    for same_paragraph in [false, true] {
+        let mut rig = Rig::new(2, &text_fixture());
+        let (i0, i1) = (rig.peers[0].id, rig.peers[1].id);
+        rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 3, text: "SEVEN eight".into() }).unwrap();
+        rig.settle();
+        let before = page_look(&rig.peers[0]);
+        // The first paragraph's text object, or both.
+        let text: Vec<ObjectTarget> =
+            rig.peers[0].s.get(i0).unwrap().editable_objects(0).unwrap().iter().map(|o| o.target).filter(|t| t.kind == ObjectKind::Text).collect();
+        let objects = if same_paragraph { text } else { text[..1].to_vec() };
+        rig.peers[0].s.apply(i0, Edit::MoveObjects { page: 0, objects, offset: [10.0, -5.0] }).unwrap();
+        // At the same time the other writes a line of the second paragraph.
+        rig.peers[1].s.apply(i1, Edit::EditTextLine { page: 0, line: 2, text: "BETA six".into() }).unwrap();
+        rig.settle();
+        assert!(!rig.broken, "{}", rig.why);
+        assert_eq!(page_look(&rig.peers[0]), page_look(&rig.peers[1]), "same paragraph: {same_paragraph}");
+        assert_eq!(page_text(&rig.peers[0]), vec!["alpha one two", "three four five", "BETA six", "SEVEN eight"]);
+        assert_ne!(page_look(&rig.peers[0])[0], before[0], "moved");
+        if same_paragraph {
+            // The line edit is later and wins the second paragraph: it stays where the other had it.
+            let place = |l: &String| l.rsplit('|').next().unwrap().split(',').take(2).collect::<String>();
+            assert_eq!(page_look(&rig.peers[0])[2..].iter().map(place).collect::<Vec<_>>(), before[2..].iter().map(place).collect::<Vec<_>>());
+            // The undo state cannot take that write (its lines are not where the baseline has them) and goes, as it does
+            // after any paragraph write someone wrote into meanwhile.
+            assert!(matches!(rig.peers[0].s.undo(i0), Err(EditError::NothingToUndo)));
+            continue;
+        }
+        rig.peers[0].s.undo(i0).unwrap();
+        assert!(!rig.peers[0].s.sync_take_empty_step(i0), "the move is taken back");
+        rig.settle();
+        assert!(!rig.broken, "{}", rig.why);
+        assert_eq!(page_look(&rig.peers[0]), page_look(&rig.peers[1]));
+        assert_eq!(page_look(&rig.peers[0])[..2], before[..2], "the first paragraph is back where it was");
+    }
+}
+
