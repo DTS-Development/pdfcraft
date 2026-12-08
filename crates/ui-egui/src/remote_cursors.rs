@@ -34,7 +34,8 @@ pub const MAX_NAME_CHARS: usize = 40;
 /// The server drops a `pos` longer than 1024 UTF-16 units of JSON; the quads and typed text that
 /// don't fit under this are left off.
 const MAX_POS_CHARS: usize = 1000;
-/// Longest typed text sent or read, in UTF-16 units of its JSON string (as in GridCraft).
+/// Longest typed text sent, in UTF-16 units of its JSON string (as in GridCraft). Text read from
+/// the others is held to as many characters (a bound, not the server's measure).
 pub const MAX_TYPING_UNITS: usize = 600;
 /// The widest the bubble of typed text is drawn, and the tallest (in points of the screen).
 const BUBBLE_WIDTH: f32 = 260.0;
@@ -92,7 +93,7 @@ fn typing_text(s: &str, at: Option<usize>, room: usize) -> String {
         if at == Some(i) {
             caret = Some(kept.len());
         }
-        if !c.is_control() || matches!(c, '\n' | '\t') {
+        if shown(c, true) {
             kept.push(c);
         }
     }
@@ -100,7 +101,8 @@ fn typing_text(s: &str, at: Option<usize>, room: usize) -> String {
         return kept.into_iter().collect();
     }
     let caret = caret.unwrap_or(kept.len());
-    let room = room.saturating_sub(2); // Two "…".
+    // Two "…". (`room` is far more than 2 here: the place has one quad at most while typing.)
+    let room = room.saturating_sub(2);
     let (mut start, mut end, mut used) = (caret, caret, 0);
     // A little after the caret (the bubble shows its end), then before it, then after it again.
     for (limit, forward) in [(room / 10, true), (room, false), (room, true)] {
@@ -177,6 +179,18 @@ impl Place {
     }
 }
 
+/// A character drawn from a name or typed text: no control characters (line breaks and tabs are
+/// kept in typed text) and none of the invisible format characters (Unicode Cf) that turn the
+/// direction of the text around or take no room (bidi marks, embeddings, overrides and isolates,
+/// zero-width spaces and joiners, soft hyphens, BOMs, tags).
+fn shown(c: char, typed: bool) -> bool {
+    let format = matches!(c as u32,
+        0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x890..=0x891 | 0x8E2 | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E
+        | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F
+        | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F);
+    !format && (!c.is_control() || typed && matches!(c, '\n' | '\t'))
+}
+
 /// `#rrggbb` as bytes.
 fn parse_color(s: &str) -> Option<[u8; 3]> {
     let h = s.strip_prefix('#')?;
@@ -197,7 +211,8 @@ pub fn parse(m: &Value) -> Vec<RemoteCursor> {
 fn parse_one(c: &Value) -> Option<RemoteCursor> {
     let page = c.get("region")?.as_str()?.strip_prefix("page:")?.parse::<usize>().ok()?.checked_sub(1)?;
     let conn = c.get("conn")?.as_u64()?;
-    let name: String = c.get("name").and_then(Value::as_str).unwrap_or_default().chars().filter(|ch| !ch.is_control()).take(MAX_NAME_CHARS).collect();
+    let name: String =
+        c.get("name").and_then(Value::as_str).unwrap_or_default().chars().filter(|ch| shown(*ch, false)).take(MAX_NAME_CHARS).collect();
     let color = c.get("color").and_then(Value::as_str).and_then(parse_color).unwrap_or(FALLBACK);
     let view = c.get("role").and_then(Value::as_str) == Some("view");
     let pos = c.get("pos");
@@ -208,10 +223,13 @@ fn parse_one(c: &Value) -> Option<RemoteCursor> {
         .and_then(Value::as_array)
         .map(|a| a.iter().take(MAX_QUADS).filter_map(parse_quad).collect())
         .unwrap_or_default();
+    // Someone who may only look can't type: such a text comes only from a changed client, and is
+    // not drawn on the others' pages.
     let typing = pos
         .and_then(|p| p.get("text"))
         .and_then(Value::as_str)
-        .map(|t| t.chars().filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t')).take(MAX_TYPING_UNITS).collect());
+        .filter(|_| !view)
+        .map(|t| t.chars().filter(|ch| shown(*ch, true)).take(MAX_TYPING_UNITS).collect());
     Some(RemoteCursor { conn, name, color, view, page, y, quads, typing })
 }
 
@@ -273,25 +291,48 @@ fn tag(p: &Painter, at: Pos2, c: &RemoteCursor, row: usize, typing: &str) {
     p.galley(r.min + vec2(4.0, 2.0), galley, on(c.color));
 }
 
-/// What someone types, in a bubble whose top-left corner is at `at`: on white, in their colour's
-/// frame, wrapped to [`BUBBLE_WIDTH`]; a text taller than [`BUBBLE_HEIGHT`] shows its end (the text
-/// sent is mostly what comes before the caret). A draw, not an editor.
-fn bubble(p: &Painter, at: Pos2, c: &RemoteCursor, text: &str) {
-    let galley = p.layout(text.to_string(), theme::medium(12.0), Color32::BLACK, BUBBLE_WIDTH);
-    let size = galley.size().min(vec2(BUBBLE_WIDTH, BUBBLE_HEIGHT)) + vec2(8.0, 6.0);
-    let r = Rect::from_min_size(at, size);
-    p.rect_filled(r, CornerRadius::same(4), Color32::WHITE);
-    p.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.5, color(c, 255)), egui::StrokeKind::Inside);
-    let hidden = (galley.size().y - BUBBLE_HEIGHT).max(0.0);
-    p.with_clip_rect(r.shrink(2.0).intersect(p.clip_rect())).galley(r.min + vec2(4.0, 3.0 - hidden), galley, Color32::BLACK);
+/// What someone types, to be drawn once every page is (a bubble under a caret on a page's last line
+/// runs over the next page, which would otherwise cover it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bubble {
+    /// The bubble's top-left corner, on screen.
+    pub at: Pos2,
+    pub color: [u8; 3],
+    pub text: String,
+}
+
+/// The typed text in `bubbles`, each on white in its person's colour's frame, wrapped to
+/// [`BUBBLE_WIDTH`]; a text taller than [`BUBBLE_HEIGHT`] shows its end (the text sent is mostly
+/// what comes before the caret). A draw, not an editor.
+pub fn paint_bubbles(p: &Painter, bubbles: &[Bubble]) {
+    for b in bubbles {
+        let frame = Color32::from_rgb(b.color[0], b.color[1], b.color[2]);
+        let galley = p.layout(b.text.clone(), theme::medium(12.0), Color32::BLACK, BUBBLE_WIDTH);
+        let size = galley.size().min(vec2(BUBBLE_WIDTH, BUBBLE_HEIGHT)) + vec2(8.0, 6.0);
+        let r = Rect::from_min_size(b.at, size);
+        p.rect_filled(r, CornerRadius::same(4), Color32::WHITE);
+        p.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.5, frame), egui::StrokeKind::Inside);
+        let hidden = (galley.size().y - BUBBLE_HEIGHT).max(0.0);
+        p.with_clip_rect(r.shrink(2.0).intersect(p.clip_rect())).galley(r.min + vec2(4.0, 3.0 - hidden), galley, Color32::BLACK);
+    }
 }
 
 /// What the other people have on page `page`: their selections shaded, a triangle at the page's left
 /// edge on the line each looks at, and a name tag where each is (at the selection, else by the
 /// triangle). Tags that share a spot stack, [`MAX_TAGS`] of them, then "+N". While someone types, the
-/// place (their caret) is outlined, the tag says `typing` and what they type is drawn in a bubble
-/// under it. Draws only inside `clip`.
-pub fn paint_on_page(p: &Painter, clip: Rect, xf: &PageXform, info: &PageInfo, page: usize, all: &[RemoteCursor], typing: &str) {
+/// place (their caret) is outlined, the tag says `typing` and what they type goes to `bubbles`, to be
+/// drawn under it by [`paint_bubbles`] once every page is. Draws only inside `clip`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_on_page(
+    p: &Painter,
+    clip: Rect,
+    xf: &PageXform,
+    info: &PageInfo,
+    page: usize,
+    all: &[RemoteCursor],
+    typing: &str,
+    bubbles: &mut Vec<Bubble>,
+) {
     // Tags per spot: (the spot's rounded corner, how many are there).
     let mut spots: Vec<((i32, i32), usize)> = vec![];
     let mut put = |p: &Painter, at: Pos2, c: &RemoteCursor| {
@@ -330,7 +371,7 @@ pub fn paint_on_page(p: &Painter, clip: Rect, xf: &PageXform, info: &PageInfo, p
                 anchored = true;
                 put(p, r.left_top(), c);
                 if let Some(t) = c.typing.as_deref().filter(|t| !t.is_empty()) {
-                    bubble(p, r.left_bottom() + vec2(0.0, 3.0), c, t);
+                    bubbles.push(Bubble { at: r.left_bottom() + vec2(0.0, 3.0), color: c.color, text: t.to_string() });
                 }
             }
         }
@@ -564,6 +605,32 @@ mod tests {
         assert_eq!((odd[0].typing.clone(), odd[1].typing.clone()), (None, None));
         let ctl = parse(&json!({"cursors": [{"conn": 1, "region": "page:1", "pos": {"text": "a\u{0}b\nc"}}]}));
         assert_eq!(ctl[0].typing.as_deref(), Some("ab\nc"));
+    }
+
+    /// Someone who may only look can't be typing: text from a `view` entry (only a changed client
+    /// sends it) is not drawn; the place is.
+    #[test]
+    fn a_viewers_text_is_left_out() {
+        let m = json!({"cursors": [
+            {"conn": 1, "role": "view", "region": "page:1", "pos": {"y": 0.5, "text": "₩0"}},
+            {"conn": 2, "role": "edit", "region": "page:1", "pos": {"text": "mine"}},
+        ]});
+        let got = parse(&m);
+        assert_eq!((got[0].typing.clone(), got[0].y), (None, Some(0.5)));
+        assert_eq!(got[1].typing.as_deref(), Some("mine"));
+    }
+
+    /// Direction overrides and invisible format characters (bidi, zero width, BOM) are left out of
+    /// names and typed text, sent and read.
+    #[test]
+    fn format_characters_are_left_out() {
+        let odd = "a\u{202E}b\u{200B}c\u{2066}d\u{FEFF}e\u{200D}f\u{AD}g\u{E0041}h";
+        let m = json!({"cursors": [{"conn": 1, "name": odd, "region": "page:1", "pos": {"text": odd}}]});
+        let got = parse(&m);
+        assert_eq!(got[0].name, "abcdefgh");
+        assert_eq!(got[0].typing.as_deref(), Some("abcdefgh"));
+        assert_eq!(Place::new(0, None, &[], Some((odd, None))).typing.as_deref(), Some("abcdefgh"));
+        assert_eq!(Place::new(0, None, &[], Some(("한\u{202E}글", Some(2)))).typing.as_deref(), Some("한글"));
     }
 
     #[test]

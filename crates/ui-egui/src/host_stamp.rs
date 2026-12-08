@@ -1945,6 +1945,31 @@ mod flow_tests {
         assert!(doc.info.annotations.is_empty(), "nor a comment");
     }
 
+    /// #186: the bubble of someone typing on a page's last line is drawn after every page, so the
+    /// next page doesn't cover it.
+    #[test]
+    fn the_typing_bubble_is_drawn_over_the_next_page() {
+        let (mut h, _) = app(true);
+        h.state().startup_inbox.lock().unwrap().push(("c.pdf".into(), pdf_sized(&[(600, 120), (600, 120), (600, 120)])));
+        h.state().ownership_inbox.lock().unwrap().push(pdfcraft_engine::Ownership { replace: true, cursors: true, ..Default::default() });
+        h.run_steps(4);
+        // A caret on the last line of page 1 (user space, from the bottom).
+        let m = serde_json::json!({"cursors": [{"conn": 7, "name": "Kim", "color": "#ff0000", "role": "edit", "region": "page:1",
+            "pos": {"sel": {"quads": [[100.0, 14.0, 101.5, 14.0, 100.0, 4.0, 101.5, 4.0]]}, "text": "BUBBLE-TEXT"}}]});
+        *h.state().cursors_inbox.lock().unwrap() = Some(crate::remote_cursors::parse(&m));
+        h.run_steps(4);
+        let next = h.state().views[0].page_screen_rect(1).expect("the next page is on screen");
+        let shapes = &h.output().shapes;
+        let bubble =
+            shapes.iter().position(|c| matches!(&c.shape, egui::Shape::Text(t) if t.galley.text() == "BUBBLE-TEXT")).expect("the bubble is drawn");
+        let covers_next = |c: &egui::epaint::ClippedShape| {
+            let b = c.shape.visual_bounding_rect();
+            b.is_finite() && b.contains_rect(next.shrink(1.0)) && b.area() < next.area() * 1.5
+        };
+        let last_next = shapes.iter().rposition(covers_next).expect("the next page is drawn");
+        assert!(bubble > last_next, "bubble at {bubble}, the next page's last full shape at {last_next}");
+    }
+
     #[test]
     fn keep_view_is_refused_while_a_document_has_unsaved_work() {
         let (mut h, _) = app(true);

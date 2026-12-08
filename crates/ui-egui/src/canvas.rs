@@ -3103,6 +3103,8 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
         // gone to earlier that still shows whole beside it.
         let pressed = unobstructed && ui.input(|i| i.pointer.primary_pressed()) && ui.rect_contains_pointer(avail);
         let mut pressed_page = None;
+        // What the other people type, drawn once every page is (see `paint_bubbles`).
+        let mut bubbles = Vec::new();
         if resp.secondary_clicked() {
             // Set again below when the right-click lands on a link.
             view.links.context = None;
@@ -3532,7 +3534,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
             }
             // The other people of a shared document (draw only; they take no input).
             if !view.remote_cursors.is_empty() {
-                crate::remote_cursors::paint_on_page(painter, visible, &xf, &info.pages[i], i, &view.remote_cursors, tl!("typing"));
+                crate::remote_cursors::paint_on_page(painter, visible, &xf, &info.pages[i], i, &view.remote_cursors, tl!("typing"), &mut bubbles);
             }
             if let Some(text) = view.texts.get(&i).cloned() {
                 if let Some(f) = &view.find {
@@ -3850,6 +3852,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
                 hover_text = badge_hover.take();
             }
         }
+        crate::remote_cursors::paint_bubbles(&painter.with_clip_rect(visible), &bubbles);
         // ScrollArea ignores the wheel while any widget is dragged, so a text-selection drag
         // scrolls the page itself (#721). After the page loop, so it keeps scrolling once the
         // pointer leaves the selection's page for the gap or the next page; over the whole

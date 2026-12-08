@@ -2078,6 +2078,34 @@ mod tests {
         );
     }
 
+    /// Holding Delete on someone else's comment repeats the key, but the refusal is told once: the
+    /// comment stays selected, so each repeat would be another notice and another message.
+    #[test]
+    fn holding_delete_on_someone_elses_comment_is_told_once() {
+        let (mut h, heard) = open_with_squares(false, &[("theirs", "u-kim", "5,5,195,295")]);
+        let center = h.state().views[0].viewport_rect().center();
+        press_release(&mut h, center, center);
+        assert!(h.state().views[0].comments.selected.is_some(), "the click selected it");
+        heard.borrow_mut().clear();
+        let key =
+            |pressed, repeat| egui::Event::Key { key: egui::Key::Delete, physical_key: None, pressed, repeat, modifiers: egui::Modifiers::NONE };
+        h.event(key(true, false));
+        h.run_steps(2);
+        for _ in 0..3 {
+            h.event(key(true, true));
+            h.run_steps(2);
+        }
+        h.event(key(false, false));
+        h.run_steps(2);
+        assert_eq!(denials(&heard.borrow()).len(), 1, "{:?}", heard.borrow());
+        // A new press is a new attempt.
+        h.event(key(true, false));
+        h.run_steps(2);
+        h.event(key(false, false));
+        h.run_steps(2);
+        assert_eq!(denials(&heard.borrow()).len(), 2);
+    }
+
     /// Moving someone else's comment by dragging it is refused once, at the drop: one notice, one
     /// message, not one per frame of the drag.
     #[test]

@@ -1609,16 +1609,24 @@ pub(crate) fn keys(ctx: &egui::Context, view: &mut DocView, doc: &pdfcraft_engin
         }
     }
     // Someone else's comment goes to the engine too: it refuses it, and the user is told so (#184)
-    // instead of the key doing nothing. It stays selected then.
+    // instead of the key doing nothing. It stays selected then, so only a fresh press counts (not
+    // the key's repeats while it is held): one notice and one `annot-denied` per press.
     if allowed
         && let Some((page, index)) = cv.selected
         && !doc.info.annotations.iter().any(|a| a.page == page && a.index == index && a.sealed)
-        && ctx.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
     {
-        if doc.can_delete_comment(page, index) {
-            cv.selected = None;
+        let ours = doc.can_delete_comment(page, index);
+        let pressed = ctx.input(|i| {
+            i.events.iter().any(
+                |e| matches!(e, egui::Event::Key { key: egui::Key::Delete | egui::Key::Backspace, pressed: true, repeat, .. } if ours || !repeat),
+            )
+        });
+        if pressed {
+            if ours {
+                cv.selected = None;
+            }
+            view.pending_edit = Some(Edit::DeleteAnnotation { page, index });
         }
-        view.pending_edit = Some(Edit::DeleteAnnotation { page, index });
     }
 }
 
