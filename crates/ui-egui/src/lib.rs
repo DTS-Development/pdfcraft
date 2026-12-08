@@ -711,6 +711,8 @@ pub struct PdfCraftApp {
     host_cursors: bool,
     /// The place last reported (`None` = nothing yet; `Some(None)` = reported as none).
     host_cursor_last: Option<Option<remote_cursors::Place>>,
+    /// What that place was made from (`None` = nothing yet), so it is made again only when this changes.
+    host_cursor_from: Option<Option<remote_cursors::PlaceFrom>>,
     /// The others' places now drawn (shared with every tab's view).
     remote_cursors: std::sync::Arc<Vec<remote_cursors::RemoteCursor>>,
     /// The embedding page's requests for the document's bytes, and where to answer (web, see [`BytesRequest`]).
@@ -1138,6 +1140,7 @@ impl PdfCraftApp {
             host_failed: None,
             host_cursors: false,
             host_cursor_last: None,
+            host_cursor_from: None,
             remote_cursors: Default::default(),
             bytes_inbox: Default::default(),
             sync_inbox: Default::default(),
@@ -3462,6 +3465,7 @@ impl eframe::App for PdfCraftApp {
                 // A new file starts its own places: the list of the last one is dropped (the page sends a new one) and ours is told afresh.
                 self.host_cursors = cursors;
                 self.host_cursor_last = None;
+                self.host_cursor_from = None;
                 self.remote_cursors = Default::default();
                 if shares {
                     self.annot_open_finished(opened.is_ok());

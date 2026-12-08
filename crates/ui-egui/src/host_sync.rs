@@ -1406,6 +1406,100 @@ mod tests {
         assert_eq!(s.sync_take_gap(id), None);
     }
 
+    /// Someone who joins late opens the room's saved copy (bytes and meta) and names everything in it as the others
+    /// do: pages (a base page moved by a delete, a copy made in the room), text lines, annotations and added text.
+    /// Changes go both ways after that and every side ends the same.
+    #[test]
+    fn a_late_joiner_from_the_saved_copy_names_everything_as_the_others_do() {
+        use pdfcraft_engine::{NewAnnotation, Shape, Style};
+        // Two pages the file came with, neither carrying an id.
+        let base = {
+            let mut s = Session::new();
+            let id = s.open("p.pdf", None, Arc::new(text_pdf(3)), None).unwrap();
+            s.apply(id, Edit::DuplicatePages { pages: vec![0], at: None }).unwrap();
+            s.save_bytes(id).unwrap().to_vec()
+        };
+        let mut a = Page::joined(base.clone(), Ownership::default(), 0, 1000);
+        let mut b = Page::joined(base, Ownership::default(), 0, 100_000);
+        let mut rev = 0;
+        // The server's blob store: what the pages upload, handed to whoever asks.
+        let mut blobs: std::collections::HashMap<String, Value> = Default::default();
+        // `from`'s one bundle in flight, served to `all` as the next revision (with the page content it needs).
+        let mut go = |all: &mut [&mut Page], from: usize| {
+            let sent = all[from].took("collab-changed");
+            assert_eq!(sent.len(), 1, "one bundle");
+            for (m, _) in all[from].took("collab-blob-out") {
+                blobs.insert(m["hash"].as_str().unwrap().to_string(), m["b64"].clone());
+            }
+            rev += 1;
+            serve(all, from, &sent[0].0, rev);
+            for p in all.iter_mut() {
+                for (m, _) in p.took("collab-need-blob") {
+                    let hash = m["hash"].as_str().unwrap();
+                    p.send(json!({ "type": "pdfcraft:collab-blob", "hash": hash, "b64": blobs[hash] }));
+                }
+            }
+        };
+        let block = |p: &Page, page: usize| p.h.state().session.get(p.doc()).unwrap().text_blocks(page).first().map(|b| b.text.clone());
+        let shape = Shape::Rectangle { rect: [20.0, 20.0, 60.0, 60.0] };
+        let note = NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: "n".into(), author: "Ada".into() };
+        for e in [
+            Edit::DeletePages { pages: vec![0] },
+            Edit::DuplicatePages { pages: vec![0], at: None },
+            Edit::EditTextBlock { page: 0, block: 0, text: "first page edited".into(), style: Default::default() },
+            Edit::EditTextBlock { page: 1, block: 0, text: "the copy edited".into(), style: Default::default() },
+            Edit::AddAnnotation(note),
+            Edit::AddText {
+                page: 1,
+                text: pdfcraft_engine::AddedText { rect: [20.0, 250.0, 180.0, 280.0], text: "Added".into(), ..Default::default() },
+            },
+        ] {
+            assert!(a.edit(e.clone()), "{e:?}");
+            go(&mut [&mut a, &mut b], 0);
+        }
+        assert_eq!(b.h.state().session.get(b.doc()).unwrap().info.pages.len(), 2, "b has the copy too");
+        // The room's saved copy, and a third side opened from it.
+        let doc = a.doc();
+        let (bytes, at, meta) = a.h.state_mut().sync_snapshot(doc).unwrap().unwrap();
+        assert_eq!(at, 6, "six changes confirmed");
+        let mut c = Page::new();
+        c.open(bytes.to_vec(), Ownership::default(), true);
+        c.send(json!({ "type": "pdfcraft:collab-sync-state", "rev": at, "reset": false, "floor": at, "meta": meta }));
+        assert_eq!(c.took("collab-id-lease").len(), 1);
+        c.send(json!({ "type": "pdfcraft:collab-ids", "from": 200_000, "count": LEASE }));
+        // What a and b do reaches c, and the other way round.
+        assert!(a.edit(Edit::EditTextBlock { page: 0, block: 0, text: "a again".into(), style: Default::default() }));
+        go(&mut [&mut a, &mut b, &mut c], 0);
+        assert!(b.edit(Edit::EditTextBlock { page: 1, block: 0, text: "b on the copy".into(), style: Default::default() }));
+        go(&mut [&mut a, &mut b, &mut c], 1);
+        assert!(a.edit(Edit::MoveAnnotation { page: 0, index: 0, dx: 5.0, dy: 5.0 }));
+        go(&mut [&mut a, &mut b, &mut c], 0);
+        assert!(b.edit(Edit::RotatePages { pages: vec![1], degrees: 90 }));
+        go(&mut [&mut a, &mut b, &mut c], 1);
+        assert!(c.edit(Edit::EditTextBlock { page: 0, block: 0, text: "c writes".into(), style: Default::default() }));
+        go(&mut [&mut a, &mut b, &mut c], 2);
+        assert!(c.edit(Edit::SetAnnotationContents { page: 0, index: 0, text: "c's note".into() }));
+        go(&mut [&mut a, &mut b, &mut c], 2);
+        for p in [&a, &b, &c] {
+            assert!(p.took("collab-resync").is_empty(), "nobody falls behind");
+        }
+        let state = |p: &mut Page| {
+            let doc = p.doc();
+            let d = p.h.state().session.get(doc).unwrap();
+            let pages: Vec<u16> = d.info.pages.iter().map(|g| g.rotation).collect();
+            let notes: Vec<(Option<String>, Option<String>, Vec<i32>)> =
+                d.info.annotations.iter().map(|n| (n.name.clone(), n.contents.clone(), n.rect.iter().map(|v| v.round() as i32).collect())).collect();
+            let texts = (0..pages.len()).map(|i| block(p, i)).collect::<Vec<_>>();
+            let meta = p.h.state_mut().session.sync_meta(doc);
+            (pages, notes, texts, meta)
+        };
+        let (sa, sb, sc) = (state(&mut a), state(&mut b), state(&mut c));
+        assert_eq!(sa.2, vec![Some("c writes".to_string()), Some("b on the copy".to_string())]);
+        assert_eq!(sa.1[0].1.as_deref(), Some("c's note"));
+        assert_eq!(sa, sb);
+        assert_eq!(sc, sa, "the late joiner is the same as the others");
+    }
+
     #[test]
     fn a_snapshot_holds_what_the_server_confirmed_even_with_unconfirmed_edits() {
         use crate::{BytesPurpose, BytesReply, BytesRequest};

@@ -133,11 +133,29 @@ fn round(v: f64, places: i32) -> f64 {
     (v * k).round() / k
 }
 
+/// What the place last reported was made from (see `report_place`): a frame where none of it changed makes none.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PlaceFrom {
+    page: usize,
+    y: Option<f32>,
+    quads: Vec<[f64; 8]>,
+    text: Option<String>,
+    at: Option<usize>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many places [`Place::new`] made on this thread (to see a frame that changes nothing makes none).
+    pub(crate) static PLACES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Place {
     /// The place of the page `page` seen from `y` (a fraction of the page height, held to 0..=1 and
     /// to whole percents so a slow scroll doesn't make a message for every pixel) with `quads` selected
     /// and, while a box is typed in, its text and the caret's character index in it.
     pub fn new(page: usize, y: Option<f32>, quads: &[[f64; 8]], typing: Option<(&str, Option<usize>)>) -> Self {
+        #[cfg(test)]
+        PLACES_MADE.with(|n| n.set(n.get() + 1));
         let y = y.filter(|y| y.is_finite()).map(|y| (f64::from(y).clamp(0.0, 1.0) * 100.0).round() as f32 / 100.0);
         let mut place = Place { page, y, quads: vec![], typing: None };
         // What the server would drop is cut here instead: the quads that fit, from the front, counted
@@ -425,7 +443,22 @@ impl crate::PdfCraftApp {
         if !self.host_cursors || self.host_cursor.is_none() {
             return;
         }
-        let place = self.own_place();
+        // The place is made again (its text cut, its JSON measured) only when what it is made of changed.
+        let from = self.place_from();
+        let same = match (&self.host_cursor_from, &from) {
+            (Some(Some(k)), Some((page, y, quads, typing))) => {
+                k.page == *page && k.y == *y && k.quads == *quads && k.text.as_deref() == typing.map(|t| t.0) && k.at == typing.and_then(|t| t.1)
+            }
+            (Some(None), None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        let place = from.as_ref().map(|(page, y, quads, typing)| Place::new(*page, *y, quads, *typing));
+        let key =
+            from.map(|(page, y, quads, typing)| PlaceFrom { page, y, quads, text: typing.map(|t| t.0.to_string()), at: typing.and_then(|t| t.1) });
+        self.host_cursor_from = Some(key);
         if self.host_cursor_last.as_ref() == Some(&place) {
             return;
         }
@@ -441,7 +474,14 @@ impl crate::PdfCraftApp {
     /// The page the shown document has most in view, the line at its top and the selected text or
     /// comment when that is on the same page. While a paragraph or added text is typed in, its page,
     /// the caret (the box, for added text) and what it holds instead. `None` while no document is shown.
+    #[cfg(test)]
     pub(crate) fn own_place(&self) -> Option<Place> {
+        self.place_from().map(|(page, y, quads, typing)| Place::new(page, y, &quads, typing))
+    }
+
+    /// What [`Self::own_place`] is made from: the page, the line, the quads and the text typed with the caret.
+    #[allow(clippy::type_complexity)]
+    fn place_from(&self) -> Option<(usize, Option<f32>, Vec<[f64; 8]>, Option<(&str, Option<usize>)>)> {
         let view = self.active.and_then(|i| self.views.get(i))?;
         let info = &self.session.get(view.id)?.info;
         let last = info.pages.len().checked_sub(1)?;
@@ -459,7 +499,7 @@ impl crate::PdfCraftApp {
         if let Some((page, [x0, y0, x1, y1], text, at)) = typing {
             let q = [x0, y1, x1, y1, x0, y0, x1, y0];
             let y = quad_view_rect(&info.pages[page], &q).map(|g| g[1] / info.pages[page].height.max(1.0));
-            return Some(Place::new(page, y, &[q], Some((text, at))));
+            return Some((page, y, vec![q], Some((text, at))));
         }
         let page = view.current.min(last);
         let mut quads: Vec<[f64; 8]> = vec![];
@@ -477,7 +517,7 @@ impl crate::PdfCraftApp {
                 a.quads.iter().map(|q| q.map(f64::from)).collect()
             };
         }
-        Some(Place::new(page, view.view_y, &quads, None))
+        Some((page, view.view_y, quads, None))
     }
 }
 

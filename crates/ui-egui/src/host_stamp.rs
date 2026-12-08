@@ -1861,6 +1861,30 @@ mod flow_tests {
         assert_eq!(h.state().session.get(id).unwrap().edit_generation(), generation);
     }
 
+    /// While typing, the place is made again (the text cut, its JSON measured) only when what it is made of
+    /// changes, not on every frame.
+    #[test]
+    fn the_place_is_made_again_only_when_it_changes() {
+        let (mut h, _) = app(true);
+        let sent = cursor_log(&mut h);
+        let bytes = h.state().session.create_from_text("T", "Hello world").unwrap();
+        h.state().startup_inbox.lock().unwrap().push(("t.pdf".into(), bytes.as_ref().clone()));
+        h.state().ownership_inbox.lock().unwrap().push(pdfcraft_engine::Ownership { replace: true, cursors: true, ..Default::default() });
+        h.run_steps(4);
+        let id = h.state().views[0].id;
+        let block = h.state().session.get(id).unwrap().text_blocks(0).remove(0);
+        h.state_mut().views[0].line_editor = Some(crate::edit_text_ui::LineEditor::for_test(0, &block.text, block.rect.map(|v| v as f32)));
+        h.run_steps(4);
+        let made = || crate::remote_cursors::PLACES_MADE.with(std::cell::Cell::get);
+        let before = made();
+        h.run_steps(10);
+        assert_eq!(made(), before, "nothing changed: no place made");
+        h.state_mut().views[0].line_editor.as_mut().unwrap().text = "Hello again".into();
+        h.run_steps(3);
+        assert_eq!(last_place(&sent).1["text"], "Hello again");
+        assert!(made() > before);
+    }
+
     /// #186: the place is the editor's page even when another page has most of the view; added text
     /// being typed goes out the same way (at its box); a file opened without `cursors` sends nothing.
     #[test]
