@@ -1608,13 +1608,16 @@ pub(crate) fn keys(ctx: &egui::Context, view: &mut DocView, doc: &pdfcraft_engin
             *tool = QuickTool::Select;
         }
     }
+    // Someone else's comment goes to the engine too: it refuses it, and the user is told so (#184)
+    // instead of the key doing nothing. It stays selected then.
     if allowed
         && let Some((page, index)) = cv.selected
-        && doc.can_delete_comment(page, index)
         && !doc.info.annotations.iter().any(|a| a.page == page && a.index == index && a.sealed)
         && ctx.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
     {
-        cv.selected = None;
+        if doc.can_delete_comment(page, index) {
+            cv.selected = None;
+        }
         view.pending_edit = Some(Edit::DeleteAnnotation { page, index });
     }
 }

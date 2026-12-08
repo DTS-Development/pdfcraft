@@ -52,7 +52,21 @@ pub enum AnnotEvent {
     /// The user clicked this annotation on the page: told on every click, also when it was already
     /// selected (`Selected` only tells a change). Not for a drag, nor for the program's choice.
     Clicked(String),
+    /// The user tried to delete or change this annotation and the `actor` rules refused it (someone
+    /// else's, or replies from someone else). Told once per attempt; nothing changed, so no `Changed`.
+    Denied {
+        annot_id: String,
+        action: &'static str,
+        reason: &'static str,
+    },
 }
+
+/// `action` of [`AnnotEvent::Denied`]: the annotation was to be deleted, or changed in any other way.
+pub const DENY_DELETE: &str = "delete";
+pub const DENY_EDIT: &str = "edit";
+/// `reason` of [`AnnotEvent::Denied`]: someone else owns it (or nobody does), or it has replies from someone else.
+pub const DENY_NOT_OWNER: &str = "not-owner";
+pub const DENY_FOREIGN_REPLIES: &str = "foreign-replies";
 
 /// Requests from the host, drained every frame once the shared document is open.
 pub type AnnotInbox = Arc<std::sync::Mutex<Vec<AnnotCommand>>>;
@@ -190,6 +204,9 @@ impl AnnotEvent {
                 vec![("pdfcraft:annotation-popup-action", msg)]
             }
             Self::Clicked(id) => vec![("pdfcraft:annot-clicked", json!({ "annotId": id, "source": "user" }))],
+            Self::Denied { annot_id, action, reason } => {
+                vec![("pdfcraft:annot-denied", json!({ "annotId": annot_id, "action": action, "reason": reason }))]
+            }
         }
     }
 }
@@ -244,6 +261,8 @@ impl PdfCraftApp {
         // This frame's clicks are taken from every view, so one on a document the page doesn't follow
         // (or made while it opens) is never told later as if it were new.
         let clicks: Vec<(DocId, (usize, usize))> = self.views.iter_mut().filter_map(|v| v.comments.clicked.take().map(|c| (v.id, c))).collect();
+        // Refusals too: one of a document the page doesn't follow is dropped, not told later.
+        let denied = std::mem::take(&mut self.annot_denied);
         // The messages wait for the document they belong to (the page sends them right behind
         // `pdfcraft:open`): not for an earlier one, nor while a password is still asked for.
         if self.annot_open_waiting {
@@ -280,6 +299,11 @@ impl PdfCraftApp {
                 }
             }
             self.report_popup_click(doc);
+            if let Some(report) = self.host_annots.as_ref() {
+                for (_, event) in denied.iter().filter(|(d, _)| *d == doc) {
+                    report(event);
+                }
+            }
         }
     }
 
@@ -2014,5 +2038,86 @@ mod tests {
         h.state_mut().toast = None;
         h.state_mut().redo();
         assert_eq!(h.state().toast.as_ref().map(|t| t.0.as_str()), Some("문서가 읽기 전용입니다"));
+    }
+
+    /// The annotations refused to the user that the page heard.
+    fn denials(heard: &[AnnotEvent]) -> Vec<AnnotEvent> {
+        heard.iter().filter(|e| matches!(e, AnnotEvent::Denied { .. })).cloned().collect()
+    }
+
+    fn changed(heard: &[AnnotEvent]) -> bool {
+        heard.iter().any(|e| matches!(e, AnnotEvent::Changed { .. }))
+    }
+
+    fn toast_text(h: &egui_kittest::Harness<'static, PdfCraftApp>) -> String {
+        h.state().toast.as_ref().map(|t| t.0.clone()).unwrap_or_default()
+    }
+
+    /// #184: Delete on someone else's comment is refused as before, but now said (as a page rotation
+    /// refused for the same reason is) and told to the page once; the comment stays selected.
+    #[test]
+    fn deleting_someone_elses_comment_is_said_and_told_once() {
+        let (mut h, heard) = open_with_squares(false, &[("theirs", "u-kim", "5,5,195,295")]);
+        h.state_mut().set_option("language", "ko").unwrap();
+        let center = h.state().views[0].viewport_rect().center();
+        press_release(&mut h, center, center);
+        let doc = h.state().views[0].id;
+        assert!(h.state().views[0].comments.selected.is_some(), "the click selected it");
+        heard.borrow_mut().clear();
+        h.key_press(egui::Key::Delete);
+        h.run_steps(3);
+        assert_eq!(toast_text(&h), "주석 삭제 실패: 다른 사람의 주석입니다");
+        assert_eq!(h.state().session.get(doc).unwrap().info.annotations.len(), 1, "the comment stays");
+        assert!(h.state().views[0].comments.selected.is_some(), "and stays selected");
+        let heard_now = heard.borrow().clone();
+        assert!(!changed(&heard_now), "nothing changed: {heard_now:?}");
+        assert_eq!(
+            denials(&heard_now),
+            vec![AnnotEvent::Denied { annot_id: "theirs".into(), action: DENY_DELETE, reason: DENY_NOT_OWNER }],
+            "{heard_now:?}"
+        );
+    }
+
+    /// Moving someone else's comment by dragging it is refused once, at the drop: one notice, one
+    /// message, not one per frame of the drag.
+    #[test]
+    fn dragging_someone_elses_comment_is_said_and_told_once() {
+        let (mut h, heard) = open_with_squares(false, &[("theirs", "u-kim", "50,50,150,250")]);
+        h.state_mut().set_option("language", "ko").unwrap();
+        let center = h.state().views[0].viewport_rect().center();
+        heard.borrow_mut().clear();
+        press_release(&mut h, center, center + egui::vec2(40.0, 30.0));
+        h.run_steps(3);
+        assert_eq!(toast_text(&h), "주석 이동 실패: 다른 사람의 주석입니다");
+        let heard_now = heard.borrow().clone();
+        assert!(!changed(&heard_now), "nothing changed: {heard_now:?}");
+        assert_eq!(
+            denials(&heard_now),
+            vec![AnnotEvent::Denied { annot_id: "theirs".into(), action: DENY_EDIT, reason: DENY_NOT_OWNER }],
+            "{heard_now:?}"
+        );
+    }
+
+    /// The user's own comment is deleted with the key as before: it goes out, and nothing is refused.
+    #[test]
+    fn deleting_ones_own_comment_still_goes_out() {
+        let (mut h, heard) = open_with_squares(false, &[("mine", "alice", "5,5,195,295")]);
+        let center = h.state().views[0].viewport_rect().center();
+        press_release(&mut h, center, center);
+        heard.borrow_mut().clear();
+        h.key_press(egui::Key::Delete);
+        h.run_steps(3);
+        let heard_now = heard.borrow().clone();
+        assert!(
+            heard_now.iter().any(|e| matches!(e, AnnotEvent::Changed { changes, .. } if changes.deletes == vec!["mine".to_string()])),
+            "{heard_now:?}"
+        );
+        assert!(denials(&heard_now).is_empty(), "{heard_now:?}");
+    }
+
+    #[test]
+    fn a_denial_becomes_a_message() {
+        let e = AnnotEvent::Denied { annot_id: "a".into(), action: DENY_DELETE, reason: DENY_FOREIGN_REPLIES };
+        assert_eq!(e.to_messages(), vec![("pdfcraft:annot-denied", json!({"annotId": "a", "action": "delete", "reason": "foreign-replies"}))]);
     }
 }

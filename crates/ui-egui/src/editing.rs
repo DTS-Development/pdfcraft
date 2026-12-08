@@ -225,6 +225,7 @@ impl PdfCraftApp {
                     // A drawing whose annotation wasn't added must not stay painted.
                     view.comments.drawings_refused();
                 }
+                self.note_annot_denied(id, &edit, &e);
                 let message = if matches!(edit, Edit::MoveObjects { .. }) { crate::object_ui::move_error(&e) } else { e.to_string() };
                 // The sharing rules' refusals are said in the UI language; other engine errors stay as they are.
                 let message = crate::i18n::refusal(&message);
@@ -1068,6 +1069,46 @@ fn content_page(edit: &Edit) -> Option<usize> {
         | Edit::DeleteContent { page, .. }
         | Edit::ReplaceImage { page, .. } => Some(*page),
         _ => None,
+    }
+}
+
+/// The annotation of `edit` (the first one in a batch) that `doc`'s `actor` rules refuse, with
+/// whether it was to be deleted. `doc` is as before the refused edit, so the places still hold.
+fn denied_target(doc: &pdfcraft_engine::Document, edit: &Edit) -> Option<(usize, usize, bool)> {
+    match edit {
+        Edit::Batch { edits, .. } => edits.iter().find_map(|e| denied_target(doc, e)),
+        Edit::DeleteAnnotation { page, index } => (!doc.can_delete_comment(*page, *index)).then_some((*page, *index, true)),
+        Edit::SetAnnotationContents { page, index, .. }
+        | Edit::SetAnnotationStatus { page, index, .. }
+        | Edit::MarkAnnotation { page, index, .. }
+        | Edit::LockAnnotation { page, index, .. }
+        | Edit::MoveAnnotation { page, index, .. }
+        | Edit::ResizeAnnotation { page, index, .. }
+        | Edit::StyleAnnotation { page, index, .. }
+        | Edit::FillAnnotation { page, index, .. }
+        | Edit::FontSizeAnnotation { page, index, .. }
+        | Edit::SetAnnotationInfo { page, index, .. }
+        | Edit::EraseInk { page, index, .. } => (!doc.can_edit_comment(*page, *index)).then_some((*page, *index, false)),
+        _ => None,
+    }
+}
+
+impl PdfCraftApp {
+    /// An edit of a shared document refused by the `actor` rules (someone else's annotation): kept
+    /// to be told to the page as `annot-denied`, by `/NM` now, before anything reorders the page.
+    /// The user is told by the edit's own failure notice, as for a refused page rotation.
+    fn note_annot_denied(&mut self, id: pdfcraft_engine::DocId, edit: &Edit, e: &pdfcraft_engine::EditError) {
+        use pdfcraft_engine::AnnotError;
+        let reason = match e {
+            pdfcraft_engine::EditError::Comment(AnnotError::NotOwner) => crate::host_annots::DENY_NOT_OWNER,
+            pdfcraft_engine::EditError::Comment(AnnotError::ForeignReplies) => crate::host_annots::DENY_FOREIGN_REPLIES,
+            _ => return,
+        };
+        let Some(doc) = self.session.get(id).filter(|d| d.annot_sync()) else { return };
+        let Some((page, index, delete)) = denied_target(doc, edit) else { return };
+        let Some(annot_id) = doc.annot_name_at(page, index) else { return };
+        let action = if delete { crate::host_annots::DENY_DELETE } else { crate::host_annots::DENY_EDIT };
+        self.annot_denied.push((id, crate::host_annots::AnnotEvent::Denied { annot_id, action, reason }));
     }
 }
 

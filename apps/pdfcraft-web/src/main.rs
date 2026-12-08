@@ -242,6 +242,11 @@ async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
 ///   after the user applies, undoes or redoes an edit: the difference, by `/NM`, of the annotations
 ///   the `actor` owns (`seq` counts the messages from 1 for each document opened; `page` counts from 1 like the server's, `type` is the annotation's subject or XFDF tag, at most 100 characters). Stamps count too.
 ///   `pdfcraft:annots-selected` `{ annotId | null }` when the selection on the canvas changes.
+///   `pdfcraft:annot-denied` `{ annotId, action, reason }` when the user tried to change an annotation the `actor`
+///   rules keep from them and the edit was refused (the user is told on screen too, as for a refused page rotation):
+///   `action` `"delete"` or `"edit"` (moved, resized, restyled, text, status, mark, lock, erased), `reason`
+///   `"not-owner"` (someone else's, or nobody's) or `"foreign-replies"` (a delete of one with replies from someone
+///   else). Once per attempt (a drag is refused at the drop); nothing changed, so no `annots-changed` follows.
 ///   `pdfcraft:sign-box-selected` `{ annotId, role, page, x, y, width, height, source, signer? }` (`source` is `"user"`
 ///   when the user clicked or keyed the box and `"api"` when the program selected it: a box just added with
 ///   `sign-box-add`, or `annots-select`; `signer` only when

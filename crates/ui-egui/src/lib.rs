@@ -749,6 +749,8 @@ pub struct PdfCraftApp {
     annot_selected_changed: bool,
     /// The `/NM` the program selected (a sign box it added, `annots-select`) and has not reported yet.
     api_selected: Option<String>,
+    /// Edits of a shared document's annotations the `actor` rules refused, not yet told to the page (`annot-denied`).
+    pub(crate) annot_denied: Vec<(pdfcraft_engine::DocId, host_annots::AnnotEvent)>,
     /// The document the page's `annots-*` messages belong to: the last one opened with `annotSync`.
     annot_target: Option<pdfcraft_engine::DocId>,
     /// An `annotSync` file was taken but its document isn't here yet (a password is asked for).
@@ -1161,6 +1163,7 @@ impl PdfCraftApp {
             host_annots: None,
             annot_selected_sent: None,
             annot_selected_changed: false,
+            annot_denied: Vec::new(),
             api_selected: None,
             annot_target: None,
             annot_open_waiting: false,
