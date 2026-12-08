@@ -166,6 +166,11 @@ pub struct LineEditor {
     /// horizontal scale (%), and what they were.
     pub extras: Extras,
     extras0: Extras,
+    /// Where the caret is, in user space (`[x0, y0, x1, y1]`, about a pixel wide), once the field has
+    /// shown it: the others see this editor's place there (`collab-cursor`).
+    pub caret: Option<[f64; 4]>,
+    /// The caret's character index in `text`, with `caret`.
+    pub caret_at: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -210,6 +215,12 @@ pub(crate) fn extras_panel(ui: &mut egui::Ui, e: &mut Extras) -> bool {
 }
 
 impl LineEditor {
+    /// Where this editor is on its page, in user space: the caret once the field has shown it, else
+    /// the paragraph's box.
+    pub(crate) fn place_box(&self) -> [f64; 4] {
+        self.caret.unwrap_or(self.source_rect.map(f64::from))
+    }
+
     pub(crate) fn has_changes(&self) -> bool {
         self.text != self.original || self.look != self.look0 || self.extras != self.extras0
     }
@@ -980,6 +991,8 @@ fn open_editor(
         look0: look_of(l),
         extras: Extras::default(),
         extras0: Extras::default(),
+        caret: None,
+        caret_at: None,
     });
 }
 
@@ -1409,6 +1422,10 @@ pub(crate) fn overlay(ctx: &egui::Context, view: &mut DocView, info: &DocInfo) -
                     .desired_rows(rows)
                     .show(ui);
                 if let Some(cursor) = output.cursor_range {
+                    // The caret on screen, a pixel either side so it keeps an area however the page turns.
+                    let at = output.galley.pos_from_cursor(cursor.primary).translate(output.galley_pos.to_vec2()).expand2(egui::vec2(1.0, 0.0));
+                    ed.caret = Some(user_box(&xf, info, ed.page, at)).filter(|b| b.iter().all(|v| v.is_finite()));
+                    ed.caret_at = Some(cursor.primary.index.into());
                     let selected = cursor.as_sorted_char_range();
                     let byte = |index| ed.text.char_indices().nth(index).map_or(ed.text.len(), |(at, _)| at);
                     ed.selection = (!selected.is_empty()).then(|| byte(selected.start.into())..byte(selected.end.into()));
@@ -1459,6 +1476,37 @@ pub(crate) fn caret_color_on(fill: Color32) -> Color32 {
 }
 
 #[cfg(test)]
+impl LineEditor {
+    /// An editor holding `text` over the box `rect` (user space) on `page`, with no source paragraph.
+    pub(crate) fn for_test(page: usize, text: &str, rect: [f32; 4]) -> Self {
+        let look = source_look("Helvetica", 12.0, [0.0; 3], false, false);
+        LineEditor {
+            selection: None,
+            font_resource: None,
+            page,
+            block: 0,
+            text: text.into(),
+            original: text.into(),
+            rect: Rect::NOTHING,
+            source_rect: rect,
+            multiline: false,
+            source: None,
+            fonts: BTreeMap::new(),
+            overflow: false,
+            max_width: 400.0,
+            size: 12.0,
+            focus: true,
+            look: look.clone(),
+            look0: look,
+            extras: Extras::default(),
+            extras0: Extras::default(),
+            caret: None,
+            caret_at: None,
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1489,6 +1537,8 @@ mod tests {
             look0: look_of(&block),
             extras: Extras::default(),
             extras0: Extras::default(),
+            caret: None,
+            caret_at: None,
         };
         (app, ed)
     }

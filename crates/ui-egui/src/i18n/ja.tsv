@@ -2453,3 +2453,4 @@ animation effects	Off	オフ
 	Simultaneous editing stopped: {why}. Reopen the document.	同時編集が停止しました: {why}。文書を開き直してください。
 	Changing the whole document for everyone…	全員の文書全体を変更しています…
 	Can't undo or redo this right now: {why}	今は元に戻すこともやり直すこともできません: {why}
+	typing	入力中

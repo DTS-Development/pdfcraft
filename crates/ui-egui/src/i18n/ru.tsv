@@ -2366,3 +2366,4 @@ animation effects	Off	Выкл
 	Simultaneous editing stopped: {why}. Reopen the document.	Совместное редактирование остановлено: {why}. Откройте документ заново.
 	Changing the whole document for everyone…	Весь документ изменяется для всех…
 	Can't undo or redo this right now: {why}	Сейчас нельзя отменить или повторить: {why}
+	typing	печатает

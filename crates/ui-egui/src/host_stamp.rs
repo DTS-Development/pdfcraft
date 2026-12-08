@@ -1798,6 +1798,153 @@ mod flow_tests {
         assert!(h.state().views[0].remote_cursors.is_empty(), "a new document starts without them");
     }
 
+    /// The last place sent: its region and pos.
+    #[allow(clippy::type_complexity)]
+    fn last_place(sent: &Rc<RefCell<Vec<Option<(String, serde_json::Value)>>>>) -> (String, serde_json::Value) {
+        sent.borrow().last().cloned().flatten().expect("a place was sent")
+    }
+
+    /// The user-space rectangle a sent quad covers.
+    fn quad_box(q: &serde_json::Value) -> [f64; 4] {
+        let v: Vec<f64> = q.as_array().unwrap().iter().map(|n| n.as_f64().unwrap()).collect();
+        let (xs, ys) = ([v[0], v[2], v[4], v[6]], [v[1], v[3], v[5], v[7]]);
+        let lo = |a: [f64; 4]| a.into_iter().fold(f64::MAX, f64::min);
+        let hi = |a: [f64; 4]| a.into_iter().fold(f64::MIN, f64::max);
+        [lo(xs), lo(ys), hi(xs), hi(ys)]
+    }
+
+    /// #186: typing in a paragraph tells the others where the caret is (on the paragraph's line, not the
+    /// page's top) and what the box holds so far, as the place and never as an edit; closing the
+    /// paragraph (Esc) sends the place without the text.
+    #[test]
+    fn typing_in_a_paragraph_goes_out_at_the_caret_and_ends_with_the_editor() {
+        let (mut h, _) = app(true);
+        let sent = cursor_log(&mut h);
+        let bytes = h.state().session.create_from_text("T", "Hello world").unwrap();
+        h.state().startup_inbox.lock().unwrap().push(("t.pdf".into(), bytes.as_ref().clone()));
+        h.state().ownership_inbox.lock().unwrap().push(pdfcraft_engine::Ownership { replace: true, cursors: true, ..Default::default() });
+        h.run_steps(4);
+        let id = h.state().views[0].id;
+        let block = h.state().session.get(id).unwrap().text_blocks(0).remove(0);
+        let (_, before) = last_place(&sent);
+        assert!(before.get("text").is_none(), "nothing typed yet");
+        h.state_mut().views[0].line_editor = Some(crate::edit_text_ui::LineEditor::for_test(0, &block.text, block.rect.map(|v| v as f32)));
+        h.run_steps(4);
+        let (region, pos) = last_place(&sent);
+        assert_eq!(region, "page:1");
+        assert_eq!(pos["text"], block.text.as_str(), "what the box holds goes with the place");
+        let [x0, y0, x1, y1] = quad_box(&pos["sel"]["quads"][0]);
+        let b = block.rect;
+        // On the paragraph's line; the editor's face may run a little past the source box's right edge.
+        let slack = (b[2] - b[0]) / 2.0;
+        assert!(
+            x0 >= b[0] - 2.0 && x1 <= b[2] + slack && y0 >= b[1] - 3.0 && y1 <= b[3] + 3.0,
+            "the place is on the paragraph: {:?} in {b:?}",
+            [x0, y0, x1, y1]
+        );
+        assert!(x1 - x0 < (b[2] - b[0]) / 2.0, "the place is the caret, not the whole box: {:?}", [x0, y0, x1, y1]);
+        assert!(h.state().views[0].line_editor.as_ref().unwrap().caret.is_some());
+        let y = pos["y"].as_f64().expect("the line goes too");
+        assert!(y > 0.0, "the caret's line, not the page's top");
+        // More typed: the new text goes out; nothing is applied to the document.
+        let generation = h.state().session.get(id).unwrap().edit_generation();
+        h.state_mut().views[0].line_editor.as_mut().unwrap().text = "Hello world, 안녕".into();
+        h.run_steps(3);
+        assert_eq!(last_place(&sent).1["text"], "Hello world, 안녕");
+        assert_eq!(h.state().session.get(id).unwrap().edit_generation(), generation, "typing is not an edit");
+        assert_eq!(h.state().session.get(id).unwrap().can_undo(), None);
+        // Esc: the editor closes and the place goes without the text.
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        assert!(h.state().views[0].line_editor.is_none());
+        assert!(last_place(&sent).1.get("text").is_none(), "the preview is cleared");
+        assert_eq!(h.state().session.get(id).unwrap().edit_generation(), generation);
+    }
+
+    /// #186: the place is the editor's page even when another page has most of the view; added text
+    /// being typed goes out the same way (at its box); a file opened without `cursors` sends nothing.
+    #[test]
+    fn typing_goes_out_from_the_editors_page_and_only_for_a_cursors_file() {
+        let (mut h, _) = app(true);
+        let sent = cursor_log(&mut h);
+        h.state().startup_inbox.lock().unwrap().push(("c.pdf".into(), pdf_pages(3)));
+        h.state().ownership_inbox.lock().unwrap().push(pdfcraft_engine::Ownership { replace: true, cursors: true, ..Default::default() });
+        h.run_steps(4);
+        assert_eq!(h.state().views[0].current, 0);
+        let ed = crate::edit_text_ui::LineEditor::for_test(1, "abc", [20.0, 100.0, 150.0, 130.0]);
+        h.state_mut().views[0].line_editor = Some(ed.clone());
+        let place = h.state().own_place().expect("a place");
+        assert_eq!((place.region(), place.typing.as_deref()), ("page:2".to_string(), Some("abc")));
+        assert!(!place.quads.is_empty(), "the editor's box (or caret) on its own page");
+        // A long paragraph typed at its end: what is typed goes, the start is cut.
+        let long = format!("{} and the new words", "body text ".repeat(150));
+        let mut long_ed = crate::edit_text_ui::LineEditor::for_test(1, &long, [20.0, 100.0, 150.0, 130.0]);
+        long_ed.caret_at = Some(long.chars().count());
+        h.state_mut().views[0].line_editor = Some(long_ed);
+        let place = h.state().own_place().expect("a place");
+        let text = place.typing.clone().unwrap();
+        assert!(text.starts_with('…') && text.ends_with("and the new words"), "{text}");
+        assert!(place.pos().to_string().encode_utf16().count() <= 1000);
+        h.state_mut().views[0].line_editor = None;
+        // Added text being typed: its box and text.
+        let mut style = crate::content_ui::default_style();
+        style.rect = [30.0, 200.0, 180.0, 220.0];
+        h.state_mut().views[0].content.draft =
+            Some(crate::content_ui::TextDraft { page: 2, index: None, rect: style.rect, text: "new note".into(), style, focus: false });
+        let place = h.state().own_place().expect("a place");
+        assert_eq!((place.region(), place.typing.as_deref()), ("page:3".to_string(), Some("new note")));
+        let [x0, y0, x1, y1] = quad_box(&serde_json::json!(place.quads[0]));
+        assert!(
+            (x0 - 30.0).abs() < 0.5 && (x1 - 180.0).abs() < 0.5 && (y0 - 200.0).abs() < 0.5 && (y1 - 220.0).abs() < 0.5,
+            "{:?}",
+            [x0, y0, x1, y1]
+        );
+        h.state_mut().views[0].content.draft = None;
+        // Without cursors: nothing goes out, typing or not.
+        h.state().startup_inbox.lock().unwrap().push(("c.pdf".into(), pdf_pages(3)));
+        h.state().ownership_inbox.lock().unwrap().push(pdfcraft_engine::Ownership { replace: true, ..Default::default() });
+        h.run_steps(4);
+        let before = sent.borrow().len();
+        h.state_mut().views[0].line_editor = Some(ed);
+        h.run_steps(4);
+        assert_eq!(sent.borrow().len(), before, "no place and no text without cursors");
+    }
+
+    /// #186 with `annotSync` (the host keeps the comments): typing still goes out as the place, and
+    /// what the others type is only drawn: no comment, no edit, no undo.
+    #[test]
+    fn typing_is_only_a_place_in_a_shared_comments_file() {
+        let (mut h, _) = app(true);
+        let sent = cursor_log(&mut h);
+        h.state().startup_inbox.lock().unwrap().push(("c.pdf".into(), pdf_pages(3)));
+        h.state().ownership_inbox.lock().unwrap().push(pdfcraft_engine::Ownership {
+            replace: true,
+            cursors: true,
+            annot_sync: true,
+            actor: Some("alice".into()),
+            ..Default::default()
+        });
+        h.run_steps(4);
+        let id = h.state().views[0].id;
+        let generation = h.state().session.get(id).unwrap().edit_generation();
+        h.state_mut().views[0].line_editor = Some(crate::edit_text_ui::LineEditor::for_test(0, "memo", [20.0, 100.0, 150.0, 130.0]));
+        h.run_steps(4);
+        let (region, pos) = last_place(&sent);
+        assert_eq!((region.as_str(), pos["text"].as_str()), ("page:1", Some("memo")));
+        assert!(pos["sel"]["quads"].as_array().is_some_and(|q| !q.is_empty()));
+        h.state_mut().views[0].line_editor = None;
+        // Someone else types: drawn, never kept.
+        let m = serde_json::json!({"cursors": [{"conn": 7, "name": "Kim", "color": "#ff0000", "role": "edit", "region": "page:1",
+            "pos": {"y": 0.5, "sel": {"quads": [[40.0, 140.0, 41.5, 140.0, 40.0, 128.0, 41.5, 128.0]]}, "text": "그의 글"}}]});
+        *h.state().cursors_inbox.lock().unwrap() = Some(crate::remote_cursors::parse(&m));
+        h.run_steps(3);
+        assert_eq!(h.state().views[0].remote_cursors[0].typing.as_deref(), Some("그의 글"));
+        let doc = h.state().session.get(id).unwrap();
+        assert_eq!(doc.edit_generation(), generation, "the preview is not an edit");
+        assert_eq!(doc.can_undo(), None);
+        assert!(doc.info.annotations.is_empty(), "nor a comment");
+    }
+
     #[test]
     fn keep_view_is_refused_while_a_document_has_unsaved_work() {
         let (mut h, _) = app(true);

@@ -10,6 +10,13 @@
 //!
 //! One room holds one document, so a person's place is a page of that document and nothing names
 //! the document itself.
+//!
+//! While a paragraph (or added text) is being typed, the place is the caret on its line (the box,
+//! for added text) and `pos.text` carries what the box holds so far: the others draw it in a bubble
+//! under the name tag, which says "typing". It is never an edit (no change, no undo, no
+//! `annotsChanged`); applying the paragraph sends the edit as usual and the place without the text,
+//! Esc only the place. The parent sends the latest place at most every 100 ms and the server every
+//! 50 ms, so each keystroke needs no spacing here.
 
 use egui::{Align2, Color32, CornerRadius, Painter, Pos2, Rect, Stroke, pos2, vec2};
 use pdfcraft_render::PageInfo;
@@ -24,8 +31,14 @@ pub const MAX_CURSORS: usize = 200;
 pub const MAX_QUADS: usize = 64;
 /// Longest name drawn, in characters.
 pub const MAX_NAME_CHARS: usize = 40;
-/// The server drops a `pos` longer than 1024 characters; the quads that don't fit under this are left off.
+/// The server drops a `pos` longer than 1024 UTF-16 units of JSON; the quads and typed text that
+/// don't fit under this are left off.
 const MAX_POS_CHARS: usize = 1000;
+/// Longest typed text sent or read, in UTF-16 units of its JSON string (as in GridCraft).
+pub const MAX_TYPING_UNITS: usize = 600;
+/// The widest the bubble of typed text is drawn, and the tallest (in points of the screen).
+const BUBBLE_WIDTH: f32 = 260.0;
+const BUBBLE_HEIGHT: f32 = 120.0;
 /// Name tags stacked on one spot before "+N".
 const MAX_TAGS: usize = 4;
 /// Grey for a colour that isn't `#rrggbb`.
@@ -45,6 +58,8 @@ pub struct RemoteCursor {
     pub y: Option<f32>,
     /// What is selected on that page, in user space (as `selection_quads` gives).
     pub quads: Vec<[f64; 8]>,
+    /// What the person is typing (the whole box so far), while they type.
+    pub typing: Option<String>,
 }
 
 /// This editor's own place, as it goes out in `collab-cursor`.
@@ -53,6 +68,62 @@ pub struct Place {
     pub page: usize,
     pub y: Option<f32>,
     pub quads: Vec<[f64; 8]>,
+    /// What is typed so far, while a paragraph or added text is open.
+    pub typing: Option<String>,
+}
+
+/// The length of `v` as the server measures it: UTF-16 units of its JSON.
+fn units(v: &Value) -> usize {
+    v.to_string().encode_utf16().count()
+}
+
+/// `s` without control characters other than line breaks and tabs, cut (at characters) so its JSON
+/// string, without the quotes, is at most `room` UTF-16 units. A longer text keeps the part around
+/// the caret `at` (a character index; the end when unknown), mostly what comes before it, with "…"
+/// where it was cut: what is being typed is what the others see.
+fn typing_text(s: &str, at: Option<usize>, room: usize) -> String {
+    let cost = |c: char| match c {
+        '"' | '\\' | '\n' | '\t' => 2,
+        c => c.len_utf16(),
+    };
+    let mut kept: Vec<char> = vec![];
+    let mut caret = None;
+    for (i, c) in s.chars().enumerate() {
+        if at == Some(i) {
+            caret = Some(kept.len());
+        }
+        if !c.is_control() || matches!(c, '\n' | '\t') {
+            kept.push(c);
+        }
+    }
+    if kept.iter().map(|c| cost(*c)).sum::<usize>() <= room {
+        return kept.into_iter().collect();
+    }
+    let caret = caret.unwrap_or(kept.len());
+    let room = room.saturating_sub(2); // Two "…".
+    let (mut start, mut end, mut used) = (caret, caret, 0);
+    // A little after the caret (the bubble shows its end), then before it, then after it again.
+    for (limit, forward) in [(room / 10, true), (room, false), (room, true)] {
+        loop {
+            let next = if forward { kept.get(end) } else { start.checked_sub(1).map(|i| &kept[i]) };
+            match next {
+                Some(c) if used + cost(*c) <= limit => {
+                    used += cost(*c);
+                    if forward { end += 1 } else { start -= 1 }
+                }
+                _ => break,
+            }
+        }
+    }
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(&kept[start..end]);
+    if end < kept.len() {
+        out.push('…');
+    }
+    out
 }
 
 fn round(v: f64, places: i32) -> f64 {
@@ -62,21 +133,26 @@ fn round(v: f64, places: i32) -> f64 {
 
 impl Place {
     /// The place of the page `page` seen from `y` (a fraction of the page height, held to 0..=1 and
-    /// to whole percents so a slow scroll doesn't make a message for every pixel) with `quads` selected.
-    pub fn new(page: usize, y: Option<f32>, quads: &[[f64; 8]]) -> Self {
+    /// to whole percents so a slow scroll doesn't make a message for every pixel) with `quads` selected
+    /// and, while a box is typed in, its text and the caret's character index in it.
+    pub fn new(page: usize, y: Option<f32>, quads: &[[f64; 8]], typing: Option<(&str, Option<usize>)>) -> Self {
         let y = y.filter(|y| y.is_finite()).map(|y| (f64::from(y).clamp(0.0, 1.0) * 100.0).round() as f32 / 100.0);
-        let mut place = Place { page, y, quads: vec![] };
+        let mut place = Place { page, y, quads: vec![], typing: None };
         // What the server would drop is cut here instead: the quads that fit, from the front, counted
-        // once (each one's own length and a comma) on top of the pos without any.
-        let mut room = MAX_POS_CHARS.saturating_sub(place.pos().to_string().chars().count() + "\"sel\":{\"quads\":[]},".len());
+        // once (each one's own length and a comma) on top of the pos without any, then as much of
+        // the text as the rest holds.
+        let mut room = MAX_POS_CHARS.saturating_sub(units(&place.pos()) + "\"sel\":{\"quads\":[]},".len());
         for q in quads.iter().take(MAX_QUADS) {
             let q = q.map(|v| round(v, 1));
-            let cost = json!(q).to_string().chars().count() + 1;
+            let cost = units(&json!(q)) + 1;
             if cost > room {
                 break;
             }
             room -= cost;
             place.quads.push(q);
+        }
+        if let Some((t, at)) = typing {
+            place.typing = Some(typing_text(t, at, room.saturating_sub(",\"text\":\"\"".len()).min(MAX_TYPING_UNITS - 2)));
         }
         place
     }
@@ -93,6 +169,9 @@ impl Place {
         }
         if !self.quads.is_empty() {
             pos.insert("sel".into(), json!({ "quads": self.quads }));
+        }
+        if let Some(t) = &self.typing {
+            pos.insert("text".into(), json!(t));
         }
         Value::Object(pos)
     }
@@ -129,7 +208,11 @@ fn parse_one(c: &Value) -> Option<RemoteCursor> {
         .and_then(Value::as_array)
         .map(|a| a.iter().take(MAX_QUADS).filter_map(parse_quad).collect())
         .unwrap_or_default();
-    Some(RemoteCursor { conn, name, color, view, page, y, quads })
+    let typing = pos
+        .and_then(|p| p.get("text"))
+        .and_then(Value::as_str)
+        .map(|t| t.chars().filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t')).take(MAX_TYPING_UNITS).collect());
+    Some(RemoteCursor { conn, name, color, view, page, y, quads, typing })
 }
 
 /// Eight finite numbers, or nothing.
@@ -174,9 +257,11 @@ pub fn quad_view_rect(p: &PageInfo, q: &[f64; 8]) -> Option<[f32; 4]> {
 }
 
 /// A name tag whose bottom-left corner is at `at`; `row` stacks tags that share a spot upward.
-fn tag(p: &Painter, at: Pos2, c: &RemoteCursor, row: usize) {
-    let text = if c.name.is_empty() { "?" } else { c.name.as_str() };
-    let galley = p.layout_no_wrap(text.to_string(), theme::medium(11.0), on(c.color));
+/// `typing` (the word, in the interface language) follows the name while the person types.
+fn tag(p: &Painter, at: Pos2, c: &RemoteCursor, row: usize, typing: &str) {
+    let name = if c.name.is_empty() { "?" } else { c.name.as_str() };
+    let text = if c.typing.is_some() { format!("{name} · {typing}") } else { name.to_string() };
+    let galley = p.layout_no_wrap(text, theme::medium(11.0), on(c.color));
     let size = galley.size() + vec2(8.0, 4.0);
     let r = Rect::from_min_size(pos2(at.x, at.y - size.y * (row as f32 + 1.0)), size);
     p.rect_filled(r, CornerRadius::same(3), color(c, 255));
@@ -188,10 +273,25 @@ fn tag(p: &Painter, at: Pos2, c: &RemoteCursor, row: usize) {
     p.galley(r.min + vec2(4.0, 2.0), galley, on(c.color));
 }
 
+/// What someone types, in a bubble whose top-left corner is at `at`: on white, in their colour's
+/// frame, wrapped to [`BUBBLE_WIDTH`]; a text taller than [`BUBBLE_HEIGHT`] shows its end (the text
+/// sent is mostly what comes before the caret). A draw, not an editor.
+fn bubble(p: &Painter, at: Pos2, c: &RemoteCursor, text: &str) {
+    let galley = p.layout(text.to_string(), theme::medium(12.0), Color32::BLACK, BUBBLE_WIDTH);
+    let size = galley.size().min(vec2(BUBBLE_WIDTH, BUBBLE_HEIGHT)) + vec2(8.0, 6.0);
+    let r = Rect::from_min_size(at, size);
+    p.rect_filled(r, CornerRadius::same(4), Color32::WHITE);
+    p.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.5, color(c, 255)), egui::StrokeKind::Inside);
+    let hidden = (galley.size().y - BUBBLE_HEIGHT).max(0.0);
+    p.with_clip_rect(r.shrink(2.0).intersect(p.clip_rect())).galley(r.min + vec2(4.0, 3.0 - hidden), galley, Color32::BLACK);
+}
+
 /// What the other people have on page `page`: their selections shaded, a triangle at the page's left
 /// edge on the line each looks at, and a name tag where each is (at the selection, else by the
-/// triangle). Tags that share a spot stack, [`MAX_TAGS`] of them, then "+N". Draws only inside `clip`.
-pub fn paint_on_page(p: &Painter, clip: Rect, xf: &PageXform, info: &PageInfo, page: usize, all: &[RemoteCursor]) {
+/// triangle). Tags that share a spot stack, [`MAX_TAGS`] of them, then "+N". While someone types, the
+/// place (their caret) is outlined, the tag says `typing` and what they type is drawn in a bubble
+/// under it. Draws only inside `clip`.
+pub fn paint_on_page(p: &Painter, clip: Rect, xf: &PageXform, info: &PageInfo, page: usize, all: &[RemoteCursor], typing: &str) {
     // Tags per spot: (the spot's rounded corner, how many are there).
     let mut spots: Vec<((i32, i32), usize)> = vec![];
     let mut put = |p: &Painter, at: Pos2, c: &RemoteCursor| {
@@ -207,7 +307,7 @@ pub fn paint_on_page(p: &Painter, clip: Rect, xf: &PageXform, info: &PageInfo, p
             }
         };
         if n < MAX_TAGS {
-            tag(p, at, c, n);
+            tag(p, at, c, n, typing);
         } else if n == MAX_TAGS {
             p.text(pos2(at.x, at.y - 16.0 * (MAX_TAGS as f32 + 1.0)), Align2::LEFT_BOTTOM, "+", theme::medium(11.0), Color32::GRAY);
         }
@@ -221,12 +321,17 @@ pub fn paint_on_page(p: &Painter, clip: Rect, xf: &PageXform, info: &PageInfo, p
                 continue;
             }
             p.rect_filled(r, CornerRadius::same(1), color(c, 56));
-            if c.view {
+            if c.typing.is_some() {
+                p.rect_stroke(r, CornerRadius::same(1), Stroke::new(1.5, color(c, 255)), egui::StrokeKind::Inside);
+            } else if c.view {
                 p.rect_stroke(r, CornerRadius::same(1), Stroke::new(1.0, color(c, 200)), egui::StrokeKind::Inside);
             }
             if !anchored {
                 anchored = true;
                 put(p, r.left_top(), c);
+                if let Some(t) = c.typing.as_deref().filter(|t| !t.is_empty()) {
+                    bubble(p, r.left_bottom() + vec2(0.0, 3.0), c, t);
+                }
             }
         }
         // The line looked at: a triangle on the page's left edge (or at the top when no line is known).
@@ -293,11 +398,29 @@ impl crate::PdfCraftApp {
     }
 
     /// The page the shown document has most in view, the line at its top and the selected text or
-    /// comment when that is on the same page. `None` while no document is shown.
-    fn own_place(&self) -> Option<Place> {
+    /// comment when that is on the same page. While a paragraph or added text is typed in, its page,
+    /// the caret (the box, for added text) and what it holds instead. `None` while no document is shown.
+    pub(crate) fn own_place(&self) -> Option<Place> {
         let view = self.active.and_then(|i| self.views.get(i))?;
         let info = &self.session.get(view.id)?.info;
-        let page = view.current.min(info.pages.len().checked_sub(1)?);
+        let last = info.pages.len().checked_sub(1)?;
+        let typing = match (&view.line_editor, &view.content.draft) {
+            (Some(ed), _) if ed.page <= last => Some((ed.page, ed.place_box(), ed.text.as_str(), ed.caret_at)),
+            (None, Some(d)) if d.page <= last => {
+                // Display space (from the page's bottom left, as shown) to user space.
+                let p = &info.pages[d.page];
+                let h = f64::from(p.height);
+                let (a, b) = (p.view_to_user(d.rect[0] as f32, (h - d.rect[3]) as f32), p.view_to_user(d.rect[2] as f32, (h - d.rect[1]) as f32));
+                Some((d.page, [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])].map(f64::from), d.text.as_str(), None))
+            }
+            _ => None,
+        };
+        if let Some((page, [x0, y0, x1, y1], text, at)) = typing {
+            let q = [x0, y1, x1, y1, x0, y0, x1, y0];
+            let y = quad_view_rect(&info.pages[page], &q).map(|g| g[1] / info.pages[page].height.max(1.0));
+            return Some(Place::new(page, y, &[q], Some((text, at))));
+        }
+        let page = view.current.min(last);
         let mut quads: Vec<[f64; 8]> = vec![];
         if let Some((sel_page, q)) = view.selection_quads(info) {
             if sel_page == page {
@@ -313,7 +436,7 @@ impl crate::PdfCraftApp {
                 a.quads.iter().map(|q| q.map(f64::from)).collect()
             };
         }
-        Some(Place::new(page, view.view_y, &quads))
+        Some(Place::new(page, view.view_y, &quads, None))
     }
 }
 
@@ -391,20 +514,56 @@ mod tests {
     #[test]
     fn the_own_place_is_a_region_and_a_small_pos() {
         let q = [10.04, 700.0, 110.0, 700.0, 10.0, 680.0, 110.0, 680.0];
-        let p = Place::new(4, Some(0.3333), &[q]);
+        let p = Place::new(4, Some(0.3333), &[q], None);
         assert_eq!(p.region(), "page:5");
         assert_eq!(p.pos(), json!({"y": 0.33, "sel": {"quads": [[10.0, 700.0, 110.0, 700.0, 10.0, 680.0, 110.0, 680.0]]}}));
-        assert_eq!(Place::new(0, None, &[]).pos(), json!({}), "nothing known: an empty object");
-        assert_eq!(Place::new(0, Some(f32::NAN), &[]).y, None);
-        assert_eq!(Place::new(0, Some(9.0), &[]).y, Some(1.0));
+        assert_eq!(Place::new(0, None, &[], None).pos(), json!({}), "nothing known: an empty object");
+        assert_eq!(Place::new(0, Some(f32::NAN), &[], None).y, None);
+        assert_eq!(Place::new(0, Some(9.0), &[], None).y, Some(1.0));
         // A long selection is cut to what the server keeps (1024 characters).
         let many: Vec<[f64; 8]> = (0..200).map(|i| [1234.5 + f64::from(i); 8]).collect();
-        let big = Place::new(0, Some(0.5), &many);
+        let big = Place::new(0, Some(0.5), &many, None);
         assert!(!big.quads.is_empty() && big.quads.len() < MAX_QUADS);
         assert!(big.pos().to_string().chars().count() <= 1024);
         // What was sent reads back as the same place.
         let back = parse(&json!({"cursors": [{"conn": 1, "region": big.region(), "pos": big.pos()}]}));
         assert_eq!((back[0].page, back[0].y, back[0].quads.clone()), (0, Some(0.5), big.quads.clone()));
+    }
+
+    /// What is typed rides in `pos.text` with the caret's place, under the server's limit (measured
+    /// as it does, in UTF-16 units of the JSON), and reads back as the same text.
+    #[test]
+    fn typing_rides_in_the_place_and_reads_back() {
+        let caret = [100.0, 712.0, 101.5, 700.0, 100.0, 700.0, 101.5, 712.0];
+        let p = Place::new(0, Some(0.1), &[caret], Some(("가나\n다\t라\u{7}", Some(2))));
+        assert_eq!(p.pos()["text"], "가나\n다\t라", "control characters other than line breaks and tabs are left out");
+        assert_eq!(p.pos()["sel"]["quads"][0], json!(caret));
+        let back = parse(&json!({"cursors": [{"conn": 1, "region": p.region(), "pos": p.pos()}]}));
+        assert_eq!(back[0].typing.as_deref(), Some("가나\n다\t라"));
+        assert_eq!(back[0].quads, vec![caret]);
+        // A long paragraph is cut so the whole pos stays under 1024; the caret still goes, and so does
+        // what is typed at the caret (the issue's case: the end of a long body paragraph).
+        let long = format!("{}끝에 친 글", "한글\"\\".repeat(1000));
+        let n = long.chars().count();
+        let big = Place::new(3, Some(0.5), &[caret], Some((&long, Some(n))));
+        let units = big.pos().to_string().encode_utf16().count();
+        assert!(units <= 1000, "{units} units");
+        assert_eq!(big.quads, vec![caret], "the caret is kept");
+        let text = big.typing.clone().expect("cut, not dropped");
+        assert!(text.starts_with('…') && text.ends_with("끝에 친 글"), "{text}");
+        assert!(text.chars().count() > 100, "as much as fits");
+        // Unknown caret: the end. A caret in the middle: the text around it, cut on both sides.
+        assert!(Place::new(0, None, &[], Some((&long, None))).typing.unwrap().ends_with("끝에 친 글"));
+        let mid = format!("{}가운데{}", "a".repeat(2000), "b".repeat(2000));
+        let around = Place::new(0, None, &[], Some((&mid, Some(2003)))).typing.unwrap();
+        assert!(around.starts_with("…a") && around.contains("가운데") && around.ends_with("b…"), "{around}");
+        assert!(around.find("가운데").unwrap() > around.len() / 2, "mostly what comes before the caret");
+        // Not typing: no text at all, and nothing read from a missing or odd one.
+        assert!(Place::new(0, None, &[], None).pos().get("text").is_none());
+        let odd = parse(&json!({"cursors": [{"conn": 1, "region": "page:1", "pos": {"text": 5}}, {"conn": 2, "region": "page:1"}]}));
+        assert_eq!((odd[0].typing.clone(), odd[1].typing.clone()), (None, None));
+        let ctl = parse(&json!({"cursors": [{"conn": 1, "region": "page:1", "pos": {"text": "a\u{0}b\nc"}}]}));
+        assert_eq!(ctl[0].typing.as_deref(), Some("ab\nc"));
     }
 
     #[test]

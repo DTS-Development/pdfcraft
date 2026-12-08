@@ -3532,7 +3532,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
             }
             // The other people of a shared document (draw only; they take no input).
             if !view.remote_cursors.is_empty() {
-                crate::remote_cursors::paint_on_page(painter, visible, &xf, &info.pages[i], i, &view.remote_cursors);
+                crate::remote_cursors::paint_on_page(painter, visible, &xf, &info.pages[i], i, &view.remote_cursors, tl!("typing"));
             }
             if let Some(text) = view.texts.get(&i).cloned() {
                 if let Some(f) = &view.find {
