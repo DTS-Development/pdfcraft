@@ -1866,6 +1866,44 @@ mod flow_tests {
         assert_eq!(h.state().session.get(id).unwrap().edit_generation(), generation);
     }
 
+    /// #188: a hair of movement as the editor closes (less than a hundredth of the page, even across a
+    /// rounding edge) keeps the place where it was typed; a real scroll lets it go.
+    #[test]
+    fn the_place_typed_at_survives_a_hair_of_movement() {
+        let (mut h, _) = app(true);
+        let sent = cursor_log(&mut h);
+        let bytes = h.state().session.create_from_text("T", "Hello world").unwrap();
+        h.state().startup_inbox.lock().unwrap().push(("t.pdf".into(), bytes.as_ref().clone()));
+        h.state().ownership_inbox.lock().unwrap().push(pdfcraft_engine::Ownership { replace: true, cursors: true, ..Default::default() });
+        h.run_steps(4);
+        h.state_mut().views[0].set_zoom(3.0);
+        h.state_mut().views[0].goto = Some((0, 0.302));
+        h.run_steps(6);
+        let id = h.state().views[0].id;
+        let block = h.state().session.get(id).unwrap().text_blocks(0).remove(0);
+        h.state_mut().views[0].line_editor = Some(crate::edit_text_ui::LineEditor::for_test(0, &block.text, block.rect.map(|v| v as f32)));
+        h.run_steps(4);
+        let (_, typing) = last_place(&sent);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(4);
+        // 0.006 of the page, toward the nearer rounding edge (one is always within 0.005).
+        let at = h.state().views[0].view_y.expect("a line in view");
+        let up = ((at * 100.0).round() + 0.5) / 100.0 - at <= 0.005;
+        let nudged = if up { at + 0.006 } else { at - 0.006 };
+        assert_ne!((at * 100.0).round(), (nudged * 100.0).round(), "the nudge crosses a rounding edge");
+        // `goto` puts its fraction at the viewport's top, a little above the line `view_y` reads.
+        let offset = 0.302 - at;
+        h.state_mut().views[0].goto = Some((0, nudged + offset));
+        h.run_steps(6);
+        let moved = h.state().views[0].view_y.expect("a line in view");
+        assert!((moved - at).abs() > 0.003 && (moved - at).abs() < 0.01, "a hair: {at} to {moved}");
+        let (_, after) = last_place(&sent);
+        assert_eq!((&after["y"], &after["sel"]), (&typing["y"], &typing["sel"]), "still where it was typed: {after}");
+        h.state_mut().views[0].goto = Some((0, at + offset + 0.1));
+        h.run_steps(6);
+        assert!(last_place(&sent).1.get("sel").is_none(), "a scroll takes it back to the line in view");
+    }
+
     /// #188: after Esc the place stays on the line typed in (no text) until the view moves; a scroll then
     /// takes it back to the line looked at.
     #[test]
@@ -1878,10 +1916,15 @@ mod flow_tests {
         h.run_steps(4);
         let id = h.state().views[0].id;
         let block = h.state().session.get(id).unwrap().text_blocks(0).remove(0);
-        h.state_mut().views[0].line_editor = Some(crate::edit_text_ui::LineEditor::for_test(0, &block.text, block.rect.map(|v| v as f32)));
+        let mut ed = crate::edit_text_ui::LineEditor::for_test(0, &block.text, block.rect.map(|v| v as f32));
+        ed.look.size = 17.0;
+        h.state_mut().views[0].line_editor = Some(ed);
         h.run_steps(4);
         let (region, typing) = last_place(&sent);
-        assert!(typing["y"].as_f64().is_some_and(|y| y > 0.0), "typing goes out at the line: {typing}");
+        assert_eq!(typing["size"], 17.0, "the size typed at goes with the box (pt): {typing}");
+        // The line typed in is not the line in view (what the place went back to before #188).
+        let view_y = f64::from(h.state().views[0].view_y.expect("a line in view"));
+        assert!(typing["y"].as_f64().is_some_and(|y| (y - view_y).abs() > 0.02), "typing goes out at its line, not {view_y}: {typing}");
         h.key_press(egui::Key::Escape);
         h.run_steps(4);
         let (after_region, after) = last_place(&sent);
@@ -1951,10 +1994,12 @@ mod flow_tests {
         // Added text being typed: its box and text.
         let mut style = crate::content_ui::default_style();
         style.rect = [30.0, 200.0, 180.0, 220.0];
+        style.size = 9.5;
         h.state_mut().views[0].content.draft =
             Some(crate::content_ui::TextDraft { page: 2, index: None, rect: style.rect, text: "new note".into(), style, focus: false });
         let place = h.state().own_place().expect("a place");
         assert_eq!((place.region(), place.typing.as_deref()), ("page:3".to_string(), Some("new note")));
+        assert_eq!(place.pos()["size"], 9.5, "added text's size goes with its box");
         let [x0, y0, x1, y1] = quad_box(&serde_json::json!(place.quads[0]));
         assert!(
             (x0 - 30.0).abs() < 0.5 && (x1 - 180.0).abs() < 0.5 && (y0 - 200.0).abs() < 0.5 && (y1 - 220.0).abs() < 0.5,
@@ -2072,6 +2117,34 @@ mod flow_tests {
         let want = 200.0 * scale;
         assert!((frame.width() - want).abs() < 2.0, "the bubble {} wide, the box {want} at this zoom", frame.width());
         assert!((font - 10.0 * scale).abs() < 0.2, "the text at {font}px, 10pt at this zoom is {}", 10.0 * scale);
+        // An older side sends the box without the size: 12 pt at this zoom.
+        let bubble = |h: &mut Harness<'_, PdfCraftApp>, pos: serde_json::Value| {
+            let m = serde_json::json!({"cursors": [{"conn": 7, "name": "Kim", "color": "#ff0000", "role": "edit", "region": "page:1", "pos": pos}]});
+            *h.state().cursors_inbox.lock().unwrap() = Some(crate::remote_cursors::parse(&m));
+            h.run_steps(4);
+            let shapes = &h.output().shapes;
+            let (at, font) = shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::Shape::Text(t) if t.galley.text().starts_with("BUBBLE") => Some((t.pos, t.galley.job.sections[0].format.font_id.size)),
+                    _ => None,
+                })
+                .expect("the bubble is drawn");
+            let frame = shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::Shape::Rect(r) if r.stroke.color == egui::Color32::from_rgb(255, 0, 0) && r.rect.contains(at) => Some(r.rect),
+                    _ => None,
+                })
+                .expect("the bubble's frame");
+            (frame, font)
+        };
+        let caret = serde_json::json!({"quads": [[250.0, 720.0, 251.5, 720.0, 250.0, 700.0, 251.5, 700.0]]});
+        let (_, font) = bubble(&mut h, serde_json::json!({"sel": caret, "box": [100.0, 700.0, 300.0, 720.0], "text": "BUBBLE"}));
+        assert!((font - 12.0 * scale).abs() < 0.2, "the text at {font}px, 12pt at this zoom is {}", 12.0 * scale);
+        // A box sent page-sized with a short text covers that text's line, not the page.
+        let (frame, _) = bubble(&mut h, serde_json::json!({"sel": caret, "box": [0.0, 0.0, 600.0, 800.0], "size": 10.0, "text": "BUBBLE"}));
+        assert!(frame.height() < page.height() / 10.0, "the bubble {} tall on a page {} tall", frame.height(), page.height());
     }
 
     /// A box sent too big is cut to its page (no white band across the view), and one cut to almost

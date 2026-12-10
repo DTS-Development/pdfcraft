@@ -172,9 +172,23 @@ pub(crate) struct Held {
     quads: Vec<[f64; 8]>,
 }
 
-/// The shown document, its page most in view and the line at the top, to whole percents (the frame an
-/// editor closes on may move the layout by a hair).
-type ViewAt = (pdfcraft_engine::DocId, usize, Option<i32>);
+/// The shown document, its page most in view and the line at the top (a fraction of the page).
+type ViewAt = (pdfcraft_engine::DocId, usize, Option<f32>);
+
+/// How far (a fraction of the page) the line at the top may move and the view still be where it was
+/// typed in: the frame an editor closes on may move the layout by a hair, and a rounding edge must not
+/// let that count as a scroll.
+const HELD_SLACK: f32 = 0.01;
+
+/// Whether the view stands at `b` as it did at `a` (see [`HELD_SLACK`]).
+fn same_view(a: &ViewAt, b: &ViewAt) -> bool {
+    a.0 == b.0
+        && a.1 == b.1
+        && match (a.2, b.2) {
+            (Some(x), Some(y)) => (x - y).abs() <= HELD_SLACK,
+            (x, y) => x == y,
+        }
+}
 
 /// A frame's place as [`Held`] keeps it (page, line, quads) and whether it is typing.
 type Snap = (usize, Option<f32>, Vec<[f64; 8]>, bool);
@@ -385,7 +399,8 @@ pub struct Bubble {
 }
 
 /// The typed text in `bubbles`, each on white in its person's colour's frame: over the box typed in,
-/// wrapped to its width (taller only for a text that outgrew it), else under the caret, wrapped to
+/// wrapped to its width and as tall as the text (up to the box, or [`BUBBLE_HEIGHT`] for a small box:
+/// a box sent page-sized with a short text covers only that text's lines), else under the caret, wrapped to
 /// [`BUBBLE_WIDTH`]. A text taller than the bubble shows its end (the text sent is mostly what comes
 /// before the caret). A draw, not an editor.
 pub fn paint_bubbles(p: &Painter, bubbles: &[Bubble]) {
@@ -398,7 +413,7 @@ pub fn paint_bubbles(p: &Painter, bubbles: &[Bubble]) {
         let galley = p.layout(b.text.clone(), theme::medium(b.font), Color32::BLACK, wrap);
         let mut size = galley.size().min(vec2(wrap, max_height));
         if let Some(a) = b.area {
-            size = vec2(a.x, size.y.max(a.y));
+            size.x = a.x;
         }
         let r = Rect::from_min_size(b.at - pad, size + 2.0 * pad);
         p.rect_filled(r, CornerRadius::same(4), Color32::WHITE);
@@ -584,7 +599,7 @@ impl crate::PdfCraftApp {
     /// The shown document and how its view stands, as [`Held`] keeps it.
     fn view_at(&self) -> Option<ViewAt> {
         let v = self.active.and_then(|i| self.views.get(i))?;
-        Some((v.id, v.current, v.view_y.map(|y| (y * 100.0).round() as i32)))
+        Some((v.id, v.current, v.view_y))
     }
 
     /// Keep the place typed at (`snap` is this frame's, with whether it is typing) while typing; after,
@@ -594,7 +609,7 @@ impl crate::PdfCraftApp {
         self.host_cursor_held = match (snap, at) {
             (Some((page, y, quads, true)), Some(at)) => Some(Held { at, page, y, quads }),
             (Some((page, y, quads, false)), _) => {
-                self.host_cursor_held.take().filter(|h| Some(&h.at) == at.as_ref() && h.page == page && h.y == y && h.quads == quads)
+                self.host_cursor_held.take().filter(|h| at.is_some_and(|at| same_view(&h.at, &at)) && h.page == page && h.y == y && h.quads == quads)
             }
             _ => None,
         };
@@ -634,7 +649,7 @@ impl crate::PdfCraftApp {
             return Some((page, y, vec![q], Some((text, at, Some(area), Some(size)))));
         }
         // Just after typing: still where it was typed, until the view moves or something is selected.
-        if let Some(h) = self.host_cursor_held.as_ref().filter(|h| h.page <= last && Some(&h.at) == self.view_at().as_ref())
+        if let Some(h) = self.host_cursor_held.as_ref().filter(|h| h.page <= last && self.view_at().is_some_and(|at| same_view(&h.at, &at)))
             && view.selection_quads(info).is_none()
             && view.comments.selected.is_none()
         {
