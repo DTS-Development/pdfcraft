@@ -1833,6 +1833,11 @@ mod flow_tests {
         let (region, pos) = last_place(&sent);
         assert_eq!(region, "page:1");
         assert_eq!(pos["text"], block.text.as_str(), "what the box holds goes with the place");
+        // The paragraph's box goes too: the others draw the text over it, where it is being typed.
+        let sent_box: Vec<f64> = pos["box"].as_array().expect("the box goes").iter().map(|v| v.as_f64().unwrap()).collect();
+        for (got, want) in sent_box.iter().zip(block.rect) {
+            assert!((got - want).abs() < 0.2, "{sent_box:?} for {:?}", block.rect);
+        }
         let [x0, y0, x1, y1] = quad_box(&pos["sel"]["quads"][0]);
         let b = block.rect;
         // On the paragraph's line; the editor's face may run a little past the source box's right edge.
@@ -1967,6 +1972,34 @@ mod flow_tests {
         assert_eq!(doc.edit_generation(), generation, "the preview is not an edit");
         assert_eq!(doc.can_undo(), None);
         assert!(doc.info.annotations.is_empty(), "nor a comment");
+    }
+
+    /// #186: what someone types is drawn over the paragraph they type in (its text where the
+    /// paragraph's text starts), not under their caret at the end of the line.
+    #[test]
+    fn the_typing_bubble_is_drawn_over_the_paragraph() {
+        let (mut h, _) = app(true);
+        h.state().startup_inbox.lock().unwrap().push(("c.pdf".into(), pdf_sized(&[(600, 800)])));
+        h.state().ownership_inbox.lock().unwrap().push(pdfcraft_engine::Ownership { replace: true, cursors: true, ..Default::default() });
+        h.run_steps(4);
+        // The paragraph [100, 700, 300, 720]; the caret at its line's end.
+        let m = serde_json::json!({"cursors": [{"conn": 7, "name": "Kim", "color": "#ff0000", "role": "edit", "region": "page:1",
+            "pos": {"sel": {"quads": [[250.0, 720.0, 251.5, 720.0, 250.0, 700.0, 251.5, 700.0]]}, "box": [100.0, 700.0, 300.0, 720.0], "text": "BUBBLE-TEXT"}}]});
+        *h.state().cursors_inbox.lock().unwrap() = Some(crate::remote_cursors::parse(&m));
+        h.run_steps(4);
+        let page = h.state().views[0].page_screen_rect(0).expect("the page is on screen");
+        let (sx, sy) = (page.width() / 600.0, page.height() / 800.0);
+        let want = egui::pos2(page.left() + 100.0 * sx, page.top() + (800.0 - 720.0) * sy);
+        let at = h
+            .output()
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == "BUBBLE-TEXT" => Some(t.pos),
+                _ => None,
+            })
+            .expect("the bubble is drawn");
+        assert!((at.x - want.x).abs() < 2.0 && (at.y - want.y).abs() < 2.0, "the text at {at:?}, the paragraph at {want:?}");
     }
 
     /// #186: the bubble of someone typing on a page's last line is drawn after every page, so the

@@ -221,6 +221,11 @@ impl LineEditor {
         self.caret.unwrap_or(self.source_rect.map(f64::from))
     }
 
+    /// The paragraph's box on its page, in user space (`[x0, y0, x1, y1]`).
+    pub(crate) fn source_box(&self) -> [f64; 4] {
+        self.source_rect.map(f64::from)
+    }
+
     pub(crate) fn has_changes(&self) -> bool {
         self.text != self.original || self.look != self.look0 || self.extras != self.extras0
     }

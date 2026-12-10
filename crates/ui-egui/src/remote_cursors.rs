@@ -61,6 +61,8 @@ pub struct RemoteCursor {
     pub quads: Vec<[f64; 8]>,
     /// What the person is typing (the whole box so far), while they type.
     pub typing: Option<String>,
+    /// The box typed in (`[x0, y0, x1, y1]`, user space): the text is drawn over it.
+    pub area: Option<[f64; 4]>,
 }
 
 /// This editor's own place, as it goes out in `collab-cursor`.
@@ -71,7 +73,12 @@ pub struct Place {
     pub quads: Vec<[f64; 8]>,
     /// What is typed so far, while a paragraph or added text is open.
     pub typing: Option<String>,
+    /// The box typed in (`[x0, y0, x1, y1]`, user space), sent as `box`.
+    pub area: Option<[f64; 4]>,
 }
+
+/// What is typed: the text, the caret's character index in it and the box it is typed in (user space).
+pub type Typing<'a> = (&'a str, Option<usize>, Option<[f64; 4]>);
 
 /// The length of `v` as the server measures it: UTF-16 units of its JSON.
 fn units(v: &Value) -> usize {
@@ -141,6 +148,7 @@ pub(crate) struct PlaceFrom {
     quads: Vec<[f64; 8]>,
     text: Option<String>,
     at: Option<usize>,
+    area: Option<[f64; 4]>,
 }
 
 #[cfg(test)]
@@ -152,15 +160,16 @@ thread_local! {
 impl Place {
     /// The place of the page `page` seen from `y` (a fraction of the page height, held to 0..=1 and
     /// to whole percents so a slow scroll doesn't make a message for every pixel) with `quads` selected
-    /// and, while a box is typed in, its text and the caret's character index in it.
-    pub fn new(page: usize, y: Option<f32>, quads: &[[f64; 8]], typing: Option<(&str, Option<usize>)>) -> Self {
+    /// and, while a box is typed in, its text, the caret's character index in it and the box.
+    pub fn new(page: usize, y: Option<f32>, quads: &[[f64; 8]], typing: Option<Typing>) -> Self {
         #[cfg(test)]
         PLACES_MADE.with(|n| n.set(n.get() + 1));
         let y = y.filter(|y| y.is_finite()).map(|y| (f64::from(y).clamp(0.0, 1.0) * 100.0).round() as f32 / 100.0);
-        let mut place = Place { page, y, quads: vec![], typing: None };
+        let area = typing.and_then(|t| t.2).map(|b| b.map(|v| round(v, 1)));
+        let mut place = Place { page, y, quads: vec![], typing: None, area };
         // What the server would drop is cut here instead: the quads that fit, from the front, counted
-        // once (each one's own length and a comma) on top of the pos without any, then as much of
-        // the text as the rest holds.
+        // once (each one's own length and a comma) on top of the pos without any (the box included),
+        // then as much of the text as the rest holds.
         let mut room = MAX_POS_CHARS.saturating_sub(units(&place.pos()) + "\"sel\":{\"quads\":[]},".len());
         for q in quads.iter().take(MAX_QUADS) {
             let q = q.map(|v| round(v, 1));
@@ -171,7 +180,7 @@ impl Place {
             room -= cost;
             place.quads.push(q);
         }
-        if let Some((t, at)) = typing {
+        if let Some((t, at, _)) = typing {
             place.typing = Some(typing_text(t, at, room.saturating_sub(",\"text\":\"\"".len()).min(MAX_TYPING_UNITS - 2)));
         }
         place
@@ -189,6 +198,9 @@ impl Place {
         }
         if !self.quads.is_empty() {
             pos.insert("sel".into(), json!({ "quads": self.quads }));
+        }
+        if let Some(b) = self.area {
+            pos.insert("box".into(), json!(b));
         }
         if let Some(t) = &self.typing {
             pos.insert("text".into(), json!(t));
@@ -248,10 +260,20 @@ fn parse_one(c: &Value) -> Option<RemoteCursor> {
         .and_then(Value::as_str)
         .filter(|_| !view)
         .map(|t| t.chars().filter(|ch| shown(*ch, true)).take(MAX_TYPING_UNITS).collect());
-    Some(RemoteCursor { conn, name, color, view, page, y, quads, typing })
+    let area = pos.and_then(|p| p.get("box")).and_then(parse_box).filter(|_| !view);
+    Some(RemoteCursor { conn, name, color, view, page, y, quads, typing, area })
 }
 
 /// Eight finite numbers, or nothing.
+fn parse_box(v: &Value) -> Option<[f64; 4]> {
+    let a = v.as_array().filter(|a| a.len() == 4)?;
+    let mut b = [0.0; 4];
+    for (slot, n) in b.iter_mut().zip(a) {
+        *slot = n.as_f64().filter(|n| n.is_finite())?;
+    }
+    Some(b)
+}
+
 fn parse_quad(v: &Value) -> Option<[f64; 8]> {
     let a = v.as_array().filter(|a| a.len() == 8)?;
     let mut q = [0.0; 8];
@@ -309,12 +331,14 @@ fn tag(p: &Painter, at: Pos2, c: &RemoteCursor, row: usize, typing: &str) {
     p.galley(r.min + vec2(4.0, 2.0), galley, on(c.color));
 }
 
-/// What someone types, to be drawn once every page is (a bubble under a caret on a page's last line
-/// runs over the next page, which would otherwise cover it).
+/// What someone types, to be drawn once every page is (a bubble on a page's last line runs over the
+/// next page, which would otherwise cover it).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bubble {
-    /// The bubble's top-left corner, on screen.
+    /// Where the text starts, on screen (the bubble's frame is around it).
     pub at: Pos2,
+    /// The narrowest the bubble is drawn: as wide as the box typed in, to cover what it held.
+    pub min_width: f32,
     pub color: [u8; 3],
     pub text: String,
 }
@@ -325,9 +349,11 @@ pub struct Bubble {
 pub fn paint_bubbles(p: &Painter, bubbles: &[Bubble]) {
     for b in bubbles {
         let frame = Color32::from_rgb(b.color[0], b.color[1], b.color[2]);
-        let galley = p.layout(b.text.clone(), theme::medium(12.0), Color32::BLACK, BUBBLE_WIDTH);
-        let size = galley.size().min(vec2(BUBBLE_WIDTH, BUBBLE_HEIGHT)) + vec2(8.0, 6.0);
-        let r = Rect::from_min_size(b.at, size);
+        let wrap = BUBBLE_WIDTH.max(b.min_width);
+        let galley = p.layout(b.text.clone(), theme::medium(12.0), Color32::BLACK, wrap);
+        let mut size = galley.size().min(vec2(wrap, BUBBLE_HEIGHT));
+        size.x = size.x.max(b.min_width);
+        let r = Rect::from_min_size(b.at - vec2(4.0, 3.0), size + vec2(8.0, 6.0));
         p.rect_filled(r, CornerRadius::same(4), Color32::WHITE);
         p.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.5, frame), egui::StrokeKind::Inside);
         let hidden = (galley.size().y - BUBBLE_HEIGHT).max(0.0);
@@ -389,7 +415,13 @@ pub fn paint_on_page(
                 anchored = true;
                 put(p, r.left_top(), c);
                 if let Some(t) = c.typing.as_deref().filter(|t| !t.is_empty()) {
-                    bubbles.push(Bubble { at: r.left_bottom() + vec2(0.0, 3.0), color: c.color, text: t.to_string() });
+                    // Over the box typed in, where its text is (an older side sends no box: under the caret).
+                    let area = c.area.and_then(|[x0, y0, x1, y1]| quad_view_rect(info, &[x0, y1, x1, y1, x0, y0, x1, y0])).map(|g| xf.view_rect(g));
+                    let (at, min_width) = match area {
+                        Some(a) => (a.left_top(), a.width()),
+                        None => (r.left_bottom() + vec2(4.0, 6.0), 0.0),
+                    };
+                    bubbles.push(Bubble { at, min_width, color: c.color, text: t.to_string() });
                 }
             }
         }
@@ -447,7 +479,12 @@ impl crate::PdfCraftApp {
         let from = self.place_from();
         let same = match (&self.host_cursor_from, &from) {
             (Some(Some(k)), Some((page, y, quads, typing))) => {
-                k.page == *page && k.y == *y && k.quads == *quads && k.text.as_deref() == typing.map(|t| t.0) && k.at == typing.and_then(|t| t.1)
+                k.page == *page
+                    && k.y == *y
+                    && k.quads == *quads
+                    && k.text.as_deref() == typing.map(|t| t.0)
+                    && k.at == typing.and_then(|t| t.1)
+                    && k.area == typing.and_then(|t| t.2)
             }
             (Some(None), None) => true,
             _ => false,
@@ -456,8 +493,14 @@ impl crate::PdfCraftApp {
             return;
         }
         let place = from.as_ref().map(|(page, y, quads, typing)| Place::new(*page, *y, quads, *typing));
-        let key =
-            from.map(|(page, y, quads, typing)| PlaceFrom { page, y, quads, text: typing.map(|t| t.0.to_string()), at: typing.and_then(|t| t.1) });
+        let key = from.map(|(page, y, quads, typing)| PlaceFrom {
+            page,
+            y,
+            quads,
+            text: typing.map(|t| t.0.to_string()),
+            at: typing.and_then(|t| t.1),
+            area: typing.and_then(|t| t.2),
+        });
         self.host_cursor_from = Some(key);
         if self.host_cursor_last.as_ref() == Some(&place) {
             return;
@@ -481,25 +524,26 @@ impl crate::PdfCraftApp {
 
     /// What [`Self::own_place`] is made from: the page, the line, the quads and the text typed with the caret.
     #[allow(clippy::type_complexity)]
-    fn place_from(&self) -> Option<(usize, Option<f32>, Vec<[f64; 8]>, Option<(&str, Option<usize>)>)> {
+    fn place_from(&self) -> Option<(usize, Option<f32>, Vec<[f64; 8]>, Option<Typing<'_>>)> {
         let view = self.active.and_then(|i| self.views.get(i))?;
         let info = &self.session.get(view.id)?.info;
         let last = info.pages.len().checked_sub(1)?;
         let typing = match (&view.line_editor, &view.content.draft) {
-            (Some(ed), _) if ed.page <= last => Some((ed.page, ed.place_box(), ed.text.as_str(), ed.caret_at)),
+            (Some(ed), _) if ed.page <= last => Some((ed.page, ed.place_box(), ed.text.as_str(), ed.caret_at, ed.source_box())),
             (None, Some(d)) if d.page <= last => {
                 // Display space (from the page's bottom left, as shown) to user space.
                 let p = &info.pages[d.page];
                 let h = f64::from(p.height);
                 let (a, b) = (p.view_to_user(d.rect[0] as f32, (h - d.rect[3]) as f32), p.view_to_user(d.rect[2] as f32, (h - d.rect[1]) as f32));
-                Some((d.page, [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])].map(f64::from), d.text.as_str(), None))
+                let r = [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])].map(f64::from);
+                Some((d.page, r, d.text.as_str(), None, r))
             }
             _ => None,
         };
-        if let Some((page, [x0, y0, x1, y1], text, at)) = typing {
+        if let Some((page, [x0, y0, x1, y1], text, at, area)) = typing {
             let q = [x0, y1, x1, y1, x0, y0, x1, y0];
             let y = quad_view_rect(&info.pages[page], &q).map(|g| g[1] / info.pages[page].height.max(1.0));
-            return Some((page, y, vec![q], Some((text, at))));
+            return Some((page, y, vec![q], Some((text, at, Some(area)))));
         }
         let page = view.current.min(last);
         let mut quads: Vec<[f64; 8]> = vec![];
@@ -616,17 +660,24 @@ mod tests {
     #[test]
     fn typing_rides_in_the_place_and_reads_back() {
         let caret = [100.0, 712.0, 101.5, 700.0, 100.0, 700.0, 101.5, 712.0];
-        let p = Place::new(0, Some(0.1), &[caret], Some(("가나\n다\t라\u{7}", Some(2))));
+        let p = Place::new(0, Some(0.1), &[caret], Some(("가나\n다\t라\u{7}", Some(2), Some([90.04, 700.0, 300.0, 712.0]))));
         assert_eq!(p.pos()["text"], "가나\n다\t라", "control characters other than line breaks and tabs are left out");
         assert_eq!(p.pos()["sel"]["quads"][0], json!(caret));
         let back = parse(&json!({"cursors": [{"conn": 1, "region": p.region(), "pos": p.pos()}]}));
         assert_eq!(back[0].typing.as_deref(), Some("가나\n다\t라"));
         assert_eq!(back[0].quads, vec![caret]);
+        assert_eq!(back[0].area, Some([90.0, 700.0, 300.0, 712.0]), "the box goes too, rounded");
+        // A viewer's box is left out with its text; an odd one reads as none.
+        let mut pos = p.pos();
+        let view = parse(&json!({"cursors": [{"conn": 1, "role": "view", "region": "page:1", "pos": pos.clone()}]}));
+        assert_eq!(view[0].area, None);
+        pos["box"] = json!([1.0, 2.0, "x", 4.0]);
+        assert_eq!(parse(&json!({"cursors": [{"conn": 1, "region": "page:1", "pos": pos}]}))[0].area, None);
         // A long paragraph is cut so the whole pos stays under 1024; the caret still goes, and so does
         // what is typed at the caret (the issue's case: the end of a long body paragraph).
         let long = format!("{}끝에 친 글", "한글\"\\".repeat(1000));
         let n = long.chars().count();
-        let big = Place::new(3, Some(0.5), &[caret], Some((&long, Some(n))));
+        let big = Place::new(3, Some(0.5), &[caret], Some((&long, Some(n), Some([-12345.6789; 4]))));
         let units = big.pos().to_string().encode_utf16().count();
         assert!(units <= 1000, "{units} units");
         assert_eq!(big.quads, vec![caret], "the caret is kept");
@@ -634,9 +685,9 @@ mod tests {
         assert!(text.starts_with('…') && text.ends_with("끝에 친 글"), "{text}");
         assert!(text.chars().count() > 100, "as much as fits");
         // Unknown caret: the end. A caret in the middle: the text around it, cut on both sides.
-        assert!(Place::new(0, None, &[], Some((&long, None))).typing.unwrap().ends_with("끝에 친 글"));
+        assert!(Place::new(0, None, &[], Some((&long, None, None))).typing.unwrap().ends_with("끝에 친 글"));
         let mid = format!("{}가운데{}", "a".repeat(2000), "b".repeat(2000));
-        let around = Place::new(0, None, &[], Some((&mid, Some(2003)))).typing.unwrap();
+        let around = Place::new(0, None, &[], Some((&mid, Some(2003), None))).typing.unwrap();
         assert!(around.starts_with("…a") && around.contains("가운데") && around.ends_with("b…"), "{around}");
         assert!(around.find("가운데").unwrap() > around.len() / 2, "mostly what comes before the caret");
         // Not typing: no text at all, and nothing read from a missing or odd one.
@@ -669,8 +720,8 @@ mod tests {
         let got = parse(&m);
         assert_eq!(got[0].name, "abcdefgh");
         assert_eq!(got[0].typing.as_deref(), Some("abcdefgh"));
-        assert_eq!(Place::new(0, None, &[], Some((odd, None))).typing.as_deref(), Some("abcdefgh"));
-        assert_eq!(Place::new(0, None, &[], Some(("한\u{202E}글", Some(2)))).typing.as_deref(), Some("한글"));
+        assert_eq!(Place::new(0, None, &[], Some((odd, None, None))).typing.as_deref(), Some("abcdefgh"));
+        assert_eq!(Place::new(0, None, &[], Some(("한\u{202E}글", Some(2), None))).typing.as_deref(), Some("한글"));
     }
 
     #[test]
