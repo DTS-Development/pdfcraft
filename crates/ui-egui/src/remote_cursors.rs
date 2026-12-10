@@ -40,6 +40,11 @@ pub const MAX_TYPING_UNITS: usize = 600;
 /// The widest the bubble of typed text is drawn, and the tallest (in points of the screen).
 const BUBBLE_WIDTH: f32 = 260.0;
 const BUBBLE_HEIGHT: f32 = 120.0;
+/// The sizes (pt) a typed text is drawn at from `pos.size`; another reads as none.
+const MIN_SIZE: f64 = 1.0;
+const MAX_SIZE: f64 = 500.0;
+/// The size (pt) a text typed in a box is drawn at when none is sent (an older side).
+const DEFAULT_SIZE: f64 = 12.0;
 /// Name tags stacked on one spot before "+N".
 const MAX_TAGS: usize = 4;
 /// Grey for a colour that isn't `#rrggbb`.
@@ -63,6 +68,8 @@ pub struct RemoteCursor {
     pub typing: Option<String>,
     /// The box typed in (`[x0, y0, x1, y1]`, user space): the text is drawn over it.
     pub area: Option<[f64; 4]>,
+    /// The size typed at (pt), with the box: the text is drawn at it at this side's zoom.
+    pub size: Option<f64>,
 }
 
 /// This editor's own place, as it goes out in `collab-cursor`.
@@ -75,10 +82,13 @@ pub struct Place {
     pub typing: Option<String>,
     /// The box typed in (`[x0, y0, x1, y1]`, user space), sent as `box`.
     pub area: Option<[f64; 4]>,
+    /// The size typed at (pt), sent as `size` with the box.
+    pub size: Option<f64>,
 }
 
-/// What is typed: the text, the caret's character index in it and the box it is typed in (user space).
-pub type Typing<'a> = (&'a str, Option<usize>, Option<[f64; 4]>);
+/// What is typed: the text, the caret's character index in it, the box it is typed in (user space) and
+/// the size it is typed at (pt).
+pub type Typing<'a> = (&'a str, Option<usize>, Option<[f64; 4]>, Option<f64>);
 
 /// The length of `v` as the server measures it: UTF-16 units of its JSON.
 fn units(v: &Value) -> usize {
@@ -149,7 +159,25 @@ pub(crate) struct PlaceFrom {
     text: Option<String>,
     at: Option<usize>,
     area: Option<[f64; 4]>,
+    size: Option<f64>,
 }
+
+/// Where a paragraph or added text was last typed in (page, line, caret) and how the view stood then
+/// (`at`): after it closes this stays the place, without the text, until the view moves (#188).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Held {
+    at: ViewAt,
+    page: usize,
+    y: Option<f32>,
+    quads: Vec<[f64; 8]>,
+}
+
+/// The shown document, its page most in view and the line at the top, to whole percents (the frame an
+/// editor closes on may move the layout by a hair).
+type ViewAt = (pdfcraft_engine::DocId, usize, Option<i32>);
+
+/// A frame's place as [`Held`] keeps it (page, line, quads) and whether it is typing.
+type Snap = (usize, Option<f32>, Vec<[f64; 8]>, bool);
 
 #[cfg(test)]
 thread_local! {
@@ -166,7 +194,8 @@ impl Place {
         PLACES_MADE.with(|n| n.set(n.get() + 1));
         let y = y.filter(|y| y.is_finite()).map(|y| (f64::from(y).clamp(0.0, 1.0) * 100.0).round() as f32 / 100.0);
         let area = typing.and_then(|t| t.2).map(|b| b.map(|v| round(v, 1)));
-        let mut place = Place { page, y, quads: vec![], typing: None, area };
+        let size = typing.and_then(|t| t.3).filter(|_| area.is_some()).filter(|v| v.is_finite()).map(|v| round(v, 1));
+        let mut place = Place { page, y, quads: vec![], typing: None, area, size };
         // What the server would drop is cut here instead: the quads that fit, from the front, counted
         // once (each one's own length and a comma) on top of the pos without any (the box included),
         // then as much of the text as the rest holds.
@@ -180,7 +209,7 @@ impl Place {
             room -= cost;
             place.quads.push(q);
         }
-        if let Some((t, at, _)) = typing {
+        if let Some((t, at, ..)) = typing {
             place.typing = Some(typing_text(t, at, room.saturating_sub(",\"text\":\"\"".len()).min(MAX_TYPING_UNITS - 2)));
         }
         place
@@ -201,6 +230,9 @@ impl Place {
         }
         if let Some(b) = self.area {
             pos.insert("box".into(), json!(b));
+        }
+        if let Some(v) = self.size {
+            pos.insert("size".into(), json!(v));
         }
         if let Some(t) = &self.typing {
             pos.insert("text".into(), json!(t));
@@ -261,7 +293,9 @@ fn parse_one(c: &Value) -> Option<RemoteCursor> {
         .filter(|_| !view)
         .map(|t| t.chars().filter(|ch| shown(*ch, true)).take(MAX_TYPING_UNITS).collect());
     let area = pos.and_then(|p| p.get("box")).and_then(parse_box).filter(|_| !view);
-    Some(RemoteCursor { conn, name, color, view, page, y, quads, typing, area })
+    // The size goes with the box; one that isn't a size a text is set at reads as none.
+    let size = pos.and_then(|p| p.get("size")).and_then(Value::as_f64).filter(|v| (MIN_SIZE..=MAX_SIZE).contains(v) && area.is_some());
+    Some(RemoteCursor { conn, name, color, view, page, y, quads, typing, area, size })
 }
 
 /// Four finite numbers (`[x0, y0, x1, y1]`), or nothing.
@@ -339,29 +373,39 @@ const MIN_BOX: f32 = 4.0;
 /// next page, which would otherwise cover it).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bubble {
-    /// Where the text starts, on screen (the bubble's frame is around it).
+    /// Where the text starts, on screen (the bubble's frame is around it, or is the box).
     pub at: Pos2,
-    /// The narrowest the bubble is drawn: as wide as the box typed in, to cover what it held.
-    pub min_width: f32,
+    /// The box typed in, on screen (its size): the bubble is the box, the text wrapped to it.
+    /// `None`: a [`BUBBLE_WIDTH`] bubble under the caret.
+    pub area: Option<egui::Vec2>,
+    /// The text's size, on screen.
+    pub font: f32,
     pub color: [u8; 3],
     pub text: String,
 }
 
-/// The typed text in `bubbles`, each on white in its person's colour's frame, wrapped to
-/// [`BUBBLE_WIDTH`]; a text taller than [`BUBBLE_HEIGHT`] shows its end (the text sent is mostly
-/// what comes before the caret). A draw, not an editor.
+/// The typed text in `bubbles`, each on white in its person's colour's frame: over the box typed in,
+/// wrapped to its width (taller only for a text that outgrew it), else under the caret, wrapped to
+/// [`BUBBLE_WIDTH`]. A text taller than the bubble shows its end (the text sent is mostly what comes
+/// before the caret). A draw, not an editor.
 pub fn paint_bubbles(p: &Painter, bubbles: &[Bubble]) {
     for b in bubbles {
         let frame = Color32::from_rgb(b.color[0], b.color[1], b.color[2]);
-        let wrap = BUBBLE_WIDTH.max(b.min_width);
-        let galley = p.layout(b.text.clone(), theme::medium(12.0), Color32::BLACK, wrap);
-        let mut size = galley.size().min(vec2(wrap, BUBBLE_HEIGHT));
-        size.x = size.x.max(b.min_width);
-        let r = Rect::from_min_size(b.at - vec2(4.0, 3.0), size + vec2(8.0, 6.0));
+        let (wrap, max_height, pad) = match b.area {
+            Some(a) => (a.x.max(1.0), BUBBLE_HEIGHT.max(a.y), egui::Vec2::ZERO),
+            None => (BUBBLE_WIDTH, BUBBLE_HEIGHT, vec2(4.0, 3.0)),
+        };
+        let galley = p.layout(b.text.clone(), theme::medium(b.font), Color32::BLACK, wrap);
+        let mut size = galley.size().min(vec2(wrap, max_height));
+        if let Some(a) = b.area {
+            size = vec2(a.x, size.y.max(a.y));
+        }
+        let r = Rect::from_min_size(b.at - pad, size + 2.0 * pad);
         p.rect_filled(r, CornerRadius::same(4), Color32::WHITE);
         p.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.5, frame), egui::StrokeKind::Inside);
-        let hidden = (galley.size().y - BUBBLE_HEIGHT).max(0.0);
-        p.with_clip_rect(r.shrink(2.0).intersect(p.clip_rect())).galley(r.min + vec2(4.0, 3.0 - hidden), galley, Color32::BLACK);
+        let hidden = (galley.size().y - size.y).max(0.0);
+        let clip = if b.area.is_some() { r } else { r.shrink(2.0) };
+        p.with_clip_rect(clip.intersect(p.clip_rect())).galley(b.at - vec2(0.0, hidden), galley, Color32::BLACK);
     }
 }
 
@@ -422,16 +466,21 @@ pub fn paint_on_page(
                     // Over the box typed in, where its text is, cut to its page (a box sent too big
                     // would cover the view). No box (an older side) or one cut to almost nothing:
                     // under the caret.
-                    let area = c
-                        .area
-                        .and_then(|[x0, y0, x1, y1]| quad_view_rect(info, &[x0, y1, x1, y1, x0, y0, x1, y0]))
-                        .map(|g| xf.view_rect(g).intersect(xf.rect))
-                        .filter(|a| a.width() >= MIN_BOX && a.height() >= MIN_BOX);
-                    let (at, min_width) = match area {
-                        Some(a) => (a.left_top(), a.width()),
-                        None => (r.left_bottom() + vec2(4.0, 6.0), 0.0),
+                    let shown = c.area.and_then(|b @ [x0, y0, x1, y1]| {
+                        let whole = xf.view_rect(quad_view_rect(info, &[x0, y1, x1, y1, x0, y0, x1, y0])?);
+                        Some((b, whole, whole.intersect(xf.rect)))
+                    });
+                    let bubble = match shown.filter(|(_, _, a)| a.width() >= MIN_BOX && a.height() >= MIN_BOX) {
+                        Some(([x0, _, x1, _], whole, a)) => {
+                            // This side's zoom, as its own paragraph editor finds it: the box on screen
+                            // over the box in user space. The sender's zoom plays no part.
+                            let scale = whole.width() / (x1 - x0).abs().max(0.01) as f32;
+                            let font = (c.size.unwrap_or(DEFAULT_SIZE) as f32 * scale).clamp(1.0, 300.0);
+                            Bubble { at: a.left_top(), area: Some(a.size()), font, color: c.color, text: t.to_string() }
+                        }
+                        None => Bubble { at: r.left_bottom() + vec2(4.0, 6.0), area: None, font: 12.0, color: c.color, text: t.to_string() },
                     };
-                    bubbles.push(Bubble { at, min_width, color: c.color, text: t.to_string() });
+                    bubbles.push(bubble);
                 }
             }
         }
@@ -487,6 +536,10 @@ impl crate::PdfCraftApp {
         }
         // The place is made again (its text cut, its JSON measured) only when what it is made of changed.
         let from = self.place_from();
+        // Only while typing or with a place held: what holding it needs, owned.
+        let snap = (self.host_cursor_held.is_some() || from.as_ref().is_some_and(|f| f.3.is_some()))
+            .then(|| from.as_ref().map(|(page, y, quads, typing)| (*page, *y, quads.clone(), typing.is_some())))
+            .flatten();
         let same = match (&self.host_cursor_from, &from) {
             (Some(Some(k)), Some((page, y, quads, typing))) => {
                 k.page == *page
@@ -495,11 +548,13 @@ impl crate::PdfCraftApp {
                     && k.text.as_deref() == typing.map(|t| t.0)
                     && k.at == typing.and_then(|t| t.1)
                     && k.area == typing.and_then(|t| t.2)
+                    && k.size == typing.and_then(|t| t.3)
             }
             (Some(None), None) => true,
             _ => false,
         };
         if same {
+            self.hold_place(snap);
             return;
         }
         let place = from.as_ref().map(|(page, y, quads, typing)| Place::new(*page, *y, quads, *typing));
@@ -510,8 +565,10 @@ impl crate::PdfCraftApp {
             text: typing.map(|t| t.0.to_string()),
             at: typing.and_then(|t| t.1),
             area: typing.and_then(|t| t.2),
+            size: typing.and_then(|t| t.3),
         });
         self.host_cursor_from = Some(key);
+        self.hold_place(snap);
         if self.host_cursor_last.as_ref() == Some(&place) {
             return;
         }
@@ -524,9 +581,30 @@ impl crate::PdfCraftApp {
         self.host_cursor_last = Some(place);
     }
 
+    /// The shown document and how its view stands, as [`Held`] keeps it.
+    fn view_at(&self) -> Option<ViewAt> {
+        let v = self.active.and_then(|i| self.views.get(i))?;
+        Some((v.id, v.current, v.view_y.map(|y| (y * 100.0).round() as i32)))
+    }
+
+    /// Keep the place typed at (`snap` is this frame's, with whether it is typing) while typing; after,
+    /// keep it while it is still the place (the view hasn't moved, nothing is selected), else let it go.
+    fn hold_place(&mut self, snap: Option<Snap>) {
+        let at = self.view_at();
+        self.host_cursor_held = match (snap, at) {
+            (Some((page, y, quads, true)), Some(at)) => Some(Held { at, page, y, quads }),
+            (Some((page, y, quads, false)), _) => {
+                self.host_cursor_held.take().filter(|h| Some(&h.at) == at.as_ref() && h.page == page && h.y == y && h.quads == quads)
+            }
+            _ => None,
+        };
+    }
+
     /// The page the shown document has most in view, the line at its top and the selected text or
     /// comment when that is on the same page. While a paragraph or added text is typed in, its page,
-    /// the caret (the box, for added text) and what it holds instead. `None` while no document is shown.
+    /// the caret (the box, for added text) and what it holds instead; once it closes, the same page,
+    /// line and caret without the text until the view moves or something is selected. `None` while no
+    /// document is shown.
     #[cfg(test)]
     pub(crate) fn own_place(&self) -> Option<Place> {
         self.place_from().map(|(page, y, quads, typing)| Place::new(page, y, &quads, typing))
@@ -539,21 +617,28 @@ impl crate::PdfCraftApp {
         let info = &self.session.get(view.id)?.info;
         let last = info.pages.len().checked_sub(1)?;
         let typing = match (&view.line_editor, &view.content.draft) {
-            (Some(ed), _) if ed.page <= last => Some((ed.page, ed.place_box(), ed.text.as_str(), ed.caret_at, ed.source_box())),
+            (Some(ed), _) if ed.page <= last => Some((ed.page, ed.place_box(), ed.text.as_str(), ed.caret_at, ed.source_box(), ed.look.size)),
             (None, Some(d)) if d.page <= last => {
                 // Display space (from the page's bottom left, as shown) to user space.
                 let p = &info.pages[d.page];
                 let h = f64::from(p.height);
                 let (a, b) = (p.view_to_user(d.rect[0] as f32, (h - d.rect[3]) as f32), p.view_to_user(d.rect[2] as f32, (h - d.rect[1]) as f32));
                 let r = [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])].map(f64::from);
-                Some((d.page, r, d.text.as_str(), None, r))
+                Some((d.page, r, d.text.as_str(), None, r, d.style.size))
             }
             _ => None,
         };
-        if let Some((page, [x0, y0, x1, y1], text, at, area)) = typing {
+        if let Some((page, [x0, y0, x1, y1], text, at, area, size)) = typing {
             let q = [x0, y1, x1, y1, x0, y0, x1, y0];
             let y = quad_view_rect(&info.pages[page], &q).map(|g| g[1] / info.pages[page].height.max(1.0));
-            return Some((page, y, vec![q], Some((text, at, Some(area)))));
+            return Some((page, y, vec![q], Some((text, at, Some(area), Some(size)))));
+        }
+        // Just after typing: still where it was typed, until the view moves or something is selected.
+        if let Some(h) = self.host_cursor_held.as_ref().filter(|h| h.page <= last && Some(&h.at) == self.view_at().as_ref())
+            && view.selection_quads(info).is_none()
+            && view.comments.selected.is_none()
+        {
+            return Some((h.page, h.y, h.quads.clone(), None));
         }
         let page = view.current.min(last);
         let mut quads: Vec<[f64; 8]> = vec![];
@@ -670,24 +755,35 @@ mod tests {
     #[test]
     fn typing_rides_in_the_place_and_reads_back() {
         let caret = [100.0, 712.0, 101.5, 700.0, 100.0, 700.0, 101.5, 712.0];
-        let p = Place::new(0, Some(0.1), &[caret], Some(("가나\n다\t라\u{7}", Some(2), Some([90.04, 700.0, 300.0, 712.0]))));
+        let p = Place::new(0, Some(0.1), &[caret], Some(("가나\n다\t라\u{7}", Some(2), Some([90.04, 700.0, 300.0, 712.0]), Some(11.04))));
         assert_eq!(p.pos()["text"], "가나\n다\t라", "control characters other than line breaks and tabs are left out");
         assert_eq!(p.pos()["sel"]["quads"][0], json!(caret));
         let back = parse(&json!({"cursors": [{"conn": 1, "region": p.region(), "pos": p.pos()}]}));
         assert_eq!(back[0].typing.as_deref(), Some("가나\n다\t라"));
         assert_eq!(back[0].quads, vec![caret]);
         assert_eq!(back[0].area, Some([90.0, 700.0, 300.0, 712.0]), "the box goes too, rounded");
+        assert_eq!(back[0].size, Some(11.0), "and the size typed at (#188)");
+        // No box, no size: it is the box's text size.
+        assert!(Place::new(0, None, &[], Some(("a", None, None, Some(11.0)))).pos().get("size").is_none());
         // A viewer's box is left out with its text; an odd one reads as none.
         let mut pos = p.pos();
         let view = parse(&json!({"cursors": [{"conn": 1, "role": "view", "region": "page:1", "pos": pos.clone()}]}));
-        assert_eq!(view[0].area, None);
+        assert_eq!((view[0].area, view[0].size), (None, None));
+        for odd in [json!(0.0), json!(-3.0), json!(1.0e6), json!("12")] {
+            let mut q = p.pos();
+            q["size"] = odd.clone();
+            assert_eq!(parse(&json!({"cursors": [{"conn": 1, "region": "page:1", "pos": q}]}))[0].size, None, "{odd}");
+        }
+        let mut no_box = p.pos();
+        no_box.as_object_mut().unwrap().remove("box");
+        assert_eq!(parse(&json!({"cursors": [{"conn": 1, "region": "page:1", "pos": no_box}]}))[0].size, None, "a size without its box");
         pos["box"] = json!([1.0, 2.0, "x", 4.0]);
         assert_eq!(parse(&json!({"cursors": [{"conn": 1, "region": "page:1", "pos": pos}]}))[0].area, None);
         // A long paragraph is cut so the whole pos stays under 1024; the caret still goes, and so does
         // what is typed at the caret (the issue's case: the end of a long body paragraph).
         let long = format!("{}끝에 친 글", "한글\"\\".repeat(1000));
         let n = long.chars().count();
-        let big = Place::new(3, Some(0.5), &[caret], Some((&long, Some(n), Some([-12345.6789; 4]))));
+        let big = Place::new(3, Some(0.5), &[caret], Some((&long, Some(n), Some([-12345.6789; 4]), Some(-12345.6789))));
         let units = big.pos().to_string().encode_utf16().count();
         assert!(units <= 1000, "{units} units");
         assert_eq!(big.quads, vec![caret], "the caret is kept");
@@ -695,9 +791,9 @@ mod tests {
         assert!(text.starts_with('…') && text.ends_with("끝에 친 글"), "{text}");
         assert!(text.chars().count() > 100, "as much as fits");
         // Unknown caret: the end. A caret in the middle: the text around it, cut on both sides.
-        assert!(Place::new(0, None, &[], Some((&long, None, None))).typing.unwrap().ends_with("끝에 친 글"));
+        assert!(Place::new(0, None, &[], Some((&long, None, None, None))).typing.unwrap().ends_with("끝에 친 글"));
         let mid = format!("{}가운데{}", "a".repeat(2000), "b".repeat(2000));
-        let around = Place::new(0, None, &[], Some((&mid, Some(2003), None))).typing.unwrap();
+        let around = Place::new(0, None, &[], Some((&mid, Some(2003), None, None))).typing.unwrap();
         assert!(around.starts_with("…a") && around.contains("가운데") && around.ends_with("b…"), "{around}");
         assert!(around.find("가운데").unwrap() > around.len() / 2, "mostly what comes before the caret");
         // Not typing: no text at all, and nothing read from a missing or odd one.
@@ -730,8 +826,8 @@ mod tests {
         let got = parse(&m);
         assert_eq!(got[0].name, "abcdefgh");
         assert_eq!(got[0].typing.as_deref(), Some("abcdefgh"));
-        assert_eq!(Place::new(0, None, &[], Some((odd, None, None))).typing.as_deref(), Some("abcdefgh"));
-        assert_eq!(Place::new(0, None, &[], Some(("한\u{202E}글", Some(2), None))).typing.as_deref(), Some("한글"));
+        assert_eq!(Place::new(0, None, &[], Some((odd, None, None, None))).typing.as_deref(), Some("abcdefgh"));
+        assert_eq!(Place::new(0, None, &[], Some(("한\u{202E}글", Some(2), None, None))).typing.as_deref(), Some("한글"));
     }
 
     #[test]

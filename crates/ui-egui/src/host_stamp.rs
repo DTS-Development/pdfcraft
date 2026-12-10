@@ -1866,6 +1866,39 @@ mod flow_tests {
         assert_eq!(h.state().session.get(id).unwrap().edit_generation(), generation);
     }
 
+    /// #188: after Esc the place stays on the line typed in (no text) until the view moves; a scroll then
+    /// takes it back to the line looked at.
+    #[test]
+    fn after_typing_the_place_stays_on_the_line_until_the_view_moves() {
+        let (mut h, _) = app(true);
+        let sent = cursor_log(&mut h);
+        let bytes = h.state().session.create_from_text("T", "Hello world").unwrap();
+        h.state().startup_inbox.lock().unwrap().push(("t.pdf".into(), bytes.as_ref().clone()));
+        h.state().ownership_inbox.lock().unwrap().push(pdfcraft_engine::Ownership { replace: true, cursors: true, ..Default::default() });
+        h.run_steps(4);
+        let id = h.state().views[0].id;
+        let block = h.state().session.get(id).unwrap().text_blocks(0).remove(0);
+        h.state_mut().views[0].line_editor = Some(crate::edit_text_ui::LineEditor::for_test(0, &block.text, block.rect.map(|v| v as f32)));
+        h.run_steps(4);
+        let (region, typing) = last_place(&sent);
+        assert!(typing["y"].as_f64().is_some_and(|y| y > 0.0), "typing goes out at the line: {typing}");
+        h.key_press(egui::Key::Escape);
+        h.run_steps(4);
+        let (after_region, after) = last_place(&sent);
+        assert!(after.get("text").is_none() && after.get("box").is_none(), "the preview is cleared: {after}");
+        assert_eq!((after_region, &after["y"], &after["sel"]), (region, &typing["y"], &typing["sel"]), "still on the line typed in");
+        h.run_steps(4);
+        assert_eq!(last_place(&sent).1, after, "it holds while nothing moves");
+        // The view moves: the line looked at again.
+        h.state_mut().views[0].set_zoom(3.0);
+        h.state_mut().views[0].goto = Some((0, 0.6));
+        h.run_steps(6);
+        let (_, moved) = last_place(&sent);
+        let view_y = h.state().views[0].view_y.expect("a line in view");
+        assert!(moved.get("sel").is_none(), "no caret once the view moved: {moved}");
+        assert!((moved["y"].as_f64().unwrap() - f64::from(view_y)).abs() < 0.011, "{moved} for the view at {view_y}");
+    }
+
     /// While typing, the place is made again (the text cut, its JSON measured) only when what it is made of
     /// changes, not on every frame.
     #[test]
@@ -2000,6 +2033,45 @@ mod flow_tests {
             })
             .expect("the bubble is drawn");
         assert!((at.x - want.x).abs() < 2.0 && (at.y - want.y).abs() < 2.0, "the text at {at:?}, the paragraph at {want:?}");
+    }
+
+    /// #188: the preview is the box typed in at this side's zoom, its text at the sent size at this
+    /// zoom, whatever the sender's zoom (not a 260-pixel bubble with 12-pixel text).
+    #[test]
+    fn the_typing_bubble_follows_this_sides_zoom() {
+        let (mut h, _) = app(true);
+        h.state().startup_inbox.lock().unwrap().push(("c.pdf".into(), pdf_sized(&[(600, 800)])));
+        h.state().ownership_inbox.lock().unwrap().push(pdfcraft_engine::Ownership { replace: true, cursors: true, ..Default::default() });
+        h.run_steps(4);
+        h.state_mut().views[0].set_zoom(0.35);
+        h.run_steps(4);
+        // Long enough to wrap: a paragraph, not a word.
+        const LONG: &str = "BUBBLE-TEXT and a sentence long enough to run past the width of the box on its line";
+        let m = serde_json::json!({"cursors": [{"conn": 7, "name": "Kim", "color": "#ff0000", "role": "edit", "region": "page:1",
+            "pos": {"sel": {"quads": [[250.0, 720.0, 251.5, 720.0, 250.0, 700.0, 251.5, 700.0]]}, "box": [100.0, 700.0, 300.0, 720.0], "size": 10.0, "text": LONG}}]});
+        *h.state().cursors_inbox.lock().unwrap() = Some(crate::remote_cursors::parse(&m));
+        h.run_steps(4);
+        let page = h.state().views[0].page_screen_rect(0).expect("the page is on screen");
+        let scale = page.width() / 600.0;
+        assert!(scale < 0.6, "zoomed out: {scale}");
+        let shapes = &h.output().shapes;
+        let (at, font) = shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == LONG => Some((t.pos, t.galley.job.sections[0].format.font_id.size)),
+                _ => None,
+            })
+            .expect("the bubble is drawn");
+        let frame = shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if r.stroke.color == egui::Color32::from_rgb(255, 0, 0) && r.rect.contains(at) => Some(r.rect),
+                _ => None,
+            })
+            .expect("the bubble's frame");
+        let want = 200.0 * scale;
+        assert!((frame.width() - want).abs() < 2.0, "the bubble {} wide, the box {want} at this zoom", frame.width());
+        assert!((font - 10.0 * scale).abs() < 0.2, "the text at {font}px, 10pt at this zoom is {}", 10.0 * scale);
     }
 
     /// A box sent too big is cut to its page (no white band across the view), and one cut to almost

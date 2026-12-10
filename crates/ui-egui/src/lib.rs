@@ -713,6 +713,8 @@ pub struct PdfCraftApp {
     host_cursor_last: Option<Option<remote_cursors::Place>>,
     /// What that place was made from (`None` = nothing yet), so it is made again only when this changes.
     host_cursor_from: Option<Option<remote_cursors::PlaceFrom>>,
+    /// Where the last paragraph or added text was typed in, kept as the place after it closes until the view moves.
+    host_cursor_held: Option<remote_cursors::Held>,
     /// The others' places now drawn (shared with every tab's view).
     remote_cursors: std::sync::Arc<Vec<remote_cursors::RemoteCursor>>,
     /// The embedding page's requests for the document's bytes, and where to answer (web, see [`BytesRequest`]).
@@ -1141,6 +1143,7 @@ impl PdfCraftApp {
             host_cursors: false,
             host_cursor_last: None,
             host_cursor_from: None,
+            host_cursor_held: None,
             remote_cursors: Default::default(),
             bytes_inbox: Default::default(),
             sync_inbox: Default::default(),
@@ -3466,6 +3469,7 @@ impl eframe::App for PdfCraftApp {
                 self.host_cursors = cursors;
                 self.host_cursor_last = None;
                 self.host_cursor_from = None;
+                self.host_cursor_held = None;
                 self.remote_cursors = Default::default();
                 if shares {
                     self.annot_open_finished(opened.is_ok());
