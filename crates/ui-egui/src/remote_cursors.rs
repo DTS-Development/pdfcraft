@@ -264,7 +264,7 @@ fn parse_one(c: &Value) -> Option<RemoteCursor> {
     Some(RemoteCursor { conn, name, color, view, page, y, quads, typing, area })
 }
 
-/// Eight finite numbers, or nothing.
+/// Four finite numbers (`[x0, y0, x1, y1]`), or nothing.
 fn parse_box(v: &Value) -> Option<[f64; 4]> {
     let a = v.as_array().filter(|a| a.len() == 4)?;
     let mut b = [0.0; 4];
@@ -274,6 +274,7 @@ fn parse_box(v: &Value) -> Option<[f64; 4]> {
     Some(b)
 }
 
+/// Eight finite numbers, or nothing.
 fn parse_quad(v: &Value) -> Option<[f64; 8]> {
     let a = v.as_array().filter(|a| a.len() == 8)?;
     let mut q = [0.0; 8];
@@ -330,6 +331,9 @@ fn tag(p: &Painter, at: Pos2, c: &RemoteCursor, row: usize, typing: &str) {
     }
     p.galley(r.min + vec2(4.0, 2.0), galley, on(c.color));
 }
+
+/// The smallest a typed-in box is drawn over, on screen; a smaller one draws under the caret.
+const MIN_BOX: f32 = 4.0;
 
 /// What someone types, to be drawn once every page is (a bubble on a page's last line runs over the
 /// next page, which would otherwise cover it).
@@ -415,8 +419,14 @@ pub fn paint_on_page(
                 anchored = true;
                 put(p, r.left_top(), c);
                 if let Some(t) = c.typing.as_deref().filter(|t| !t.is_empty()) {
-                    // Over the box typed in, where its text is (an older side sends no box: under the caret).
-                    let area = c.area.and_then(|[x0, y0, x1, y1]| quad_view_rect(info, &[x0, y1, x1, y1, x0, y0, x1, y0])).map(|g| xf.view_rect(g));
+                    // Over the box typed in, where its text is, cut to its page (a box sent too big
+                    // would cover the view). No box (an older side) or one cut to almost nothing:
+                    // under the caret.
+                    let area = c
+                        .area
+                        .and_then(|[x0, y0, x1, y1]| quad_view_rect(info, &[x0, y1, x1, y1, x0, y0, x1, y0]))
+                        .map(|g| xf.view_rect(g).intersect(xf.rect))
+                        .filter(|a| a.width() >= MIN_BOX && a.height() >= MIN_BOX);
                     let (at, min_width) = match area {
                         Some(a) => (a.left_top(), a.width()),
                         None => (r.left_bottom() + vec2(4.0, 6.0), 0.0),

@@ -2002,6 +2002,47 @@ mod flow_tests {
         assert!((at.x - want.x).abs() < 2.0 && (at.y - want.y).abs() < 2.0, "the text at {at:?}, the paragraph at {want:?}");
     }
 
+    /// A box sent too big is cut to its page (no white band across the view), and one cut to almost
+    /// nothing falls back to the bubble under the caret.
+    #[test]
+    fn the_typing_bubble_stays_in_its_page() {
+        let (mut h, _) = app(true);
+        h.state().startup_inbox.lock().unwrap().push(("c.pdf".into(), pdf_sized(&[(600, 800)])));
+        h.state().ownership_inbox.lock().unwrap().push(pdfcraft_engine::Ownership { replace: true, cursors: true, ..Default::default() });
+        h.run_steps(4);
+        let page = h.state().views[0].page_screen_rect(0).expect("the page is on screen");
+        let (sx, sy) = (page.width() / 600.0, page.height() / 800.0);
+        let caret = serde_json::json!([[250.0, 720.0, 251.5, 720.0, 250.0, 700.0, 251.5, 700.0]]);
+        let mut send = |b: serde_json::Value| {
+            let m = serde_json::json!({"cursors": [{"conn": 7, "name": "Kim", "color": "#ff0000", "role": "edit", "region": "page:1",
+                "pos": {"sel": {"quads": caret.clone()}, "box": b, "text": "BUBBLE-TEXT"}}]});
+            *h.state().cursors_inbox.lock().unwrap() = Some(crate::remote_cursors::parse(&m));
+            h.run_steps(4);
+            let shapes = &h.output().shapes;
+            let at = shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "BUBBLE-TEXT" => Some(t.pos),
+                    _ => None,
+                })
+                .expect("the bubble is drawn");
+            let widest = shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Rect(r) if r.stroke.color == egui::Color32::from_rgb(255, 0, 0) && r.rect.contains(at) => Some(r.rect.width()),
+                    _ => None,
+                })
+                .fold(0.0f32, f32::max);
+            (at, widest)
+        };
+        let (at, widest) = send(serde_json::json!([-1.0e6, 700.0, 1.0e6, 720.0]));
+        assert!(widest > 0.0 && widest <= page.width() + 8.5, "the bubble {widest} wide, the page {}", page.width());
+        assert!((at.x - page.left()).abs() < 2.0, "the text at {at:?}, the page from {}", page.left());
+        let (at, _) = send(serde_json::json!([100.0, 700.0, 100.2, 720.0]));
+        let under = egui::pos2(page.left() + 250.0 * sx + 4.0, page.top() + (800.0 - 700.0) * sy + 6.0);
+        assert!((at.x - under.x).abs() < 2.0 && (at.y - under.y).abs() < 2.0, "the text at {at:?}, under the caret {under:?}");
+    }
+
     /// #186: the bubble of someone typing on a page's last line is drawn after every page, so the
     /// next page doesn't cover it.
     #[test]
