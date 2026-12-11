@@ -318,7 +318,7 @@ fn parse_one(c: &Value) -> Option<RemoteCursor> {
         .unwrap_or_default();
     // Someone who may only look can't type: such a text comes only from a changed client, and is
     // not drawn on the others' pages.
-    let typing = pos
+    let typing: Option<String> = pos
         .and_then(|p| p.get("text"))
         .and_then(Value::as_str)
         .filter(|_| !view)
@@ -327,7 +327,11 @@ fn parse_one(c: &Value) -> Option<RemoteCursor> {
     // The size goes with the box; one that isn't a size a text is set at reads as none.
     let size = pos.and_then(|p| p.get("size")).and_then(Value::as_f64).filter(|v| (MIN_SIZE..=MAX_SIZE).contains(v) && area.is_some());
     // The caret's index goes with the text; one past it reads as the end (drawn so by the bubble).
-    let at = pos.and_then(|p| p.get("at")).and_then(Value::as_u64).filter(|_| typing.is_some()).map(|a| a.min(MAX_TYPING_UNITS as u64) as usize);
+    // Only with a text (a viewer's is left out with it); a whole number, held to the text's length.
+    let at = typing.as_ref().and_then(|t| {
+        let a = pos.and_then(|p| p.get("at")).and_then(Value::as_u64)?;
+        Some(a.min(t.chars().count() as u64) as usize)
+    });
     Some(RemoteCursor { conn, name, color, view, page, y, quads, typing, area, size, at })
 }
 
@@ -870,10 +874,22 @@ mod tests {
         assert_eq!(Place::new(0, None, &[], Some(("abc", Some(3), None, None))).at, Some(3));
         assert_eq!(Place::new(0, None, &[], Some(("abc", None, None, None))).at, None);
         assert!(Place::new(0, None, &[], Some(("abc", None, None, None))).pos().get("at").is_none());
-        // Without text there is no caret index to read, and a wild one reads as at most the text's bound.
+        // Without text there is no caret index to read, and a wild one reads as the text's end (6 characters).
         let mut wild = p.pos();
         wild["at"] = json!(1_000_000_000_000u64);
-        assert_eq!(parse(&json!({"cursors": [{"conn": 1, "region": "page:1", "pos": wild}]}))[0].at, Some(MAX_TYPING_UNITS));
+        assert_eq!(parse(&json!({"cursors": [{"conn": 1, "region": "page:1", "pos": wild}]}))[0].at, Some(6), "past the text: its end");
+        for odd in [json!(-1), json!(1.5), json!("2"), json!(null)] {
+            let mut q = p.pos();
+            q["at"] = odd.clone();
+            assert_eq!(parse(&json!({"cursors": [{"conn": 1, "region": "page:1", "pos": q}]}))[0].at, None, "{odd}");
+        }
+        // An older side sends none; a viewer's is dropped with its text.
+        let mut old = p.pos();
+        old.as_object_mut().unwrap().remove("at");
+        assert_eq!(parse(&json!({"cursors": [{"conn": 1, "region": "page:1", "pos": old}]}))[0].at, None);
+        let mut v = p.pos();
+        v["at"] = json!(1);
+        assert_eq!(parse(&json!({"cursors": [{"conn": 1, "role": "view", "region": "page:1", "pos": v}]}))[0].at, None);
         let mut bare = p.pos();
         bare.as_object_mut().unwrap().remove("text");
         assert_eq!(parse(&json!({"cursors": [{"conn": 1, "region": "page:1", "pos": bare}]}))[0].at, None);
