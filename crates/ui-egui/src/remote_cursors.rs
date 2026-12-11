@@ -13,7 +13,8 @@
 //!
 //! While a paragraph (or added text) is being typed, the place is the caret on its line (the box,
 //! for added text) and `pos.text` carries what the box holds so far: the others draw it in a bubble
-//! under the name tag, which says "typing". It is never an edit (no change, no undo, no
+//! under the name tag, which says "typing" (`pos.at`, the caret's index in the text, puts the caret and
+//! the tag where it is typed at in this side's own wrap). It is never an edit (no change, no undo, no
 //! `annotsChanged`); applying the paragraph sends the edit as usual and the place without the text,
 //! Esc only the place. The parent sends the latest place at most every 100 ms and the server every
 //! 50 ms, so each keystroke needs no spacing here.
@@ -45,6 +46,8 @@ const MIN_SIZE: f64 = 1.0;
 const MAX_SIZE: f64 = 500.0;
 /// The size (pt) a text typed in a box is drawn at when none is sent (an older side).
 const DEFAULT_SIZE: f64 = 12.0;
+/// What the caret's index takes in the pos (`,"at":600`), held back from the text.
+const AT_ROOM: usize = 10;
 /// Name tags stacked on one spot before "+N".
 const MAX_TAGS: usize = 4;
 /// Grey for a colour that isn't `#rrggbb`.
@@ -70,6 +73,8 @@ pub struct RemoteCursor {
     pub area: Option<[f64; 4]>,
     /// The size typed at (pt), with the box: the text is drawn at it at this side's zoom.
     pub size: Option<f64>,
+    /// The caret's character index in `typing` (the end when not sent): where the text is typed at.
+    pub at: Option<usize>,
 }
 
 /// This editor's own place, as it goes out in `collab-cursor`.
@@ -84,6 +89,9 @@ pub struct Place {
     pub area: Option<[f64; 4]>,
     /// The size typed at (pt), sent as `size` with the box.
     pub size: Option<f64>,
+    /// The caret's character index in `typing`, sent as `at`: the others lay the text out in their own
+    /// wrap, so where it is typed at is told by the text, not by where it stands on this side (#188).
+    pub at: Option<usize>,
 }
 
 /// What is typed: the text, the caret's character index in it, the box it is typed in (user space) and
@@ -99,7 +107,7 @@ fn units(v: &Value) -> usize {
 /// string, without the quotes, is at most `room` UTF-16 units. A longer text keeps the part around
 /// the caret `at` (a character index; the end when unknown), mostly what comes before it, with "…"
 /// where it was cut: what is being typed is what the others see.
-fn typing_text(s: &str, at: Option<usize>, room: usize) -> String {
+fn typing_text(s: &str, at: Option<usize>, room: usize) -> (String, Option<usize>) {
     let cost = |c: char| match c {
         '"' | '\\' | '\n' | '\t' => 2,
         c => c.len_utf16(),
@@ -115,7 +123,9 @@ fn typing_text(s: &str, at: Option<usize>, room: usize) -> String {
         }
     }
     if kept.iter().map(|c| cost(*c)).sum::<usize>() <= room {
-        return kept.into_iter().collect();
+        // An unknown caret stays unknown; one past the last character is the end.
+        let at = at.map(|_| caret.unwrap_or(kept.len()));
+        return (kept.into_iter().collect(), at);
     }
     let caret = caret.unwrap_or(kept.len());
     // Two "…". (`room` is far more than 2 here: the place has one quad at most while typing.)
@@ -142,7 +152,8 @@ fn typing_text(s: &str, at: Option<usize>, room: usize) -> String {
     if end < kept.len() {
         out.push('…');
     }
-    out
+    // The caret in what is kept, after the "…" that may come first.
+    (out, Some(caret - start + usize::from(start > 0)))
 }
 
 fn round(v: f64, places: i32) -> f64 {
@@ -209,7 +220,7 @@ impl Place {
         let y = y.filter(|y| y.is_finite()).map(|y| (f64::from(y).clamp(0.0, 1.0) * 100.0).round() as f32 / 100.0);
         let area = typing.and_then(|t| t.2).map(|b| b.map(|v| round(v, 1)));
         let size = typing.and_then(|t| t.3).filter(|_| area.is_some()).filter(|v| v.is_finite()).map(|v| round(v, 1));
-        let mut place = Place { page, y, quads: vec![], typing: None, area, size };
+        let mut place = Place { page, y, quads: vec![], typing: None, area, size, at: None };
         // What the server would drop is cut here instead: the quads that fit, from the front, counted
         // once (each one's own length and a comma) on top of the pos without any (the box included),
         // then as much of the text as the rest holds.
@@ -224,7 +235,10 @@ impl Place {
             place.quads.push(q);
         }
         if let Some((t, at, ..)) = typing {
-            place.typing = Some(typing_text(t, at, room.saturating_sub(",\"text\":\"\"".len()).min(MAX_TYPING_UNITS - 2)));
+            // `,"at":600` is held back for the caret's index, which goes with the text.
+            let (text, caret) = typing_text(t, at, room.saturating_sub(",\"text\":\"\"".len() + AT_ROOM).min(MAX_TYPING_UNITS - 2));
+            place.typing = Some(text);
+            place.at = caret;
         }
         place
     }
@@ -250,6 +264,9 @@ impl Place {
         }
         if let Some(t) = &self.typing {
             pos.insert("text".into(), json!(t));
+            if let Some(a) = self.at {
+                pos.insert("at".into(), json!(a));
+            }
         }
         Value::Object(pos)
     }
@@ -309,7 +326,9 @@ fn parse_one(c: &Value) -> Option<RemoteCursor> {
     let area = pos.and_then(|p| p.get("box")).and_then(parse_box).filter(|_| !view);
     // The size goes with the box; one that isn't a size a text is set at reads as none.
     let size = pos.and_then(|p| p.get("size")).and_then(Value::as_f64).filter(|v| (MIN_SIZE..=MAX_SIZE).contains(v) && area.is_some());
-    Some(RemoteCursor { conn, name, color, view, page, y, quads, typing, area, size })
+    // The caret's index goes with the text; one past it reads as the end (drawn so by the bubble).
+    let at = pos.and_then(|p| p.get("at")).and_then(Value::as_u64).filter(|_| typing.is_some()).map(|a| a.min(MAX_TYPING_UNITS as u64) as usize);
+    Some(RemoteCursor { conn, name, color, view, page, y, quads, typing, area, size, at })
 }
 
 /// Four finite numbers (`[x0, y0, x1, y1]`), or nothing.
@@ -366,18 +385,27 @@ pub fn quad_view_rect(p: &PageInfo, q: &[f64; 8]) -> Option<[f32; 4]> {
 /// A name tag whose bottom-left corner is at `at`; `row` stacks tags that share a spot upward.
 /// `typing` (the word, in the interface language) follows the name while the person types.
 fn tag(p: &Painter, at: Pos2, c: &RemoteCursor, row: usize, typing: &str) {
-    let name = if c.name.is_empty() { "?" } else { c.name.as_str() };
-    let text = if c.typing.is_some() { format!("{name} · {typing}") } else { name.to_string() };
-    let galley = p.layout_no_wrap(text, theme::medium(11.0), on(c.color));
+    let label = c.typing.is_some().then_some(typing);
+    tag_of(p, at, &c.name, c.color, c.view, label, row);
+}
+
+/// [`tag`] from the parts of a person it is made of; `typing` is the word after the name, while they type.
+fn tag_of(p: &Painter, at: Pos2, name: &str, c: [u8; 3], view: bool, typing: Option<&str>, row: usize) {
+    let name = if name.is_empty() { "?" } else { name };
+    let text = match typing {
+        Some(typing) => format!("{name} · {typing}"),
+        None => name.to_string(),
+    };
+    let galley = p.layout_no_wrap(text, theme::medium(11.0), on(c));
     let size = galley.size() + vec2(8.0, 4.0);
     let r = Rect::from_min_size(pos2(at.x, at.y - size.y * (row as f32 + 1.0)), size);
-    p.rect_filled(r, CornerRadius::same(3), color(c, 255));
-    if c.view {
+    p.rect_filled(r, CornerRadius::same(3), Color32::from_rgb(c[0], c[1], c[2]));
+    if view {
         // A viewer's tag has a dashed border (no icon): it is told apart from an editor's by shape.
         let b = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
-        p.extend(egui::Shape::dashed_line(&b, Stroke::new(1.0, on(c.color)), 3.0, 2.0));
+        p.extend(egui::Shape::dashed_line(&b, Stroke::new(1.0, on(c)), 3.0, 2.0));
     }
-    p.galley(r.min + vec2(4.0, 2.0), galley, on(c.color));
+    p.galley(r.min + vec2(4.0, 2.0), galley, on(c));
 }
 
 /// The smallest a typed-in box is drawn over, on screen; a smaller one draws under the caret.
@@ -396,6 +424,20 @@ pub struct Bubble {
     pub font: f32,
     pub color: [u8; 3],
     pub text: String,
+    /// Who types, for the caret and name tag drawn where the text is typed at: over a box this is the
+    /// text as this side wraps it, which only the bubble knows (a place sent as a line's end on the
+    /// other side would stand off the box once wrapped narrower). `None`: the tag is at the place.
+    pub who: Option<Who>,
+}
+
+/// A person typing in a bubble over a box.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Who {
+    pub name: String,
+    /// The word after the name ("typing").
+    pub typing: String,
+    /// The caret's character index in the text; `None` (an older side): the end.
+    pub at: Option<usize>,
 }
 
 /// The typed text in `bubbles`, each on white in its person's colour's frame: over the box typed in,
@@ -404,13 +446,16 @@ pub struct Bubble {
 /// [`BUBBLE_WIDTH`]. A text taller than the bubble shows its end (the text sent is mostly what comes
 /// before the caret). A draw, not an editor.
 pub fn paint_bubbles(p: &Painter, bubbles: &[Bubble]) {
+    // Tags per spot, as in `paint_on_page`: those that share a caret stack.
+    let mut spots: Vec<((i32, i32), usize)> = vec![];
     for b in bubbles {
         let frame = Color32::from_rgb(b.color[0], b.color[1], b.color[2]);
         let (wrap, max_height, pad) = match b.area {
             Some(a) => (a.x.max(1.0), BUBBLE_HEIGHT.max(a.y), egui::Vec2::ZERO),
             None => (BUBBLE_WIDTH, BUBBLE_HEIGHT, vec2(4.0, 3.0)),
         };
-        let galley = p.layout(b.text.clone(), theme::medium(b.font), Color32::BLACK, wrap);
+        // The face the paragraph editor draws in (regular), not the interface's medium.
+        let galley = p.layout(b.text.clone(), egui::FontId::proportional(b.font), Color32::BLACK, wrap);
         let mut size = galley.size().min(vec2(wrap, max_height));
         if let Some(a) = b.area {
             size.x = a.x;
@@ -420,7 +465,59 @@ pub fn paint_bubbles(p: &Painter, bubbles: &[Bubble]) {
         p.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.5, frame), egui::StrokeKind::Inside);
         let hidden = (galley.size().y - size.y).max(0.0);
         let clip = if b.area.is_some() { r } else { r.shrink(2.0) };
-        p.with_clip_rect(clip.intersect(p.clip_rect())).galley(b.at - vec2(0.0, hidden), galley, Color32::BLACK);
+        let origin = b.at - vec2(0.0, hidden);
+        // Where the text is typed at, in this side's wrap: the caret and, above it, the name tag.
+        let caret = b.who.as_ref().map(|w| {
+            let chars = b.text.chars().count();
+            let c = galley.pos_from_cursor(egui::text::CCursor::new(w.at.map_or(chars, |a| a.min(chars)))).translate(origin.to_vec2());
+            // A caret that has scrolled out of a tall text's bubble stays at its top, as a tag.
+            let shown = c.top() >= r.top() - 1.0 && c.bottom() <= r.bottom() + 1.0;
+            (w, shown.then(|| Rect::from_min_max(pos2(c.left().min(r.right() - 2.0), c.top()), pos2(c.left().min(r.right() - 2.0) + 2.0, c.bottom()))))
+        });
+        p.with_clip_rect(clip.intersect(p.clip_rect())).galley(origin, galley, Color32::BLACK);
+        if let Some((w, c)) = caret {
+            if let Some(c) = c {
+                p.rect_filled(c, CornerRadius::same(1), frame);
+            }
+            let at = c.map_or(r.left_top(), |c| c.left_top());
+            let key = (at.x.round() as i32, at.y.round() as i32);
+            let n = match spots.iter_mut().find(|(k, _)| *k == key) {
+                Some(s) => {
+                    s.1 += 1;
+                    s.1 - 1
+                }
+                None => {
+                    spots.push((key, 1));
+                    0
+                }
+            };
+            if n < MAX_TAGS {
+                tag_of(p, at, &w.name, b.color, false, Some(&w.typing), n);
+            } else if n == MAX_TAGS {
+                p.text(pos2(at.x, at.y - 16.0 * (MAX_TAGS as f32 + 1.0)), Align2::LEFT_BOTTOM, "+", theme::medium(11.0), Color32::GRAY);
+            }
+        }
+    }
+}
+
+/// The bubble for what `c` types, drawn over the box typed in, where its text is, cut to its page (a
+/// box sent too big would cover the view). No box (an older side) or one cut to almost nothing: under
+/// the caret (`r`, the place on screen).
+fn typed_bubble(c: &RemoteCursor, text: &str, xf: &PageXform, info: &PageInfo, r: Rect, typing: &str) -> Bubble {
+    let shown = c.area.and_then(|b @ [x0, y0, x1, y1]| {
+        let whole = xf.view_rect(quad_view_rect(info, &[x0, y1, x1, y1, x0, y0, x1, y0])?);
+        Some((b, whole, whole.intersect(xf.rect)))
+    });
+    match shown.filter(|(_, _, a)| a.width() >= MIN_BOX && a.height() >= MIN_BOX) {
+        Some(([x0, _, x1, _], whole, a)) => {
+            // This side's zoom, as its own paragraph editor finds it: the box on screen over the box in
+            // user space. The sender's zoom plays no part.
+            let scale = whole.width() / (x1 - x0).abs().max(0.01) as f32;
+            let font = (c.size.unwrap_or(DEFAULT_SIZE) as f32 * scale).clamp(1.0, 300.0);
+            let who = Who { name: c.name.clone(), typing: typing.to_string(), at: c.at };
+            Bubble { at: a.left_top(), area: Some(a.size()), font, color: c.color, text: text.to_string(), who: Some(who) }
+        }
+        None => Bubble { at: r.left_bottom() + vec2(4.0, 6.0), area: None, font: 12.0, color: c.color, text: text.to_string(), who: None },
     }
 }
 
@@ -468,6 +565,15 @@ pub fn paint_on_page(
             if !r.intersects(clip) {
                 continue;
             }
+            let mut bubble =
+                if anchored { None } else { c.typing.as_deref().filter(|t| !t.is_empty()).map(|t| typed_bubble(c, t, xf, info, r, typing)) };
+            // Over a box the bubble draws the caret and the tag too, where the text is typed at in its own
+            // wrap; the place on this side's page (a line's end on the other side's) isn't drawn (#188).
+            if let Some(b) = bubble.take_if(|b| b.area.is_some()) {
+                anchored = true;
+                bubbles.push(b);
+                continue;
+            }
             p.rect_filled(r, CornerRadius::same(1), color(c, 56));
             if c.typing.is_some() {
                 p.rect_stroke(r, CornerRadius::same(1), Stroke::new(1.5, color(c, 255)), egui::StrokeKind::Inside);
@@ -477,26 +583,7 @@ pub fn paint_on_page(
             if !anchored {
                 anchored = true;
                 put(p, r.left_top(), c);
-                if let Some(t) = c.typing.as_deref().filter(|t| !t.is_empty()) {
-                    // Over the box typed in, where its text is, cut to its page (a box sent too big
-                    // would cover the view). No box (an older side) or one cut to almost nothing:
-                    // under the caret.
-                    let shown = c.area.and_then(|b @ [x0, y0, x1, y1]| {
-                        let whole = xf.view_rect(quad_view_rect(info, &[x0, y1, x1, y1, x0, y0, x1, y0])?);
-                        Some((b, whole, whole.intersect(xf.rect)))
-                    });
-                    let bubble = match shown.filter(|(_, _, a)| a.width() >= MIN_BOX && a.height() >= MIN_BOX) {
-                        Some(([x0, _, x1, _], whole, a)) => {
-                            // This side's zoom, as its own paragraph editor finds it: the box on screen
-                            // over the box in user space. The sender's zoom plays no part.
-                            let scale = whole.width() / (x1 - x0).abs().max(0.01) as f32;
-                            let font = (c.size.unwrap_or(DEFAULT_SIZE) as f32 * scale).clamp(1.0, 300.0);
-                            Bubble { at: a.left_top(), area: Some(a.size()), font, color: c.color, text: t.to_string() }
-                        }
-                        None => Bubble { at: r.left_bottom() + vec2(4.0, 6.0), area: None, font: 12.0, color: c.color, text: t.to_string() },
-                    };
-                    bubbles.push(bubble);
-                }
+                bubbles.extend(bubble);
             }
         }
         // The line looked at: a triangle on the page's left edge (or at the top when no line is known).
@@ -778,6 +865,18 @@ mod tests {
         assert_eq!(back[0].quads, vec![caret]);
         assert_eq!(back[0].area, Some([90.0, 700.0, 300.0, 712.0]), "the box goes too, rounded");
         assert_eq!(back[0].size, Some(11.0), "and the size typed at (#188)");
+        assert_eq!((p.at, back[0].at), (Some(2), Some(2)), "and the caret's index in the text");
+        // A caret at the end (past the last character) is the end; an unknown one is left out.
+        assert_eq!(Place::new(0, None, &[], Some(("abc", Some(3), None, None))).at, Some(3));
+        assert_eq!(Place::new(0, None, &[], Some(("abc", None, None, None))).at, None);
+        assert!(Place::new(0, None, &[], Some(("abc", None, None, None))).pos().get("at").is_none());
+        // Without text there is no caret index to read, and a wild one reads as at most the text's bound.
+        let mut wild = p.pos();
+        wild["at"] = json!(1_000_000_000_000u64);
+        assert_eq!(parse(&json!({"cursors": [{"conn": 1, "region": "page:1", "pos": wild}]}))[0].at, Some(MAX_TYPING_UNITS));
+        let mut bare = p.pos();
+        bare.as_object_mut().unwrap().remove("text");
+        assert_eq!(parse(&json!({"cursors": [{"conn": 1, "region": "page:1", "pos": bare}]}))[0].at, None);
         // No box, no size: it is the box's text size.
         assert!(Place::new(0, None, &[], Some(("a", None, None, Some(11.0)))).pos().get("size").is_none());
         // A viewer's box is left out with its text; an odd one reads as none.
@@ -804,11 +903,16 @@ mod tests {
         assert_eq!(big.quads, vec![caret], "the caret is kept");
         let text = big.typing.clone().expect("cut, not dropped");
         assert!(text.starts_with('…') && text.ends_with("끝에 친 글"), "{text}");
+        // The index points at the same place in the cut text: after the "…" and what comes before it.
+        let end = big.at.expect("the caret is kept with the text");
+        assert_eq!(text.chars().count(), end, "a caret at the end of the text is at the end of the cut one");
         assert!(text.chars().count() > 100, "as much as fits");
         // Unknown caret: the end. A caret in the middle: the text around it, cut on both sides.
         assert!(Place::new(0, None, &[], Some((&long, None, None, None))).typing.unwrap().ends_with("끝에 친 글"));
         let mid = format!("{}가운데{}", "a".repeat(2000), "b".repeat(2000));
-        let around = Place::new(0, None, &[], Some((&mid, Some(2003), None, None))).typing.unwrap();
+        let cut = Place::new(0, None, &[], Some((&mid, Some(2003), None, None)));
+        let around = cut.typing.clone().unwrap();
+        assert_eq!(around.chars().nth(cut.at.unwrap() - 1), Some('데'), "the index follows the cut: just after what was typed");
         assert!(around.starts_with("…a") && around.contains("가운데") && around.ends_with("b…"), "{around}");
         assert!(around.find("가운데").unwrap() > around.len() / 2, "mostly what comes before the caret");
         // Not typing: no text at all, and nothing read from a missing or odd one.

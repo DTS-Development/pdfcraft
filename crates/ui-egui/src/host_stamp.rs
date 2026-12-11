@@ -2147,6 +2147,70 @@ mod flow_tests {
         assert!(frame.height() < page.height() / 10.0, "the bubble {} tall on a page {} tall", frame.height(), page.height());
     }
 
+    /// #188: over a box the caret and the name tag stand where the text is typed at in this side's wrap
+    /// (the end of the last row, or where `at` says), not where the sender's caret was: its line ran
+    /// past the box, which this side wraps narrower, and the tag stood off the box's right edge.
+    #[test]
+    fn the_typing_caret_follows_the_text_wrapped_on_this_side() {
+        let (mut h, _) = app(true);
+        h.state().startup_inbox.lock().unwrap().push(("c.pdf".into(), pdf_sized(&[(600, 800)])));
+        h.state().ownership_inbox.lock().unwrap().push(pdfcraft_engine::Ownership { replace: true, cursors: true, ..Default::default() });
+        h.run_steps(4);
+        const LONG: &str = "BUBBLE-TEXT and a sentence long enough to run past the width of the box on its line";
+        let red = egui::Color32::from_rgb(255, 0, 0);
+        // The sender's caret is far right of the box (its field grew past it), as one line.
+        let mut send = |at: Option<usize>| {
+            let mut pos = serde_json::json!({"sel": {"quads": [[560.0, 720.0, 561.5, 720.0, 560.0, 700.0, 561.5, 700.0]]},
+                "box": [100.0, 700.0, 250.0, 720.0], "size": 10.0, "text": LONG});
+            if let Some(a) = at {
+                pos["at"] = serde_json::json!(a);
+            }
+            let m = serde_json::json!({"cursors": [{"conn": 7, "name": "Kim", "color": "#ff0000", "role": "edit", "region": "page:1", "pos": pos}]});
+            *h.state().cursors_inbox.lock().unwrap() = Some(crate::remote_cursors::parse(&m));
+            h.run_steps(4);
+            let shapes = &h.output().shapes;
+            let text = shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::Shape::Text(t) if t.galley.text() == LONG => Some((t.pos, t.galley.size())),
+                    _ => None,
+                })
+                .expect("the bubble is drawn");
+            let frame = shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::Shape::Rect(r) if r.stroke.color == red && r.rect.contains(text.0) => Some(r.rect),
+                    _ => None,
+                })
+                .expect("the bubble's frame");
+            // The caret: a filled rect of the colour, as tall as a row and thin.
+            let caret = shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::Shape::Rect(r) if r.fill == red && r.rect.width() < 3.0 && r.rect.height() > 2.0 => Some(r.rect),
+                    _ => None,
+                })
+                .expect("the caret is drawn");
+            let tag = shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::Shape::Text(t) if t.galley.text().starts_with("Kim") => Some(t.pos),
+                    _ => None,
+                })
+                .expect("the tag is drawn");
+            (frame, text, caret, tag)
+        };
+        let (frame, (origin, galley), caret, tag) = send(None);
+        assert!(galley.y > 2.0 * caret.height(), "wrapped to more than one row: {galley:?}, a row is {}", caret.height());
+        assert!(caret.right() <= frame.right() + 0.5 && caret.left() >= frame.left(), "the caret {caret:?} in the bubble {frame:?}");
+        assert!(tag.x <= frame.right(), "the tag at {tag:?} is off the box, whose right edge is {}", frame.right());
+        let last_row_top = origin.y + galley.y - caret.height();
+        assert!((caret.top() - last_row_top).abs() < 3.0, "the caret ends the text: at {} not {last_row_top}", caret.top());
+        // `at` puts it in the text: the start is the first row.
+        let (_, (origin, _), caret, _) = send(Some(0));
+        assert!((caret.top() - origin.y).abs() < 3.0, "at 0 the caret is on the first row: {} from {}", caret.top(), origin.y);
+    }
+
     /// A box sent too big is cut to its page (no white band across the view), and one cut to almost
     /// nothing falls back to the bubble under the caret.
     #[test]
