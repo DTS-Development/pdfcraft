@@ -226,6 +226,25 @@ impl LineEditor {
         self.source_rect.map(f64::from)
     }
 
+    /// The size (pt) the editor draws the text at the caret at: a size chosen in the Format text panel
+    /// for every run, else the source run of the character before the caret (the one typed into; the
+    /// first at the start), as [`editor_job`] sets it. The panel's own value is the paragraph's first
+    /// run, a 28 pt title over 12 pt body text (#190). Without a caret or a source, the panel's value.
+    pub(crate) fn caret_size(&self) -> f64 {
+        let Some(((block, lines), at)) = self.source.as_ref().zip(self.caret_at) else { return self.look.size };
+        if self.look.size != self.look0.size {
+            return self.look.size;
+        }
+        // The byte of the character before the caret (the first, at the start).
+        let byte = self.text.char_indices().nth(at.saturating_sub(1)).map_or(self.text.len().saturating_sub(1), |(b, _)| b);
+        block
+            .edited_spans(&self.text)
+            .into_iter()
+            .find(|(range, _)| range.contains(&byte))
+            .and_then(|(_, index)| lines.get(index))
+            .map_or(self.look.size, |line| line.size)
+    }
+
     pub(crate) fn has_changes(&self) -> bool {
         self.text != self.original || self.look != self.look0 || self.extras != self.extras0
     }
@@ -1664,6 +1683,99 @@ mod tests {
         for dark in [Color32::BLACK, Color32::from_rgb(0x1F, 0x2A, 0x6B), Color32::from_rgb(0xC0, 0x00, 0x00), Color32::from_gray(0x60)] {
             assert_eq!(editor_fill(dark), Color32::WHITE, "{dark:?}");
         }
+    }
+
+    /// One page with a 28 pt title over 12 pt body lines, one paragraph (as sample.pdf): the body's
+    /// second line is set at `1 Tf` scaled to 12 by its text matrix.
+    fn titled_pdf() -> Vec<u8> {
+        let content =
+            "BT /F1 28 Tf 72 700 Td (Title) Tj ET\nBT /F1 12 Tf 72 670 Td (Body one) Tj ET\nBT /F1 1 Tf 12 0 0 12 72 655 Tm (Body two) Tj ET\n";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 600 800] >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{content}endstream", content.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for o in offsets {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes());
+        out
+    }
+
+    /// #190: the size sent with the text typed (`pos.size`) is the size the editor draws the caret's run
+    /// at, not the paragraph's first run (the Format text panel's 28 pt over 12 pt body text).
+    #[test]
+    fn the_size_typed_at_is_the_carets_run() {
+        let mut app = crate::PdfCraftApp::new();
+        app.open_bytes("titled.pdf", None, titled_pdf()).unwrap();
+        let doc = app.session.get(app.views[0].id).unwrap();
+        let block = doc.text_blocks(0).remove(0);
+        let lines = doc.text_lines(0);
+        let sizes: Vec<f64> = block.lines.iter().map(|i| lines[*i].size).collect();
+        assert_eq!((block.size, sizes), (28.0, vec![28.0, 12.0, 12.0]), "one paragraph, a 28 pt title first");
+        let text = block.editor_text.clone();
+        let mut ed = LineEditor {
+            selection: None,
+            font_resource: None,
+            page: 0,
+            block: 0,
+            text: text.clone(),
+            original: text.clone(),
+            rect: Rect::NOTHING,
+            source_rect: block.rect.map(|v| v as f32),
+            multiline: true,
+            source: Some((block.clone(), lines)),
+            fonts: BTreeMap::new(),
+            overflow: false,
+            max_width: 400.0,
+            size: 28.0,
+            focus: true,
+            look: look_of(&block),
+            look0: look_of(&block),
+            extras: Extras::default(),
+            extras0: Extras::default(),
+            caret: None,
+            caret_at: None,
+        };
+        assert_eq!(ed.look.size, 28.0, "the panel shows the paragraph's first run");
+        let sent = |app: &mut crate::PdfCraftApp, ed: &LineEditor| {
+            app.views[0].line_editor = Some(ed.clone());
+            app.own_place().expect("a place").pos()["size"].clone()
+        };
+        let chars = |s: &str| text.find(s).map(|b| text[..b].chars().count()).unwrap();
+        // Typing in the body (a word added after "one"): the body's 12 pt, its Tm-scaled line too.
+        ed.text = text.replace("Body one", "Body one more");
+        ed.caret_at = Some(ed.text[..ed.text.find(" more").unwrap() + 5].chars().count());
+        assert_eq!(sent(&mut app, &ed), 12.0);
+        ed.text = text.clone();
+        ed.caret_at = Some(text.chars().count());
+        assert_eq!(sent(&mut app, &ed), 12.0, "at the end of the Tm-scaled line");
+        ed.caret_at = Some(chars("Body one") + 2);
+        assert_eq!(sent(&mut app, &ed), 12.0);
+        ed.caret_at = Some(chars("Body one"));
+        assert_eq!(sent(&mut app, &ed), 12.0, "at the start of a body row, after the title's line break");
+        // In the title: 28.
+        ed.caret_at = Some(chars("Title") + 3);
+        assert_eq!(sent(&mut app, &ed), 28.0);
+        ed.caret_at = Some(0);
+        assert_eq!(sent(&mut app, &ed), 28.0, "before the first character: the run it starts");
+        // No caret yet: the paragraph's first run, as before.
+        ed.caret_at = None;
+        assert_eq!(sent(&mut app, &ed), 28.0);
+        // A size chosen in the panel is what the editor draws every run at.
+        ed.look.size = 16.0;
+        ed.caret_at = Some(chars("Body one"));
+        assert_eq!(sent(&mut app, &ed), 16.0);
     }
 
     #[test]

@@ -719,7 +719,7 @@ impl crate::PdfCraftApp {
         let info = &self.session.get(view.id)?.info;
         let last = info.pages.len().checked_sub(1)?;
         let typing = match (&view.line_editor, &view.content.draft) {
-            (Some(ed), _) if ed.page <= last => Some((ed.page, ed.place_box(), ed.text.as_str(), ed.caret_at, ed.source_box(), ed.look.size)),
+            (Some(ed), _) if ed.page <= last => Some((ed.page, ed.place_box(), ed.text.as_str(), ed.caret_at, ed.source_box(), ed.caret_size())),
             (None, Some(d)) if d.page <= last => {
                 // Display space (from the page's bottom left, as shown) to user space.
                 let p = &info.pages[d.page];
