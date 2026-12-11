@@ -878,6 +878,9 @@ mod tests {
         let mut wild = p.pos();
         wild["at"] = json!(1_000_000_000_000u64);
         assert_eq!(parse(&json!({"cursors": [{"conn": 1, "region": "page:1", "pos": wild}]}))[0].at, Some(6), "past the text: its end");
+        // Held in characters, not bytes: three Hangul are 9 bytes.
+        let hangul = json!({"y": 0.1, "text": "가나다", "at": 100});
+        assert_eq!(parse(&json!({"cursors": [{"conn": 1, "region": "page:1", "pos": hangul}]}))[0].at, Some(3));
         for odd in [json!(-1), json!(1.5), json!("2"), json!(null)] {
             let mut q = p.pos();
             q["at"] = odd.clone();

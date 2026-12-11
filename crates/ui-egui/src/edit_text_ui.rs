@@ -228,15 +228,19 @@ impl LineEditor {
 
     /// The size (pt) the editor draws the text at the caret at: a size chosen in the Format text panel
     /// for every run, else the source run of the character before the caret (the one typed into; the
-    /// first at the start), as [`editor_job`] sets it. The panel's own value is the paragraph's first
+    /// first at the start; before a selection's start, which typing replaces), as [`editor_job`] sets it. The panel's own value is the paragraph's first
     /// run, a 28 pt title over 12 pt body text (#190). Without a caret or a source, the panel's value.
     pub(crate) fn caret_size(&self) -> f64 {
         let Some(((block, lines), at)) = self.source.as_ref().zip(self.caret_at) else { return self.look.size };
         if self.look.size != self.look0.size {
             return self.look.size;
         }
-        // The byte of the character before the caret (the first, at the start).
-        let byte = self.text.char_indices().nth(at.saturating_sub(1)).map_or(self.text.len().saturating_sub(1), |(b, _)| b);
+        // The byte of the character before the caret (the first, at the start). A selection is typed over
+        // with the run before its start, whichever end the caret is at.
+        let byte = match self.selection.as_ref().and_then(|r| self.text.get(..r.start)) {
+            Some(before) => before.char_indices().next_back().map_or(0, |(b, _)| b),
+            None => self.text.char_indices().nth(at.saturating_sub(1)).map_or(self.text.len().saturating_sub(1), |(b, _)| b),
+        };
         block
             .edited_spans(&self.text)
             .into_iter()
@@ -1772,6 +1776,27 @@ mod tests {
         // No caret yet: the paragraph's first run, as before.
         ed.caret_at = None;
         assert_eq!(sent(&mut app, &ed), 28.0);
+        // The caret is a character index, not a byte: Hangul (3 bytes each) typed into the title puts the
+        // body's characters past their byte offsets; read as bytes, this caret would land in the title.
+        ed.text = text.replace("Title", "가나다라마바Title");
+        ed.caret_at = Some(ed.text[..ed.text.find("Body one").unwrap() + 2].chars().count());
+        assert_eq!(sent(&mut app, &ed), 12.0, "a body caret after Hangul in the title");
+        ed.text = text.replace("Body one", "Body 본문 하나 one");
+        ed.caret_at = Some(ed.text[..ed.text.find(" one").unwrap()].chars().count());
+        assert_eq!(sent(&mut app, &ed), 12.0, "after Hangul typed in the body");
+        ed.text = text.clone();
+        // A selection is typed over with the run before its start (`edited_spans`), whichever end the
+        // caret is at: selected forward from the title into the body, what is typed is the title's 28.
+        let (start, end) = (text.find("tle").unwrap(), text.find("dy one").unwrap());
+        ed.selection = Some(start..end);
+        ed.caret_at = Some(text[..end].chars().count());
+        assert_eq!(sent(&mut app, &ed), 28.0, "selected forward across runs");
+        ed.caret_at = Some(text[..start].chars().count());
+        assert_eq!(sent(&mut app, &ed), 28.0, "selected backward");
+        ed.selection = Some(text.find("Body one").unwrap()..end);
+        ed.caret_at = Some(text[..end].chars().count());
+        assert_eq!(sent(&mut app, &ed), 12.0, "a selection from a body row's start: the line break before it, the body's");
+        ed.selection = None;
         // A size chosen in the panel is what the editor draws every run at.
         ed.look.size = 16.0;
         ed.caret_at = Some(chars("Body one"));
