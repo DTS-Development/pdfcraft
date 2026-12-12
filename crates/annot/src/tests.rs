@@ -1655,12 +1655,77 @@ fn bare_free_text(doc: &mut Document, contents: &str, y: f64) -> ObjRef {
 
 /// The `/Helv` font entry of an annotation's normal appearance.
 fn helv(doc: &Document, r: ObjRef) -> Object {
+    ap_font(doc, r, b"Helv")
+}
+
+/// A font entry of an annotation's normal appearance.
+fn ap_font(doc: &Document, r: ObjRef, name: &[u8]) -> Object {
     let d = doc.get(r).as_dict().cloned().unwrap();
     let n = d.get(b"AP").map(|a| doc.resolve(a)).unwrap().as_dict().unwrap().get(b"N").cloned().unwrap();
     let Object::Stream(s) = &*doc.resolve(&n) else { panic!() };
     let res = doc.resolve(s.dict.get(b"Resources").unwrap());
     let fonts = doc.resolve(res.as_dict().unwrap().get(b"Font").unwrap());
-    fonts.as_dict().unwrap().get(b"Helv").cloned().unwrap()
+    fonts.as_dict().unwrap().get(name).cloned().unwrap()
+}
+
+/// Whether this build bundles a Korean and a Japanese face (the PPM build does).
+fn korean_and_japanese_faces() -> bool {
+    let faces = pdfcraft_fonts::subset::faces();
+    faces.iter().any(|f| f.covers("Kore")) && faces.iter().any(|f| f.covers("Jpan"))
+}
+
+#[test]
+fn japanese_text_box_is_drawn_in_the_japanese_face() {
+    if !korean_and_japanese_faces() {
+        return; // no bundled Japanese face: the Helvetica `?` path applies
+    }
+    let (content, fonts, doc, t) = text_box_ap("日本語のテキスト ℃ ㎜");
+    let d = &list(&doc, 0)[t];
+    assert_eq!(pdfcraft_fonts::undrawn_mark(d), None, "drawn, not marked as `?`");
+    assert!(!content.contains("(?") && !content.contains("/Helv1"), "one face draws it all: {content}");
+    let font = doc.resolve(fonts.get(b"Helv").unwrap()).as_dict().unwrap().clone();
+    assert_eq!(font.name(b"Subtype"), Some(&b"Type0"[..]));
+    let base = String::from_utf8_lossy(font.name(b"BaseFont").unwrap()).into_owned();
+    assert!(base.ends_with("+BIZUDPGothic"), "{base}");
+}
+
+#[test]
+fn korean_text_with_symbols_the_korean_face_lacks_switches_faces_within_the_line() {
+    if !korean_and_japanese_faces() {
+        return;
+    }
+    let mut doc = fixture();
+    let t = add_annotation(&mut doc, &new(0, Shape::TextBox { rect: [20.0, 600.0, 220.0, 700.0], font_size: 12.0 }), &meta("k")).unwrap();
+    set_contents(&mut doc, 0, t, "온도 25℃ 배관 100㎜", &meta("")).unwrap();
+    let d = list(&doc, 0)[t].clone();
+    assert_eq!(pdfcraft_fonts::undrawn_mark(&d), None, "drawn, not marked as `?`");
+    let content = ap_content(&doc, &d);
+    // Korean in /Helv, ℃ and ㎜ in /Helv1 (the Japanese face), and back.
+    assert!(content.contains("Tj /Helv1 12 Tf <") && content.contains("Tj /Helv 12 Tf <") && !content.contains("(?"), "{content}");
+    let page = page_refs(&doc).unwrap()[0];
+    let r = annots(&doc, page)[t].as_ref().unwrap();
+    let before = [ap_font(&doc, r, b"Helv"), ap_font(&doc, r, b"Helv1")];
+    for f in &before {
+        assert!(matches!(f, Object::Ref(_)), "stored as indirect fonts");
+        assert_eq!(doc.resolve(f).as_dict().unwrap().name(b"Subtype"), Some(&b"Type0"[..]));
+    }
+    // A restyle keeps both embedded font objects.
+    let objects = doc.object_numbers().len();
+    set_style(&mut doc, 0, t, Some([1.0, 0.0, 0.0]), None, None, None, &meta("")).unwrap();
+    assert_eq!([ap_font(&doc, r, b"Helv"), ap_font(&doc, r, b"Helv1")], before);
+    assert!(doc.object_numbers().len() <= objects + 1, "only the new appearance stream is added");
+
+    // A dynamic stamp's "By" line with a Japanese name is drawn too.
+    let shape = Shape::Stamp { rect: [100.0, 100.0, 260.0, 142.0], stamp: StampKind::DynApproved, by: Some("By 山田太郎 at 2:14 pm".into()) };
+    let i = add_annotation(
+        &mut doc,
+        &NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: String::new(), author: "Ada".into() },
+        &Meta::default(),
+    )
+    .unwrap();
+    let s = list(&doc, 0)[i].clone();
+    assert_eq!(pdfcraft_fonts::undrawn_mark(&s), None, "drawn, not marked as `?`");
+    assert!(ap_content(&doc, &s).contains("(APPROVED) Tj"));
 }
 
 #[test]

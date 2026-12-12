@@ -9,27 +9,63 @@
 //! The note icons are PdfCraft's own drawings (AGENTS.md §1). Text boxes use the standard
 //! Helvetica font with WinAnsi encoding; line breaking uses [`text_width`], an approximation of
 //! Helvetica's proportions by character class (no font program or metrics file is bundled).
-//! A text box whose text has characters outside WinAnsi (Korean, say) is drawn instead with a
-//! subset of the bundled Korean face (`pdfcraft_fonts::subset`), when the build has one.
+//! A text box whose text has characters outside WinAnsi (Korean or Japanese, say) is drawn
+//! instead with subsets of the bundled faces (`pdfcraft_fonts::subset`), when the build has them:
+//! the Korean face, and the Japanese one for what it lacks (kana, kanji, ℃, ㎜).
 
 use pdfcraft_cos::{Dict, Object, PdfString, Stream};
+use pdfcraft_fonts::subset::{Faces, SubsetFont};
 use pdfcraft_fonts::{first_undrawable, literal, win_ansi};
 
-/// The bundled face that draws `text`, when it has characters WinAnsi can't encode and the face
-/// has a glyph for every one of them. Line breaking, box sizing and drawing all use this one
+/// The bundled faces that draw `text`, when it has characters WinAnsi can't encode and the faces
+/// have a glyph for every one of them. Line breaking, box sizing and drawing all use this one
 /// decision, so what is measured is what is drawn.
-fn unicode_face(text: &str) -> Option<&'static pdfcraft_fonts::CraftFont> {
+fn unicode_faces(text: &str) -> Option<Faces> {
     first_undrawable(text)?;
-    pdfcraft_fonts::subset::face_for(text)
+    Faces::of(text)
 }
 
-/// A measuring function for lines of `text`: the bundled face's advances when it draws `text`,
+/// A measuring function for lines of `text`: the bundled faces' advances when they draw `text`,
 /// else Helvetica's.
 fn measurer(text: &str) -> impl Fn(&str, f64) -> f64 {
-    let face = unicode_face(text);
-    move |s, size| match face {
-        Some(f) => pdfcraft_fonts::subset::width(f, s, size),
+    let faces = unicode_faces(text);
+    move |s, size| match &faces {
+        Some(f) => f.width(s, size),
         None => pdfcraft_fonts::helvetica_width(s, size),
+    }
+}
+
+/// The resource name of the `i`th subset font of a text drawn in the bundled faces: `Helv` for
+/// the first (the name the standard font has), then `Helv1`, `Helv2`…
+fn font_name(i: usize) -> String {
+    if i == 0 { "Helv".into() } else { format!("Helv{i}") }
+}
+
+/// What to show for `line` in the subset fonts: the `Tj` operands, with a font change
+/// (`/HelvN size Tf`) where a run in another face starts. `font` is the font selected so far.
+fn show_runs(faces: &Faces, fonts: &[SubsetFont], line: &str, size: f64, font: &mut usize) -> Vec<u8> {
+    let runs = faces.runs(line);
+    if runs.is_empty() {
+        return b"<>".to_vec();
+    }
+    let mut out = Vec::new();
+    for (k, (i, run)) in runs.into_iter().enumerate() {
+        if k > 0 {
+            out.extend_from_slice(b" Tj ");
+        }
+        if i != *font {
+            out.extend(format!("/{} {} Tf ", font_name(i), n(size)).bytes());
+            *font = i;
+        }
+        out.extend(fonts[i].show(run));
+    }
+    out
+}
+
+/// The `/Font` resources of text drawn in the subset fonts (named by [`font_name`]).
+fn subset_fonts(fonts: &mut Dict, subsets: Vec<SubsetFont>) {
+    for (i, f) in subsets.into_iter().enumerate() {
+        fonts.set(font_name(i).into_bytes(), Object::Dict(f.dict));
     }
 }
 
@@ -330,8 +366,8 @@ fn text_turn(d: &Dict) -> i64 {
 /// it can be drawn.
 pub fn undrawable_text(d: &Dict) -> Option<(&'static str, char)> {
     let (what, text, c, eligible) = unencodable(d)?;
-    // A bundled face with a glyph for every character draws it (see `build`).
-    if eligible && unicode_face(&text).is_some() {
+    // Bundled faces with a glyph for every character draw it (see `build`).
+    if eligible && unicode_faces(&text).is_some() {
         return None;
     }
     Some((what, c))
@@ -832,14 +868,15 @@ pub fn build_with(d: &Dict, unicode: bool) -> Option<Stream> {
             ));
             let mut out = c.into_bytes();
             let mut y = rect[3] - pad - size * 0.9;
-            // Text WinAnsi can't encode goes in a subset of the bundled face; Latin-only text
+            // Text WinAnsi can't encode goes in subsets of the bundled faces; Latin-only text
             // keeps Helvetica unchanged.
-            let unicode =
-                unicode.then(|| unicode_face(&text)).flatten().and_then(|face| pdfcraft_fonts::subset::build(face, &text).map(|f| (face, f)));
+            let unicode = unicode.then(|| unicode_faces(&text)).flatten().and_then(|faces| faces.build(&text).map(|f| (faces, f)));
             let measure = |s: &str, size: f64| match &unicode {
-                Some((face, _)) => pdfcraft_fonts::subset::width(face, s, size),
+                Some((faces, _)) => faces.width(s, size),
                 None => pdfcraft_fonts::helvetica_width(s, size),
             };
+            // The header above selected /Helv, the first subset font.
+            let mut font = 0;
             for line in pdfcraft_fonts::wrap_with(&text, size, width, measure) {
                 if y < rect[1] - size {
                     break;
@@ -852,26 +889,25 @@ pub fn build_with(d: &Dict, unicode: bool) -> Option<Stream> {
                 };
                 out.extend(format!("1 0 0 1 {} {} Tm ", n(x), n(y)).bytes());
                 match &unicode {
-                    Some((_, f)) => out.extend(f.show(&line)),
+                    Some((faces, fonts)) => out.extend(show_runs(faces, fonts, &line, size, &mut font)),
                     None => out.extend(literal(&win_ansi(&line))),
                 }
                 out.extend_from_slice(b" Tj\n");
                 y -= size * 1.2;
             }
             out.extend_from_slice(b"ET\n");
-            let font = match &unicode {
-                Some((_, f)) => f.dict.clone(),
+            let mut fonts = Dict::new();
+            match unicode {
+                Some((_, subsets)) => subset_fonts(&mut fonts, subsets),
                 None => {
                     let mut font = Dict::new();
                     font.set(b"Type".to_vec(), Object::name("Font"));
                     font.set(b"Subtype".to_vec(), Object::name("Type1"));
                     font.set(b"BaseFont".to_vec(), Object::name("Helvetica"));
                     font.set(b"Encoding".to_vec(), Object::name("WinAnsiEncoding"));
-                    font
+                    fonts.set(b"Helv".to_vec(), Object::Dict(font));
                 }
-            };
-            let mut fonts = Dict::new();
-            fonts.set(b"Helv".to_vec(), Object::Dict(font));
+            }
             res.set(b"Font".to_vec(), Object::Dict(fonts));
             let mut stream = form(full, &out, res);
             if let Some(m) = matrix {
@@ -1003,10 +1039,11 @@ fn stamp(kind: crate::StampKind, rect: [f64; 4], col: Rgb, by: Option<&str>, opa
     );
     out.extend(literal(&win_ansi(label)));
     out.extend_from_slice(b" Tj\n");
-    // A "By" line WinAnsi can't encode (a Korean name) is drawn in a subset of the bundled face.
-    let by_font = by.filter(|_| unicode).and_then(|b| unicode_face(b).and_then(|face| pdfcraft_fonts::subset::build(face, b).map(|f| (face, f))));
+    // A "By" line WinAnsi can't encode (a Korean or Japanese name) is drawn in subsets of the
+    // bundled faces.
+    let by_font = by.filter(|_| unicode).and_then(|b| unicode_faces(b).and_then(|faces| faces.build(b).map(|f| (faces, f))));
     let by_width = |b: &str, s: f64| match &by_font {
-        Some((face, _)) => pdfcraft_fonts::subset::width(face, b, s),
+        Some((faces, _)) => faces.width(b, s),
         None => pdfcraft_fonts::helvetica_width(b, s),
     };
     if let Some(b) = by {
@@ -1020,7 +1057,8 @@ fn stamp(kind: crate::StampKind, rect: [f64; 4], col: Rgb, by: Option<&str>, opa
             format!("/Helv {} Tf\n1 0 0 1 {} {} Tm ", n(s), n(text_area.0 + (text_area.1 - text_area.0 - bw) / 2.0), n(y0 + h * 0.18)).bytes(),
         );
         match &by_font {
-            Some((_, f)) => out.extend(f.show(b)),
+            // The line above selected /Helv, the first subset font.
+            Some((faces, fonts)) => out.extend(show_runs(faces, fonts, b, s, &mut 0)),
             None => out.extend(literal(&win_ansi(b))),
         }
         out.extend_from_slice(b" Tj\n");
@@ -1036,7 +1074,10 @@ fn stamp(kind: crate::StampKind, rect: [f64; 4], col: Rgb, by: Option<&str>, opa
     };
     let mut fonts = Dict::new();
     fonts.set(b"HelvB".to_vec(), font("Helvetica-Bold"));
-    fonts.set(b"Helv".to_vec(), by_font.map_or_else(|| font("Helvetica"), |(_, f)| Object::Dict(f.dict)));
+    match by_font {
+        Some((_, subsets)) => subset_fonts(&mut fonts, subsets),
+        None => fonts.set(b"Helv".to_vec(), font("Helvetica")),
+    }
     res.set(b"Font".to_vec(), Object::Dict(fonts));
     form(rect, &out, res)
 }
