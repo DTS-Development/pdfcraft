@@ -1407,9 +1407,9 @@ impl FontPool {
     const MAX_FONTS: usize = 64;
     const MAX_BYTES: usize = 8 << 20;
 
-    /// Start with the font `d`'s current appearance embeds, if it is one of ours.
+    /// Start with the fonts `d`'s current appearance embeds, if they are ours.
     fn seed_from(&mut self, doc: &Document, d: &Dict) {
-        let font = d
+        let fonts = d
             .get(b"AP")
             .map(|a| doc.resolve(a))
             .and_then(|a| a.as_dict().and_then(|a| a.get(b"N").map(|n| doc.resolve(n))))
@@ -1417,13 +1417,16 @@ impl FontPool {
                 Object::Stream(s) => s.dict.get(b"Resources").map(|r| doc.resolve(r)),
                 _ => None,
             })
-            .and_then(|r| r.as_dict().and_then(|r| r.get(b"Font").map(|f| doc.resolve(f))))
-            .and_then(|f| f.as_dict().and_then(|f| f.get(b"Helv").cloned()));
-        if let Some(font @ Object::Ref(_)) = font
-            && let Some(name) =
-                doc.resolve(&font).as_dict().filter(|f| f.name(b"Subtype") == Some(b"Type0")).and_then(|f| f.name(b"BaseFont")).map(<[u8]>::to_vec)
-        {
-            self.by_name.insert(name, font);
+            .and_then(|r| r.as_dict().and_then(|r| r.get(b"Font").map(|f| doc.resolve(f))));
+        let Some(fonts) = fonts.as_ref().and_then(|f| f.as_dict()) else { return };
+        // Text in several bundled faces has a subset font for each (`Helv`, `Helv1`…).
+        for (_, font) in fonts.iter() {
+            if let Object::Ref(_) = font
+                && let Some(name) =
+                    doc.resolve(font).as_dict().filter(|f| f.name(b"Subtype") == Some(b"Type0")).and_then(|f| f.name(b"BaseFont")).map(<[u8]>::to_vec)
+            {
+                self.by_name.insert(name, font.clone());
+            }
         }
     }
 
@@ -1433,43 +1436,50 @@ impl FontPool {
     }
 }
 
-/// The embedded font of a built appearance, if it has one: its resource name and `/BaseFont`.
-fn embedded_font(stream: &Stream) -> Option<(Vec<u8>, Vec<u8>)> {
-    let fonts = stream.dict.get(b"Resources")?.as_dict()?.get(b"Font")?.as_dict()?;
-    fonts.iter().find_map(|(k, v)| {
-        let f = v.as_dict().filter(|f| f.name(b"Subtype") == Some(b"Type0"))?;
-        Some((k.clone(), f.name(b"BaseFont")?.to_vec()))
-    })
+/// The embedded fonts of a built appearance (one per bundled face its text is drawn in): their
+/// resource names and `/BaseFont`s.
+fn embedded_fonts(stream: &Stream) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let Some(fonts) = stream.dict.get(b"Resources").and_then(Object::as_dict).and_then(|r| r.get(b"Font")).and_then(Object::as_dict) else {
+        return Vec::new();
+    };
+    fonts
+        .iter()
+        .filter_map(|(k, v)| {
+            let f = v.as_dict().filter(|f| f.name(b"Subtype") == Some(b"Type0"))?;
+            Some((k.clone(), f.name(b"BaseFont")?.to_vec()))
+        })
+        .collect()
 }
 
-/// Make the built appearance's embedded font an indirect object shared through `pool` (streams
-/// must be indirect; the same glyph set is stored once). False when `pool` has no room for it.
-fn place_font(doc: &mut Document, stream: &mut Stream, pool: &mut FontPool) -> bool {
-    let Some((resource, base)) = embedded_font(stream) else { return true };
-    let Some(Object::Dict(res)) = stream.dict.get_mut(b"Resources") else { return true };
-    let Some(Object::Dict(fonts)) = res.get_mut(b"Font") else { return true };
-    let Some(slot) = fonts.get_mut(&resource) else { return true };
-    if let Some(shared) = pool.by_name.get(&base) {
-        *slot = shared.clone();
-        return true;
+/// Make the built appearance's embedded fonts indirect objects shared through `pool` (streams
+/// must be indirect; the same glyph set is stored once). False when `pool` has no room for one.
+fn place_fonts(doc: &mut Document, stream: &mut Stream, pool: &mut FontPool) -> bool {
+    for (resource, base) in embedded_fonts(stream) {
+        let Some(Object::Dict(res)) = stream.dict.get_mut(b"Resources") else { return true };
+        let Some(Object::Dict(fonts)) = res.get_mut(b"Font") else { return true };
+        let Some(slot) = fonts.get_mut(&resource) else { continue };
+        if let Some(shared) = pool.by_name.get(&base) {
+            *slot = shared.clone();
+            continue;
+        }
+        let bytes = nested_stream_bytes(slot);
+        if !pool.allows(bytes) {
+            return false;
+        }
+        hoist_streams(doc, slot);
+        let font = std::mem::replace(slot, Object::Null);
+        *slot = Object::Ref(doc.add(font));
+        pool.by_name.insert(base, slot.clone());
+        pool.count += 1;
+        pool.bytes += bytes;
     }
-    let bytes = nested_stream_bytes(slot);
-    if !pool.allows(bytes) {
-        return false;
-    }
-    hoist_streams(doc, slot);
-    let font = std::mem::replace(slot, Object::Null);
-    *slot = Object::Ref(doc.add(font));
-    pool.by_name.insert(base, slot.clone());
-    pool.count += 1;
-    pool.bytes += bytes;
     true
 }
 
 /// Store a built appearance on the annotation: the cheap half of [`set_appearance`].
 fn apply_appearance(doc: &mut Document, r: ObjRef, d: &Dict, mut stream: Stream, pool: &mut FontPool) -> Result<(), AnnotError> {
     // Past the pool's limit the text is drawn the old way, with `?`.
-    if !place_font(doc, &mut stream, pool)
+    if !place_fonts(doc, &mut stream, pool)
         && let Some(plain) = appearance::build_with(d, false)
     {
         stream = plain;
