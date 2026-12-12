@@ -1,5 +1,6 @@
 //! A subset Type0/CIDFontType2 (Identity-H) font for the text of one generated appearance, cut
-//! from a bundled craft-fonts face (the Korean one), with a ToUnicode map for copy and search.
+//! from a bundled craft-fonts face (Korean, or Japanese for what the Korean face lacks), with a
+//! ToUnicode map for copy and search.
 //!
 //! Used when the text has characters the standard fonts can't encode (`?` in WinAnsi). The font
 //! dictionary is built with its stream objects *nested* (FontFile2, ToUnicode): the appearance
@@ -8,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 
 use pdfcraft_cos::{Dict, Object, PdfString, Stream};
 use skrifa::{
@@ -26,15 +28,112 @@ fn usable(face: &CraftFont) -> bool {
     })
 }
 
-/// The face used for text outside WinAnsi: the first usable Korean craft-fonts face (it also has
-/// the Latin letters), if this build embeds one.
-pub fn face() -> Option<&'static CraftFont> {
-    crate::ui_korean_fonts().into_iter().find(|f| usable(f))
+/// The faces text outside WinAnsi is drawn in, in the order they are tried: the usable Korean
+/// craft-fonts faces (they also have the Latin letters), then the Japanese ones, which have the
+/// kana, kanji and CJK symbols (℃ ㎜ ㎡ ①) the Korean face lacks. Empty without craft-fonts.
+pub fn faces() -> &'static [&'static CraftFont] {
+    static FACES: OnceLock<Vec<&'static CraftFont>> = OnceLock::new();
+    FACES.get_or_init(|| {
+        let mut out: Vec<&'static CraftFont> = Vec::new();
+        for f in crate::ui_korean_fonts().into_iter().chain(crate::ui_japanese_fonts()) {
+            // A face for both scripts is listed once.
+            if usable(f) && !out.iter().any(|g| std::ptr::eq(*g, f)) {
+                out.push(f);
+            }
+        }
+        out
+    })
 }
 
-/// The face, when it has a glyph for every character of `text` (line breaks aside).
+/// The first of [`faces`], if this build embeds one.
+pub fn face() -> Option<&'static CraftFont> {
+    faces().first().copied()
+}
+
+/// The first of [`faces`] with a glyph for every character of `text` (line breaks aside).
 pub fn face_for(text: &str) -> Option<&'static CraftFont> {
-    face().filter(|f| crate::embedding::covers(f.bytes, text))
+    faces().iter().copied().find(|f| crate::embedding::covers(f.bytes, text))
+}
+
+/// Which of [`faces`] draws each character of one text: the first face with every character when
+/// there is one (one face, one baseline), else each character in the first face that has it.
+/// That is how Korean text with ℃ or ㎜, or Korean with kanji, is drawn: no one face has both.
+#[derive(Clone)]
+pub struct Faces {
+    /// The faces used, in the order the text first needs them.
+    used: Vec<&'static CraftFont>,
+    /// Each character's face, an index into `used` (line breaks aside).
+    of: BTreeMap<char, usize>,
+}
+
+impl Faces {
+    /// The faces for `text`, or `None` when one of its characters (line breaks aside) is in none
+    /// of [`faces`].
+    pub fn of(text: &str) -> Option<Self> {
+        let chars = || text.chars().filter(|c| !matches!(c, '\n' | '\r'));
+        if let Some(face) = face_for(text) {
+            return Some(Self { used: vec![face], of: chars().map(|c| (c, 0)).collect() });
+        }
+        let mut used: Vec<&'static CraftFont> = Vec::new();
+        let mut of = BTreeMap::new();
+        for c in chars() {
+            if of.contains_key(&c) {
+                continue;
+            }
+            let face = faces().iter().copied().find(|f| crate::embedding::covers(f.bytes, c.encode_utf8(&mut [0; 4])))?;
+            let i = used.iter().position(|u| std::ptr::eq(*u, face)).unwrap_or_else(|| {
+                used.push(face);
+                used.len() - 1
+            });
+            of.insert(c, i);
+        }
+        Some(Self { used, of })
+    }
+
+    /// The faces used, in the order the text first needs them (at least one, unless the text is
+    /// only line breaks).
+    pub fn used(&self) -> &[&'static CraftFont] {
+        &self.used
+    }
+
+    /// `s` (a line of the text) cut where the face changes: each run with its index into
+    /// [`Self::used`]. A character not in the text stays in the run it falls in.
+    pub fn runs<'a>(&self, s: &'a str) -> Vec<(usize, &'a str)> {
+        let mut out = Vec::new();
+        let (mut start, mut cur) = (0, None);
+        for (at, c) in s.char_indices() {
+            let face = self.of.get(&c).copied().or(cur).unwrap_or(0);
+            match cur {
+                Some(k) if k != face => {
+                    out.push((k, &s[start..at]));
+                    start = at;
+                    cur = Some(face);
+                }
+                Some(_) => {}
+                None => cur = Some(face),
+            }
+        }
+        if let Some(k) = cur {
+            out.push((k, &s[start..]));
+        }
+        out
+    }
+
+    /// Advance of `s` (a line of the text) at `size` points, each run in its face.
+    pub fn width(&self, s: &str, size: f64) -> f64 {
+        self.runs(s).into_iter().map(|(i, run)| width(self.used[i], run, size)).sum()
+    }
+
+    /// One subset font per face used ([`Self::used`] order), holding the characters of `text` that
+    /// face draws. `None` when one can't be cut.
+    pub fn build(&self, text: &str) -> Option<Vec<SubsetFont>> {
+        (0..self.used.len())
+            .map(|i| {
+                let mine: String = text.chars().filter(|c| self.of.get(c) == Some(&i)).collect();
+                build(self.used[i], &mine)
+            })
+            .collect()
+    }
 }
 
 /// Advance of `s` at `size` points in `face` (characters it lacks count as zero).
@@ -198,4 +297,44 @@ fn cut(face: &CraftFont, text: &str) -> Option<SubsetFont> {
     top.set(b"DescendantFonts".to_vec(), Object::Array(vec![Object::Dict(cid)]));
     top.set(b"ToUnicode".to_vec(), Object::Stream(Stream::flate(Dict::new(), cmap.as_bytes())));
     Some(SubsetFont { dict: top, cids: chars })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether this build bundles a Korean and a Japanese face (the PPM build does).
+    fn korean_and_japanese() -> bool {
+        faces().iter().any(|f| f.covers("Kore")) && faces().iter().any(|f| f.covers("Jpan"))
+    }
+
+    #[test]
+    fn text_one_face_draws_stays_in_it_and_the_rest_is_split_between_faces() {
+        if !korean_and_japanese() {
+            return;
+        }
+        let ko = Faces::of("한글 Latin").unwrap();
+        assert!(ko.used().len() == 1 && ko.used()[0].covers("Kore"));
+        let ja = Faces::of("日本語のテキスト ℃ ㎜").unwrap();
+        assert!(ja.used().len() == 1 && ja.used()[0].covers("Jpan"), "Japanese with its symbols is one face");
+        assert_eq!(ja.runs("日本語のテキスト ℃ ㎜").len(), 1);
+
+        // Korean with ℃: the Korean face lacks it, the Japanese face lacks Hangul.
+        let text = "온도 25℃ 배관";
+        let mixed = Faces::of(text).unwrap();
+        assert_eq!(mixed.used().len(), 2);
+        let runs = mixed.runs(text);
+        assert_eq!(runs, vec![(0, "온도 25"), (1, "℃"), (0, " 배관")]);
+        let fonts = mixed.build(text).unwrap();
+        assert_eq!(fonts.len(), 2);
+        assert_eq!(fonts[0].show("℃"), b"<0000>", "℃ is not in the Korean subset");
+        assert_ne!(fonts[1].show("℃"), b"<0000>", "℃ is in the Japanese subset");
+        let parts: f64 = runs.iter().map(|(i, r)| width(mixed.used()[*i], r, 10.0)).sum();
+        assert!(parts > 0.0 && (mixed.width(text, 10.0) - parts).abs() < 1e-9);
+
+        // Korean with kanji, and a character neither face has.
+        assert_eq!(Faces::of("배관 配管").unwrap().used().len(), 2);
+        assert!(Faces::of("한글 ㈜").is_none());
+        assert!(Faces::of("\n").is_some_and(|f| f.runs("").is_empty()));
+    }
 }
