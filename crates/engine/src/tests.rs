@@ -11570,3 +11570,91 @@ fn a_move_of_paragraphs_around_my_edit_reads_my_state_once_a_write() {
     assert_eq!(page_text(&rig.peers[0]).last().unwrap(), "jumps over the lazy dog 19");
     assert_eq!(page_look(&rig.peers[0]), page_look(&rig.peers[1]));
 }
+
+/// The ops as the host carries them: JSON read into JavaScript numbers (doubles) and written out again, as the web
+/// build does (`js_sys::JSON::parse` of what it posts) and the host and server do. A whole number past 2^53 keeps
+/// only the double's closest value, written as JavaScript writes it.
+fn through_js(ops: &[SyncOp]) -> Vec<SyncOp> {
+    fn round(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Number(n) => {
+                if let Some(u) = n.as_u64().filter(|u| *u > 1 << 53) {
+                    // Rust writes a double as JavaScript does: the shortest digits that read back the same, then zeros.
+                    *v = serde_json::Value::from(format!("{}", u as f64).parse::<u64>().unwrap());
+                }
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(round),
+            serde_json::Value::Object(o) => o.values_mut().for_each(round),
+            _ => {}
+        }
+    }
+    let mut v = serde_json::to_value(ops).unwrap();
+    round(&mut v);
+    serde_json::from_value(v).unwrap()
+}
+
+/// #190 resync: a paragraph written a second time names the lines the first write made (`line_id`, bit 63 set),
+/// numbers past what a double holds exactly. Through the host they reached the other side rounded and found no
+/// lines there ("text step Para { old: [9223372036…000, …] } finds no such line"): a resync each time.
+#[test]
+fn a_paragraph_written_twice_reaches_the_other_side_through_the_host() {
+    let open = |k: u64| {
+        let mut s = Session::new().with_clock(|| 1_700_000_000);
+        let id = s.open("p.pdf", None, Arc::new(text_fixture()), None).unwrap();
+        s.sync_keys_start_at(id, FIRST_LEASED_ID + k * 1000).unwrap();
+        (s, id)
+    };
+    let ((mut a, ai), (mut b, bi)) = (open(0), open(1));
+    for k in 0..2 {
+        a.apply(ai, Edit::EditTextBlock { page: 0, block: 0, text: format!("{LONG_PARA} {k}"), style: Default::default() }).unwrap();
+        let ops = a.take_sync_ops(ai);
+        if k == 1 {
+            let ids: Vec<u64> = ops
+                .iter()
+                .filter_map(|o| if let SyncOp::Text(crate::sync_lines::TextOp::Para { old, .. }) = o { Some(old.clone()) } else { None })
+                .flatten()
+                .collect();
+            assert!(ids.iter().any(|i| *i > 1 << 53), "the second write names the first one's lines: {ids:?}");
+        }
+        for (h, bytes) in a.take_sync_blobs(ai) {
+            b.sync_blob_put(bi, &h, bytes.to_vec()).unwrap();
+        }
+        let applied = b.sync_apply(bi, &through_js(&ops));
+        assert!(applied.is_ok() && b.sync_take_gap(bi).is_none(), "write {k}: {applied:?}");
+        let text = |s: &Session, id: DocId| -> Vec<String> {
+            pdfcraft_edit::text_lines(&s.get(id).unwrap().editor.as_ref().unwrap().cos, 0).unwrap().into_iter().map(|l| l.text).collect()
+        };
+        assert_eq!(text(&b, bi), text(&a, ai), "write {k}");
+    }
+}
+
+/// #190 resync: a line id past 2^53 goes as a decimal string (a JavaScript number would round it), a smaller one as
+/// a number, as before; both are read either way, so a change written by an earlier build still reads.
+#[test]
+fn big_line_ids_go_as_strings_and_numbers_still_read() {
+    use crate::sync_lines::{TextOp, line_id};
+    let big = line_id(5, 1);
+    let ops = vec![
+        TextOp::Line { page: 1, id: big, text: "a".into(), ctx: vec![], seed: 9, ctx_at: vec![], runs: vec![], ctx_runs: vec![] },
+        TextOp::Para { page: 1, old: vec![big, 3], seed: big, lines: vec!["b".into()], at: vec![], runs: vec![] },
+        TextOp::Drop { page: 1, ids: vec![4, big] },
+    ];
+    let v = serde_json::to_value(&ops).unwrap();
+    let s = big.to_string();
+    assert_eq!(v[0]["id"], serde_json::json!(s));
+    assert_eq!(v[0]["seed"], serde_json::json!(9));
+    assert_eq!(v[1]["old"], serde_json::json!([s, 3]));
+    assert_eq!(v[1]["seed"], serde_json::json!(s));
+    assert_eq!(v[2]["ids"], serde_json::json!([4, s]));
+    assert_eq!(serde_json::from_value::<Vec<TextOp>>(v).unwrap(), ops, "strings read back");
+    // An earlier build's change: every id a number.
+    let earlier = serde_json::json!([
+        { "k": "Line", "page": 1, "id": 7, "text": "a", "ctx": [], "seed": 9 },
+        { "k": "Para", "page": 1, "old": [7, 8], "seed": 9, "lines": ["b"] },
+        { "k": "Drop", "page": 1, "ids": [4] },
+    ]);
+    let read: Vec<TextOp> = serde_json::from_value(earlier).unwrap();
+    assert!(matches!(&read[1], TextOp::Para { old, seed: 9, .. } if old == &[7, 8]), "{read:?}");
+    assert!(serde_json::from_value::<TextOp>(serde_json::json!({ "k": "Drop", "page": 1, "ids": ["x"] })).is_err(), "not a number");
+    assert!(serde_json::from_value::<TextOp>(serde_json::json!({ "k": "Drop", "page": 1, "ids": [-1] })).is_err());
+}

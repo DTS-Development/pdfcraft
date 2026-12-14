@@ -32,6 +32,7 @@ pub enum TextOp {
     /// `ctx_at` is where those lines start on the author's page (see `Para::at`), for the same conversion.
     Line {
         page: u64,
+        #[serde(with = "wire_id")]
         id: u64,
         text: String,
         ctx: Vec<String>,
@@ -53,7 +54,9 @@ pub enum TextOp {
     /// author's page is not known (a line edit that became a write): the rows then go where the paragraph's are.
     Para {
         page: u64,
+        #[serde(with = "wire_ids")]
         old: Vec<u64>,
+        #[serde(with = "wire_id")]
         seed: u64,
         lines: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -66,7 +69,70 @@ pub enum TextOp {
     /// Remove these lines, which the author's edit took away as other drawings of the text it edited (fake
     /// bold, an invisible text layer). Whoever applies it removes exactly them, judging nothing on its own
     /// page. A line that was written over meanwhile is no longer there to remove, and what replaced it stays.
-    Drop { page: u64, ids: Vec<u64> },
+    Drop {
+        page: u64,
+        #[serde(with = "wire_ids")]
+        ids: Vec<u64>,
+    },
+}
+
+/// A line id or seed on the wire: past 2^53 a decimal string, since the host and the server read the change's JSON into
+/// JavaScript numbers, which would round it (the lines a paragraph write made, `line_id`, were then found nowhere on the
+/// other side: a resync each time, #190); below, a number, as before. Either is read, so an earlier build's change reads.
+mod wire_id {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    /// The largest whole number a double holds exactly (`Number.MAX_SAFE_INTEGER`).
+    const SAFE: u64 = (1 << 53) - 1;
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    pub(super) enum Id {
+        Num(u64),
+        Text(String),
+    }
+
+    impl Id {
+        pub(super) fn get<E: Error>(self) -> Result<u64, E> {
+            match self {
+                Id::Num(n) => Ok(n),
+                Id::Text(t) => t.parse().map_err(|_| E::custom(format!("not a line id: {t:?}"))),
+            }
+        }
+    }
+
+    pub(super) fn put<S: Serializer>(id: u64, s: S) -> Result<S::Ok, S::Error> {
+        if id > SAFE { s.collect_str(&id) } else { s.serialize_u64(id) }
+    }
+
+    pub fn serialize<S: Serializer>(id: &u64, s: S) -> Result<S::Ok, S::Error> {
+        put(*id, s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+        Id::deserialize(d)?.get()
+    }
+}
+
+/// A list of line ids on the wire, each as [`wire_id`] has it.
+mod wire_ids {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    struct One(u64);
+
+    impl Serialize for One {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            super::wire_id::put(self.0, s)
+        }
+    }
+
+    pub fn serialize<S: Serializer>(ids: &[u64], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(ids.iter().map(|i| One(*i)))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u64>, D::Error> {
+        Vec::<super::wire_id::Id>::deserialize(d)?.into_iter().map(super::wire_id::Id::get).collect()
+    }
 }
 
 /// The id of line `k` of what a paragraph write made from `seed` (bit 63 apart from page-order ids).
