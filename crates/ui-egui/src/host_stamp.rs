@@ -2150,8 +2150,11 @@ mod flow_tests {
 
     /// #190: the preview's rows are the sent pitch (`pos.lead`) apart at this side's zoom, as the
     /// sender's editor sets them over the source rows, so it covers the paragraph's height (12 body
-    /// rows 22 pt apart, not egui's ~1.2 of the 12 pt text, which covered about half). Without a pitch
-    /// (an older side) the rows are egui's, as before.
+    /// rows 22 pt apart, not egui's ~1.2 of the 12 pt text, which covered about half). Row `i` is set at
+    /// `i` pitches, not at rows rounded to whole pixels one after another: at 25% a 7.5 px pitch drew
+    /// 7 px rows, 16 px short by the 10th. The pitch is never less than the text's size, so the rows of
+    /// a 28 pt title drawn at the body's 22 pt pitch do not overlap. Without a pitch (an older side)
+    /// the rows are egui's, as before.
     #[test]
     fn the_typing_bubble_rows_are_the_sent_pitch_apart() {
         let (mut h, _) = app(true);
@@ -2162,9 +2165,10 @@ mod flow_tests {
         let scale = page.width() / 600.0;
         let text = (1..=12).map(|i| format!("BUBBLE row {i}")).collect::<Vec<_>>().join("\n");
         let red = egui::Color32::from_rgb(255, 0, 0);
-        let mut bubble = |lead: Option<f64>| {
+        // (the frame, row 0 to row 1, row 0 to row 11: the 12 lines fit the box's width at 12 pt)
+        let mut bubble = |size: f64, lead: Option<f64>| {
             let mut pos = serde_json::json!({"sel": {"quads": [[250.0, 720.0, 251.5, 720.0, 250.0, 700.0, 251.5, 700.0]]},
-                "box": [100.0, 400.0, 300.0, 720.0], "size": 12.0, "text": text});
+                "box": [100.0, 400.0, 300.0, 720.0], "size": size, "text": text});
             if let Some(v) = lead {
                 pos["lead"] = serde_json::json!(v);
             }
@@ -2179,26 +2183,30 @@ mod flow_tests {
                     _ => None,
                 })
                 .expect("the bubble is drawn");
+            // A text taller than the box starts above it (its end shows): the frame is under its start.
             let frame = shapes
                 .iter()
                 .find_map(|c| match &c.shape {
-                    egui::Shape::Rect(r) if r.stroke.color == red && r.rect.contains(at) => Some(r.rect),
+                    egui::Shape::Rect(r) if r.stroke.color == red && r.rect.x_range().contains(at.x) && r.rect.top() >= at.y - 0.01 => Some(r.rect),
                     _ => None,
                 })
                 .expect("the bubble's frame");
-            (frame, galley.rows[1].pos.y - galley.rows[0].pos.y)
+            assert!(galley.rows.len() >= 12);
+            (frame, galley.rows[1].pos.y - galley.rows[0].pos.y, galley.rows[11].pos.y - galley.rows[0].pos.y)
         };
-        let (frame, pitch) = bubble(Some(22.0));
-        assert!((pitch - 22.0 * scale).abs() < 0.5, "rows {pitch} apart, 22 pt at this zoom is {}", 22.0 * scale);
-        // egui rounds each row to whole pixels: up to half a pixel a row.
-        assert!(
-            (frame.height() - 12.0 * 22.0 * scale).abs() < 6.0,
-            "the bubble {} tall, 12 rows of 22 pt are {}",
-            frame.height(),
-            12.0 * 22.0 * scale
-        );
+        let (frame, pitch, last) = bubble(12.0, Some(22.0));
+        let want = 22.0 * scale;
+        assert!((pitch - want).abs() < 0.01, "rows {pitch} apart, 22 pt at this zoom is {want}");
+        assert!((last - 11.0 * want).abs() < 0.01, "the 12th row {last} down, 11 pitches are {}", 11.0 * want);
+        assert!((frame.height() - 12.0 * want).abs() < 1.0, "the bubble {} tall, 12 rows of 22 pt are {}", frame.height(), 12.0 * want);
+        // A pitch of 7.5 px (as at 25%) under a small text: the 12th row at 82.5 px, not 12 rounded rows.
+        let (_, pitch, last) = bubble(f64::from(5.0 / scale), Some(f64::from(7.5 / scale)));
+        assert!((pitch - 7.5).abs() < 0.01 && (last - 82.5).abs() < 0.01, "rows {pitch} apart, the 12th {last} down");
+        // A 28 pt title at the body's 22 pt pitch: rows at least the text's size apart.
+        let (_, pitch, _) = bubble(28.0, Some(22.0));
+        assert!(pitch >= 28.0 * scale - 0.01, "rows {pitch} apart under {} px text", 28.0 * scale);
         // An older side sends no pitch: egui's rows, tighter than 22 pt.
-        let (frame, pitch) = bubble(None);
+        let (frame, pitch, _) = bubble(12.0, None);
         assert!(pitch < 18.0 * scale && frame.height() < 12.0 * 18.0 * scale, "rows {pitch} apart, the bubble {} tall", frame.height());
     }
 

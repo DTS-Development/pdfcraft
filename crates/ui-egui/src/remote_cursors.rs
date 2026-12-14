@@ -478,7 +478,10 @@ pub fn paint_bubbles(p: &Painter, bubbles: &[Bubble]) {
         // apart as the sender's editor sets them, when sent.
         let mut job = egui::text::LayoutJob::simple(b.text.clone(), egui::FontId::proportional(b.font), Color32::BLACK, wrap);
         job.sections[0].format.line_height = b.line;
-        let galley = p.layout_job(job);
+        let mut galley = p.layout_job(job);
+        if let Some(line) = b.line {
+            pitch_rows(&mut galley, line);
+        }
         let mut size = galley.size().min(vec2(wrap, max_height));
         if let Some(a) = b.area {
             size.x = a.x;
@@ -523,6 +526,21 @@ pub fn paint_bubbles(p: &Painter, bubbles: &[Bubble]) {
     }
 }
 
+/// Sets row `i` at `i` times `line` under the first: egui rounds each row's height to whole pixels and
+/// stacks them, so a 7.5 px pitch (at 25%) made 7 px rows and the rows below fell further and further
+/// from the source's (#190).
+fn pitch_rows(galley: &mut std::sync::Arc<egui::Galley>, line: f32) {
+    let g = std::sync::Arc::make_mut(galley);
+    let Some(top) = g.rows.first().map(|r| r.pos.y) else { return };
+    let mut meshes = Rect::NOTHING;
+    for (i, placed) in g.rows.iter_mut().enumerate() {
+        placed.pos.y = top + i as f32 * line;
+        meshes = meshes.union(placed.row.visuals.mesh_bounds.translate(placed.pos.to_vec2()));
+    }
+    g.rect.max.y = top + g.rows.len() as f32 * line;
+    g.mesh_bounds = meshes;
+}
+
 /// The bubble for what `c` types, drawn over the box typed in, where its text is, cut to its page (a
 /// box sent too big would cover the view). No box (an older side) or one cut to almost nothing: under
 /// the caret (`r`, the place on screen).
@@ -537,7 +555,9 @@ fn typed_bubble(c: &RemoteCursor, text: &str, xf: &PageXform, info: &PageInfo, r
             // user space. The sender's zoom plays no part.
             let scale = whole.width() / (x1 - x0).abs().max(0.01) as f32;
             let font = (c.size.unwrap_or(DEFAULT_SIZE) as f32 * scale).clamp(1.0, 300.0);
-            let line = c.lead.map(|v| (v as f32 * scale).clamp(1.0, 600.0));
+            // Never closer than the text's size: one size drawn for the whole text (a 28 pt title row
+            // being typed) at the body rows' pitch (22 pt) would overlap its rows.
+            let line = c.lead.map(|v| (v as f32 * scale).clamp(1.0, 600.0).max(font));
             let who = Who { name: c.name.clone(), typing: typing.to_string(), at: c.at };
             Bubble { at: a.left_top(), area: Some(a.size()), font, line, color: c.color, text: text.to_string(), who: Some(who) }
         }
