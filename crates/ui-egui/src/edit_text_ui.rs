@@ -249,6 +249,15 @@ impl LineEditor {
             .map_or(self.look.size, |line| line.size)
     }
 
+    /// The distance (pt) between the editor's rows, as [`editor_galley`] sets the rows past the source's
+    /// (see [`leading`]): sent with the text typed so the others draw the preview's rows as far apart
+    /// (#190). Without a source, none.
+    pub(crate) fn row_pitch(&self) -> Option<f64> {
+        let (block, lines) = self.source.as_ref()?;
+        let baselines: Vec<f64> = block.rows.iter().filter_map(|row| row.first().and_then(|i| lines.get(*i))).map(|l| l.baseline()[1]).collect();
+        Some(leading(self, &self.text, block, lines, &baselines))
+    }
+
     pub(crate) fn has_changes(&self) -> bool {
         self.text != self.original || self.look != self.look0 || self.extras != self.extras0
     }
@@ -1282,6 +1291,21 @@ fn editor_job(ui: &egui::Ui, ed: &LineEditor, text: &str, scale: f32, width: f32
     job
 }
 
+/// The distance (pt) between rows past the source rows (`baselines`, one per row): the line spacing
+/// chosen in the Format text panel times the size, else the source rows' last pitch (the body's under a
+/// title), else the source line's own leading (one line) or 1.5 times the block's size.
+fn leading(ed: &LineEditor, text: &str, block: &pdfcraft_engine::TextBlock, lines: &[pdfcraft_engine::TextLine], baselines: &[f64]) -> f64 {
+    if ed.extras.line_spacing > 0.0 {
+        return ed.extras.line_spacing * ed.look.size;
+    }
+    let fallback = if block.lines.len() == 1 && !text.contains('\n') {
+        block.lines.first().and_then(|i| lines.get(*i)).map_or(block.size * 1.2, |line| line.wrap_leading())
+    } else {
+        block.size * 1.5
+    };
+    baselines.windows(2).map(|r| (r[0] - r[1]).abs()).rfind(|v| *v > 0.0).unwrap_or(fallback)
+}
+
 /// Align the editable galley's baselines to the source rows instead of egui's interface
 /// leading. Glyphs, meshes, caret and selection receive the same transform.
 fn editor_galley(ui: &egui::Ui, ed: &LineEditor, text: &str, scale: f32, width: f32) -> Arc<egui::Galley> {
@@ -1304,16 +1328,7 @@ fn editor_galley(ui: &egui::Ui, ed: &LineEditor, text: &str, scale: f32, width: 
         })
         .collect();
     let Some((first_baseline, first_rect)) = sources.first().copied() else { return galley };
-    let leading = if ed.extras.line_spacing > 0.0 {
-        ed.extras.line_spacing * ed.look.size
-    } else {
-        let fallback = if block.lines.len() == 1 && !text.contains('\n') {
-            block.lines.first().and_then(|i| lines.get(*i)).map_or(block.size * 1.2, |line| line.wrap_leading())
-        } else {
-            block.size * 1.5
-        };
-        sources.windows(2).map(|r| (r[0].0 - r[1].0).abs()).rfind(|v| *v > 0.0).unwrap_or(fallback)
-    };
+    let leading = leading(ed, text, block, lines, &sources.iter().map(|s| s.0).collect::<Vec<_>>());
     let g = Arc::make_mut(&mut galley);
     let mut bounds = Rect::NOTHING;
     let mut meshes = Rect::NOTHING;
@@ -1811,6 +1826,18 @@ mod tests {
         ed.look.size = 16.0;
         ed.caret_at = Some(chars("Body one"));
         assert_eq!(sent(&mut app, &ed), 16.0);
+        // The rows' pitch goes too (`pos.lead`), as `editor_galley` sets the rows past the source's: the
+        // source rows' last pitch (the body's 15 under the title, baselines 700, 670, 655), else the
+        // panel's line spacing times the size. The others draw the preview's rows that far apart.
+        let lead = |app: &mut crate::PdfCraftApp, ed: &LineEditor| {
+            app.views[0].line_editor = Some(ed.clone());
+            app.own_place().expect("a place").pos()["lead"].clone()
+        };
+        ed.look.size = 28.0;
+        assert_eq!(lead(&mut app, &ed), 15.0);
+        ed.extras.line_spacing = 2.0;
+        ed.look.size = 16.0;
+        assert_eq!(lead(&mut app, &ed), 32.0, "the panel's double spacing at 16 pt");
     }
 
     #[test]

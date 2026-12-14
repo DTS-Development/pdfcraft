@@ -44,6 +44,8 @@ const BUBBLE_HEIGHT: f32 = 120.0;
 /// The sizes (pt) a typed text is drawn at from `pos.size`; another reads as none.
 const MIN_SIZE: f64 = 1.0;
 const MAX_SIZE: f64 = 500.0;
+/// The most (pt) between the rows of a typed text from `pos.lead`; more, or less than [`MIN_SIZE`], reads as none.
+const MAX_LEAD: f64 = 1000.0;
 /// The size (pt) a text typed in a box is drawn at when none is sent (an older side).
 const DEFAULT_SIZE: f64 = 12.0;
 /// What the caret's index takes in the pos (`,"at":600`), held back from the text.
@@ -73,6 +75,9 @@ pub struct RemoteCursor {
     pub area: Option<[f64; 4]>,
     /// The size typed at (pt), with the box: the text is drawn at it at this side's zoom.
     pub size: Option<f64>,
+    /// The distance (pt) between the rows typed in, with the box: the text's rows are drawn that far
+    /// apart at this side's zoom (#190). None (an older side): egui's rows for the size.
+    pub lead: Option<f64>,
     /// The caret's character index in `typing` (the end when not sent): where the text is typed at.
     pub at: Option<usize>,
 }
@@ -89,14 +94,16 @@ pub struct Place {
     pub area: Option<[f64; 4]>,
     /// The size typed at (pt), sent as `size` with the box.
     pub size: Option<f64>,
+    /// The distance (pt) between the rows typed in, sent as `lead` with the box.
+    pub lead: Option<f64>,
     /// The caret's character index in `typing`, sent as `at`: the others lay the text out in their own
     /// wrap, so where it is typed at is told by the text, not by where it stands on this side (#188).
     pub at: Option<usize>,
 }
 
-/// What is typed: the text, the caret's character index in it, the box it is typed in (user space) and
-/// the size it is typed at (pt).
-pub type Typing<'a> = (&'a str, Option<usize>, Option<[f64; 4]>, Option<f64>);
+/// What is typed: the text, the caret's character index in it, the box it is typed in (user space), the
+/// size it is typed at (pt) and the distance between its rows (pt).
+pub type Typing<'a> = (&'a str, Option<usize>, Option<[f64; 4]>, Option<f64>, Option<f64>);
 
 /// The length of `v` as the server measures it: UTF-16 units of its JSON.
 fn units(v: &Value) -> usize {
@@ -171,6 +178,7 @@ pub(crate) struct PlaceFrom {
     at: Option<usize>,
     area: Option<[f64; 4]>,
     size: Option<f64>,
+    lead: Option<f64>,
 }
 
 /// Where a paragraph or added text was last typed in (page, line, caret) and how the view stood then
@@ -220,7 +228,8 @@ impl Place {
         let y = y.filter(|y| y.is_finite()).map(|y| (f64::from(y).clamp(0.0, 1.0) * 100.0).round() as f32 / 100.0);
         let area = typing.and_then(|t| t.2).map(|b| b.map(|v| round(v, 1)));
         let size = typing.and_then(|t| t.3).filter(|_| area.is_some()).filter(|v| v.is_finite()).map(|v| round(v, 1));
-        let mut place = Place { page, y, quads: vec![], typing: None, area, size, at: None };
+        let lead = typing.and_then(|t| t.4).filter(|_| area.is_some()).filter(|v| v.is_finite()).map(|v| round(v, 1));
+        let mut place = Place { page, y, quads: vec![], typing: None, area, size, lead, at: None };
         // What the server would drop is cut here instead: the quads that fit, from the front, counted
         // once (each one's own length and a comma) on top of the pos without any (the box included),
         // then as much of the text as the rest holds.
@@ -261,6 +270,9 @@ impl Place {
         }
         if let Some(v) = self.size {
             pos.insert("size".into(), json!(v));
+        }
+        if let Some(v) = self.lead {
+            pos.insert("lead".into(), json!(v));
         }
         if let Some(t) = &self.typing {
             pos.insert("text".into(), json!(t));
@@ -326,13 +338,15 @@ fn parse_one(c: &Value) -> Option<RemoteCursor> {
     let area = pos.and_then(|p| p.get("box")).and_then(parse_box).filter(|_| !view);
     // The size goes with the box; one that isn't a size a text is set at reads as none.
     let size = pos.and_then(|p| p.get("size")).and_then(Value::as_f64).filter(|v| (MIN_SIZE..=MAX_SIZE).contains(v) && area.is_some());
+    // So does the rows' distance.
+    let lead = pos.and_then(|p| p.get("lead")).and_then(Value::as_f64).filter(|v| (MIN_SIZE..=MAX_LEAD).contains(v) && area.is_some());
     // The caret's index goes with the text; one past it reads as the end (drawn so by the bubble).
     // Only with a text (a viewer's is left out with it); a whole number, held to the text's length.
     let at = typing.as_ref().and_then(|t| {
         let a = pos.and_then(|p| p.get("at")).and_then(Value::as_u64)?;
         Some(a.min(t.chars().count() as u64) as usize)
     });
-    Some(RemoteCursor { conn, name, color, view, page, y, quads, typing, area, size, at })
+    Some(RemoteCursor { conn, name, color, view, page, y, quads, typing, area, size, lead, at })
 }
 
 /// Four finite numbers (`[x0, y0, x1, y1]`), or nothing.
@@ -426,6 +440,8 @@ pub struct Bubble {
     pub area: Option<egui::Vec2>,
     /// The text's size, on screen.
     pub font: f32,
+    /// The distance between the text's rows, on screen; `None`: egui's for the size.
+    pub line: Option<f32>,
     pub color: [u8; 3],
     pub text: String,
     /// Who types, for the caret and name tag drawn where the text is typed at: over a box this is the
@@ -458,8 +474,11 @@ pub fn paint_bubbles(p: &Painter, bubbles: &[Bubble]) {
             Some(a) => (a.x.max(1.0), BUBBLE_HEIGHT.max(a.y), egui::Vec2::ZERO),
             None => (BUBBLE_WIDTH, BUBBLE_HEIGHT, vec2(4.0, 3.0)),
         };
-        // The face the paragraph editor draws in (regular), not the interface's medium.
-        let galley = p.layout(b.text.clone(), egui::FontId::proportional(b.font), Color32::BLACK, wrap);
+        // The face the paragraph editor draws in (regular), not the interface's medium; its rows as far
+        // apart as the sender's editor sets them, when sent.
+        let mut job = egui::text::LayoutJob::simple(b.text.clone(), egui::FontId::proportional(b.font), Color32::BLACK, wrap);
+        job.sections[0].format.line_height = b.line;
+        let galley = p.layout_job(job);
         let mut size = galley.size().min(vec2(wrap, max_height));
         if let Some(a) = b.area {
             size.x = a.x;
@@ -518,10 +537,13 @@ fn typed_bubble(c: &RemoteCursor, text: &str, xf: &PageXform, info: &PageInfo, r
             // user space. The sender's zoom plays no part.
             let scale = whole.width() / (x1 - x0).abs().max(0.01) as f32;
             let font = (c.size.unwrap_or(DEFAULT_SIZE) as f32 * scale).clamp(1.0, 300.0);
+            let line = c.lead.map(|v| (v as f32 * scale).clamp(1.0, 600.0));
             let who = Who { name: c.name.clone(), typing: typing.to_string(), at: c.at };
-            Bubble { at: a.left_top(), area: Some(a.size()), font, color: c.color, text: text.to_string(), who: Some(who) }
+            Bubble { at: a.left_top(), area: Some(a.size()), font, line, color: c.color, text: text.to_string(), who: Some(who) }
         }
-        None => Bubble { at: r.left_bottom() + vec2(4.0, 6.0), area: None, font: 12.0, color: c.color, text: text.to_string(), who: None },
+        None => {
+            Bubble { at: r.left_bottom() + vec2(4.0, 6.0), area: None, font: 12.0, line: None, color: c.color, text: text.to_string(), who: None }
+        }
     }
 }
 
@@ -655,6 +677,7 @@ impl crate::PdfCraftApp {
                     && k.at == typing.and_then(|t| t.1)
                     && k.area == typing.and_then(|t| t.2)
                     && k.size == typing.and_then(|t| t.3)
+                    && k.lead == typing.and_then(|t| t.4)
             }
             (Some(None), None) => true,
             _ => false,
@@ -672,6 +695,7 @@ impl crate::PdfCraftApp {
             at: typing.and_then(|t| t.1),
             area: typing.and_then(|t| t.2),
             size: typing.and_then(|t| t.3),
+            lead: typing.and_then(|t| t.4),
         });
         self.host_cursor_from = Some(key);
         self.hold_place(snap);
@@ -723,21 +747,23 @@ impl crate::PdfCraftApp {
         let info = &self.session.get(view.id)?.info;
         let last = info.pages.len().checked_sub(1)?;
         let typing = match (&view.line_editor, &view.content.draft) {
-            (Some(ed), _) if ed.page <= last => Some((ed.page, ed.place_box(), ed.text.as_str(), ed.caret_at, ed.source_box(), ed.caret_size())),
+            (Some(ed), _) if ed.page <= last => {
+                Some((ed.page, ed.place_box(), ed.text.as_str(), ed.caret_at, ed.source_box(), ed.caret_size(), ed.row_pitch()))
+            }
             (None, Some(d)) if d.page <= last => {
                 // Display space (from the page's bottom left, as shown) to user space.
                 let p = &info.pages[d.page];
                 let h = f64::from(p.height);
                 let (a, b) = (p.view_to_user(d.rect[0] as f32, (h - d.rect[3]) as f32), p.view_to_user(d.rect[2] as f32, (h - d.rect[1]) as f32));
                 let r = [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])].map(f64::from);
-                Some((d.page, r, d.text.as_str(), None, r, d.style.size))
+                Some((d.page, r, d.text.as_str(), None, r, d.style.size, None))
             }
             _ => None,
         };
-        if let Some((page, [x0, y0, x1, y1], text, at, area, size)) = typing {
+        if let Some((page, [x0, y0, x1, y1], text, at, area, size, lead)) = typing {
             let q = [x0, y1, x1, y1, x0, y0, x1, y0];
             let y = quad_view_rect(&info.pages[page], &q).map(|g| g[1] / info.pages[page].height.max(1.0));
-            return Some((page, y, vec![q], Some((text, at, Some(area), Some(size)))));
+            return Some((page, y, vec![q], Some((text, at, Some(area), Some(size), lead))));
         }
         // Just after typing: still where it was typed, until the view moves or something is selected.
         if let Some(h) = self.host_cursor_held.as_ref().filter(|h| h.page <= last && self.view_at().is_some_and(|at| same_view(&h.at, &at)))
@@ -861,7 +887,8 @@ mod tests {
     #[test]
     fn typing_rides_in_the_place_and_reads_back() {
         let caret = [100.0, 712.0, 101.5, 700.0, 100.0, 700.0, 101.5, 712.0];
-        let p = Place::new(0, Some(0.1), &[caret], Some(("가나\n다\t라\u{7}", Some(2), Some([90.04, 700.0, 300.0, 712.0]), Some(11.04))));
+        let p =
+            Place::new(0, Some(0.1), &[caret], Some(("가나\n다\t라\u{7}", Some(2), Some([90.04, 700.0, 300.0, 712.0]), Some(11.04), Some(14.04))));
         assert_eq!(p.pos()["text"], "가나\n다\t라", "control characters other than line breaks and tabs are left out");
         assert_eq!(p.pos()["sel"]["quads"][0], json!(caret));
         let back = parse(&json!({"cursors": [{"conn": 1, "region": p.region(), "pos": p.pos()}]}));
@@ -869,11 +896,12 @@ mod tests {
         assert_eq!(back[0].quads, vec![caret]);
         assert_eq!(back[0].area, Some([90.0, 700.0, 300.0, 712.0]), "the box goes too, rounded");
         assert_eq!(back[0].size, Some(11.0), "and the size typed at (#188)");
+        assert_eq!(back[0].lead, Some(14.0), "and the distance between its rows (#190)");
         assert_eq!((p.at, back[0].at), (Some(2), Some(2)), "and the caret's index in the text");
         // A caret at the end (past the last character) is the end; an unknown one is left out.
-        assert_eq!(Place::new(0, None, &[], Some(("abc", Some(3), None, None))).at, Some(3));
-        assert_eq!(Place::new(0, None, &[], Some(("abc", None, None, None))).at, None);
-        assert!(Place::new(0, None, &[], Some(("abc", None, None, None))).pos().get("at").is_none());
+        assert_eq!(Place::new(0, None, &[], Some(("abc", Some(3), None, None, None))).at, Some(3));
+        assert_eq!(Place::new(0, None, &[], Some(("abc", None, None, None, None))).at, None);
+        assert!(Place::new(0, None, &[], Some(("abc", None, None, None, None))).pos().get("at").is_none());
         // Without text there is no caret index to read, and a wild one reads as the text's end (6 characters).
         let mut wild = p.pos();
         wild["at"] = json!(1_000_000_000_000u64);
@@ -897,11 +925,17 @@ mod tests {
         bare.as_object_mut().unwrap().remove("text");
         assert_eq!(parse(&json!({"cursors": [{"conn": 1, "region": "page:1", "pos": bare}]}))[0].at, None);
         // No box, no size: it is the box's text size.
-        assert!(Place::new(0, None, &[], Some(("a", None, None, Some(11.0)))).pos().get("size").is_none());
+        assert!(Place::new(0, None, &[], Some(("a", None, None, Some(11.0), Some(13.0)))).pos().get("size").is_none());
+        assert!(Place::new(0, None, &[], Some(("a", None, None, None, Some(13.0)))).pos().get("lead").is_none(), "nor the rows' distance");
         // A viewer's box is left out with its text; an odd one reads as none.
         let mut pos = p.pos();
         let view = parse(&json!({"cursors": [{"conn": 1, "role": "view", "region": "page:1", "pos": pos.clone()}]}));
-        assert_eq!((view[0].area, view[0].size), (None, None));
+        assert_eq!((view[0].area, view[0].size, view[0].lead), (None, None, None));
+        for odd in [json!(0.0), json!(-3.0), json!(1.0e6), json!("14")] {
+            let mut q = p.pos();
+            q["lead"] = odd.clone();
+            assert_eq!(parse(&json!({"cursors": [{"conn": 1, "region": "page:1", "pos": q}]}))[0].lead, None, "{odd}");
+        }
         for odd in [json!(0.0), json!(-3.0), json!(1.0e6), json!("12")] {
             let mut q = p.pos();
             q["size"] = odd.clone();
@@ -909,14 +943,15 @@ mod tests {
         }
         let mut no_box = p.pos();
         no_box.as_object_mut().unwrap().remove("box");
-        assert_eq!(parse(&json!({"cursors": [{"conn": 1, "region": "page:1", "pos": no_box}]}))[0].size, None, "a size without its box");
+        let no_box = parse(&json!({"cursors": [{"conn": 1, "region": "page:1", "pos": no_box}]}));
+        assert_eq!((no_box[0].size, no_box[0].lead), (None, None), "a size and rows' distance without their box");
         pos["box"] = json!([1.0, 2.0, "x", 4.0]);
         assert_eq!(parse(&json!({"cursors": [{"conn": 1, "region": "page:1", "pos": pos}]}))[0].area, None);
         // A long paragraph is cut so the whole pos stays under 1024; the caret still goes, and so does
         // what is typed at the caret (the issue's case: the end of a long body paragraph).
         let long = format!("{}끝에 친 글", "한글\"\\".repeat(1000));
         let n = long.chars().count();
-        let big = Place::new(3, Some(0.5), &[caret], Some((&long, Some(n), Some([-12345.6789; 4]), Some(-12345.6789))));
+        let big = Place::new(3, Some(0.5), &[caret], Some((&long, Some(n), Some([-12345.6789; 4]), Some(-12345.6789), Some(-12345.6789))));
         let units = big.pos().to_string().encode_utf16().count();
         assert!(units <= 1000, "{units} units");
         assert_eq!(big.quads, vec![caret], "the caret is kept");
@@ -927,9 +962,9 @@ mod tests {
         assert_eq!(text.chars().count(), end, "a caret at the end of the text is at the end of the cut one");
         assert!(text.chars().count() > 100, "as much as fits");
         // Unknown caret: the end. A caret in the middle: the text around it, cut on both sides.
-        assert!(Place::new(0, None, &[], Some((&long, None, None, None))).typing.unwrap().ends_with("끝에 친 글"));
+        assert!(Place::new(0, None, &[], Some((&long, None, None, None, None))).typing.unwrap().ends_with("끝에 친 글"));
         let mid = format!("{}가운데{}", "a".repeat(2000), "b".repeat(2000));
-        let cut = Place::new(0, None, &[], Some((&mid, Some(2003), None, None)));
+        let cut = Place::new(0, None, &[], Some((&mid, Some(2003), None, None, None)));
         let around = cut.typing.clone().unwrap();
         assert_eq!(around.chars().nth(cut.at.unwrap() - 1), Some('데'), "the index follows the cut: just after what was typed");
         assert!(around.starts_with("…a") && around.contains("가운데") && around.ends_with("b…"), "{around}");
@@ -964,8 +999,8 @@ mod tests {
         let got = parse(&m);
         assert_eq!(got[0].name, "abcdefgh");
         assert_eq!(got[0].typing.as_deref(), Some("abcdefgh"));
-        assert_eq!(Place::new(0, None, &[], Some((odd, None, None, None))).typing.as_deref(), Some("abcdefgh"));
-        assert_eq!(Place::new(0, None, &[], Some(("한\u{202E}글", Some(2), None, None))).typing.as_deref(), Some("한글"));
+        assert_eq!(Place::new(0, None, &[], Some((odd, None, None, None, None))).typing.as_deref(), Some("abcdefgh"));
+        assert_eq!(Place::new(0, None, &[], Some(("한\u{202E}글", Some(2), None, None, None))).typing.as_deref(), Some("한글"));
     }
 
     #[test]

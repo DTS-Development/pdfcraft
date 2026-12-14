@@ -2147,6 +2147,60 @@ mod flow_tests {
         assert!(frame.height() < page.height() / 10.0, "the bubble {} tall on a page {} tall", frame.height(), page.height());
     }
 
+    /// #190: the preview's rows are the sent pitch (`pos.lead`) apart at this side's zoom, as the
+    /// sender's editor sets them over the source rows, so it covers the paragraph's height (12 body
+    /// rows 22 pt apart, not egui's ~1.2 of the 12 pt text, which covered about half). Without a pitch
+    /// (an older side) the rows are egui's, as before.
+    #[test]
+    fn the_typing_bubble_rows_are_the_sent_pitch_apart() {
+        let (mut h, _) = app(true);
+        h.state().startup_inbox.lock().unwrap().push(("c.pdf".into(), pdf_sized(&[(600, 800)])));
+        h.state().ownership_inbox.lock().unwrap().push(pdfcraft_engine::Ownership { replace: true, cursors: true, ..Default::default() });
+        h.run_steps(4);
+        let page = h.state().views[0].page_screen_rect(0).expect("the page is on screen");
+        let scale = page.width() / 600.0;
+        let text = (1..=12).map(|i| format!("BUBBLE row {i}")).collect::<Vec<_>>().join("\n");
+        let red = egui::Color32::from_rgb(255, 0, 0);
+        let mut bubble = |lead: Option<f64>| {
+            let mut pos = serde_json::json!({"sel": {"quads": [[250.0, 720.0, 251.5, 720.0, 250.0, 700.0, 251.5, 700.0]]},
+                "box": [100.0, 400.0, 300.0, 720.0], "size": 12.0, "text": text});
+            if let Some(v) = lead {
+                pos["lead"] = serde_json::json!(v);
+            }
+            let m = serde_json::json!({"cursors": [{"conn": 7, "name": "Kim", "color": "#ff0000", "role": "edit", "region": "page:1", "pos": pos}]});
+            *h.state().cursors_inbox.lock().unwrap() = Some(crate::remote_cursors::parse(&m));
+            h.run_steps(4);
+            let shapes = &h.output().shapes;
+            let (at, galley) = shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::Shape::Text(t) if t.galley.text() == text => Some((t.pos, t.galley.clone())),
+                    _ => None,
+                })
+                .expect("the bubble is drawn");
+            let frame = shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::Shape::Rect(r) if r.stroke.color == red && r.rect.contains(at) => Some(r.rect),
+                    _ => None,
+                })
+                .expect("the bubble's frame");
+            (frame, galley.rows[1].pos.y - galley.rows[0].pos.y)
+        };
+        let (frame, pitch) = bubble(Some(22.0));
+        assert!((pitch - 22.0 * scale).abs() < 0.5, "rows {pitch} apart, 22 pt at this zoom is {}", 22.0 * scale);
+        // egui rounds each row to whole pixels: up to half a pixel a row.
+        assert!(
+            (frame.height() - 12.0 * 22.0 * scale).abs() < 6.0,
+            "the bubble {} tall, 12 rows of 22 pt are {}",
+            frame.height(),
+            12.0 * 22.0 * scale
+        );
+        // An older side sends no pitch: egui's rows, tighter than 22 pt.
+        let (frame, pitch) = bubble(None);
+        assert!(pitch < 18.0 * scale && frame.height() < 12.0 * 18.0 * scale, "rows {pitch} apart, the bubble {} tall", frame.height());
+    }
+
     /// #188: over a box the caret and the name tag stand where the text is typed at in this side's wrap
     /// (the end of the last row, or where `at` says), not where the sender's caret was: its line ran
     /// past the box, which this side wraps narrower, and the tag stood off the box's right edge.
