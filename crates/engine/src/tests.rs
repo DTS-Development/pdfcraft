@@ -11647,6 +11647,16 @@ fn big_line_ids_go_as_strings_and_numbers_still_read() {
     assert_eq!(v[1]["seed"], serde_json::json!(s));
     assert_eq!(v[2]["ids"], serde_json::json!([4, s]));
     assert_eq!(serde_json::from_value::<Vec<TextOp>>(v).unwrap(), ops, "strings read back");
+    // The edge: 2^53 - 1 is the largest whole number a double holds exactly, 2^53 is not.
+    let (safe, past) = ((1u64 << 53) - 1, 1u64 << 53);
+    let edge = vec![TextOp::Para { page: 1, old: vec![safe, past], seed: past, lines: vec![], at: vec![], runs: vec![] }];
+    let line = vec![TextOp::Line { page: 1, id: safe, text: "a".into(), ctx: vec![], seed: past, ctx_at: vec![], runs: vec![], ctx_runs: vec![] }];
+    let (v, w) = (serde_json::to_value(&edge).unwrap(), serde_json::to_value(&line).unwrap());
+    assert_eq!(v[0]["old"], serde_json::json!([safe, past.to_string()]));
+    assert_eq!(v[0]["seed"], serde_json::json!(past.to_string()));
+    assert_eq!((&w[0]["id"], &w[0]["seed"]), (&serde_json::json!(safe), &serde_json::json!(past.to_string())), "a line's seed too");
+    assert_eq!(serde_json::from_value::<Vec<TextOp>>(v).unwrap(), edge);
+    assert_eq!(serde_json::from_value::<Vec<TextOp>>(w).unwrap(), line);
     // An earlier build's change: every id a number.
     let earlier = serde_json::json!([
         { "k": "Line", "page": 1, "id": 7, "text": "a", "ctx": [], "seed": 9 },

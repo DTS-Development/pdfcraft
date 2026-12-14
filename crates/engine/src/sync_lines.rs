@@ -36,6 +36,9 @@ pub enum TextOp {
         id: u64,
         text: String,
         ctx: Vec<String>,
+        // A seed is a leased id, below 2^53 so far, so it goes as a number; wrapped as `Para::seed` is (a conversion
+        // carries it there), so a larger one would not be rounded either.
+        #[serde(with = "wire_id")]
         seed: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ctx_at: Vec<[i64; 2]>,
