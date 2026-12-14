@@ -528,7 +528,8 @@ pub fn paint_bubbles(p: &Painter, bubbles: &[Bubble]) {
 
 /// Sets row `i` at `i` times `line` under the first: egui rounds each row's height to whole pixels and
 /// stacks them, so a 7.5 px pitch (at 25%) made 7 px rows and the rows below fell further and further
-/// from the source's (#190).
+/// from the source's (#190). Only the rows' places change: each row keeps egui's height (rounded), which
+/// the caret's height is.
 fn pitch_rows(galley: &mut std::sync::Arc<egui::Galley>, line: f32) {
     let g = std::sync::Arc::make_mut(galley);
     let Some(top) = g.rows.first().map(|r| r.pos.y) else { return };

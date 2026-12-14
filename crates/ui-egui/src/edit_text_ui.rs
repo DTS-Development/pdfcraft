@@ -1857,8 +1857,10 @@ mod tests {
         assert_eq!(lead(&mut app, &ed), 15.0, "nor single spacing");
     }
 
-    /// #190: with one source row, every row the editor adds is set at the source line's own leading (14
-    /// from its `TL`), or at the panel's line spacing times the size once one is chosen; `pos.lead` is that.
+    /// #190: with one source row, `pos.lead` is the pitch the editor sets the rows it adds at ([`leading`]):
+    /// the panel's line spacing times the size once one is chosen, else, while the text wraps without a
+    /// line break, the source line's own leading (14 from its `TL`), else (a line break typed, or a row
+    /// in several pieces) 1.5 times the block's size.
     #[test]
     fn one_source_row_sends_its_own_leading() {
         let mut app = crate::PdfCraftApp::new();
@@ -1876,6 +1878,11 @@ mod tests {
             app.own_place().expect("a place").pos()["lead"].clone()
         };
         assert_eq!(lead(&mut app, &ed), 14.0);
+        // Enter typed: the rows added are 1.5 times the 12 pt block apart, not its `TL`.
+        let one = ed.text.clone();
+        ed.text = format!("{one}\nTwo");
+        assert_eq!(lead(&mut app, &ed), 18.0, "a line break typed under one source row");
+        ed.text = one;
         ed.extras.line_spacing = 2.0;
         assert_eq!(lead(&mut app, &ed), 24.0, "the panel's double spacing at 12 pt");
     }
