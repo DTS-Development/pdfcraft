@@ -1796,6 +1796,16 @@ mod tests {
         ed.selection = Some(text.find("Body one").unwrap()..end);
         ed.caret_at = Some(text[..end].chars().count());
         assert_eq!(sent(&mut app, &ed), 12.0, "a selection from a body row's start: the line break before it, the body's");
+        // The selection is a byte range: Hangul (3 bytes each) in the title puts "tle" 12 bytes past its
+        // character index; read as a character index, this start would land in the body (12).
+        ed.text = text.replace("Title", "가나다라마바Title");
+        let (start, end) = (ed.text.find("tle").unwrap(), ed.text.find("dy one").unwrap());
+        ed.selection = Some(start..end);
+        ed.caret_at = Some(ed.text[..end].chars().count());
+        assert_eq!(sent(&mut app, &ed), 28.0, "a selection from the title after Hangul");
+        ed.selection = Some(ed.text.find("Body one").unwrap()..end);
+        assert_eq!(sent(&mut app, &ed), 12.0, "a selection from a body row's start after Hangul in the title");
+        ed.text = text.clone();
         ed.selection = None;
         // A size chosen in the panel is what the editor draws every run at.
         ed.look.size = 16.0;
