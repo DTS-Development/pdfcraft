@@ -249,13 +249,23 @@ impl LineEditor {
             .map_or(self.look.size, |line| line.size)
     }
 
-    /// The distance (pt) between the editor's rows, as [`editor_galley`] sets the rows past the source's
-    /// (see [`leading`]): sent with the text typed so the others draw the preview's rows as far apart
-    /// (#190). Without a source, none.
+    /// The distance (pt) between the rows as the editor shows them: sent with the text typed so the others
+    /// draw the preview's rows as far apart (#190). [`editor_galley`] keeps the source rows at their own
+    /// baselines, a line spacing chosen in the panel only sets the rows past them, so with two source rows
+    /// or more it is their last pitch; with one, the pitch of the rows added under it ([`leading`]).
+    /// Without a source, none.
     pub(crate) fn row_pitch(&self) -> Option<f64> {
         let (block, lines) = self.source.as_ref()?;
-        let baselines: Vec<f64> = block.rows.iter().filter_map(|row| row.first().and_then(|i| lines.get(*i))).map(|l| l.baseline()[1]).collect();
-        Some(leading(self, &self.text, block, lines, &baselines))
+        let mut baselines = block.rows.iter().filter_map(|row| row.first().and_then(|i| lines.get(*i))).map(|l| l.baseline()[1]);
+        let mut pitch = None;
+        if let Some(mut above) = baselines.next() {
+            for below in baselines {
+                pitch = Some((above - below).abs()).filter(|v| *v > 0.0).or(pitch);
+                above = below;
+            }
+        }
+        // No source pitch: `leading` reads none from the baselines either, so none are passed.
+        Some(pitch.unwrap_or_else(|| leading(self, &self.text, block, lines, &[])))
     }
 
     pub(crate) fn has_changes(&self) -> bool {
@@ -1707,8 +1717,11 @@ mod tests {
     /// One page with a 28 pt title over 12 pt body lines, one paragraph (as sample.pdf): the body's
     /// second line is set at `1 Tf` scaled to 12 by its text matrix.
     fn titled_pdf() -> Vec<u8> {
-        let content =
-            "BT /F1 28 Tf 72 700 Td (Title) Tj ET\nBT /F1 12 Tf 72 670 Td (Body one) Tj ET\nBT /F1 1 Tf 12 0 0 12 72 655 Tm (Body two) Tj ET\n";
+        pdf_of("BT /F1 28 Tf 72 700 Td (Title) Tj ET\nBT /F1 12 Tf 72 670 Td (Body one) Tj ET\nBT /F1 1 Tf 12 0 0 12 72 655 Tm (Body two) Tj ET\n")
+    }
+
+    /// One 600 x 800 page drawing `content` in Helvetica (`/F1`).
+    fn pdf_of(content: &str) -> Vec<u8> {
         let objects = [
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
             "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 600 800] >>".to_string(),
@@ -1826,18 +1839,45 @@ mod tests {
         ed.look.size = 16.0;
         ed.caret_at = Some(chars("Body one"));
         assert_eq!(sent(&mut app, &ed), 16.0);
-        // The rows' pitch goes too (`pos.lead`), as `editor_galley` sets the rows past the source's: the
-        // source rows' last pitch (the body's 15 under the title, baselines 700, 670, 655), else the
-        // panel's line spacing times the size. The others draw the preview's rows that far apart.
+        // The rows' pitch goes too (`pos.lead`), as the editor shows them: the source rows' last pitch
+        // (the body's 15 under the title, baselines 700, 670, 655). The others draw the preview's rows
+        // that far apart.
         let lead = |app: &mut crate::PdfCraftApp, ed: &LineEditor| {
             app.views[0].line_editor = Some(ed.clone());
             app.own_place().expect("a place").pos()["lead"].clone()
         };
         ed.look.size = 28.0;
         assert_eq!(lead(&mut app, &ed), 15.0);
+        // A line spacing chosen in the panel only sets rows past the source's: `editor_galley` keeps the
+        // source rows at their own pitch, so that is still what goes.
         ed.extras.line_spacing = 2.0;
         ed.look.size = 16.0;
-        assert_eq!(lead(&mut app, &ed), 32.0, "the panel's double spacing at 16 pt");
+        assert_eq!(lead(&mut app, &ed), 15.0, "the panel's double spacing leaves the source rows at 15");
+        ed.extras.line_spacing = 1.0;
+        assert_eq!(lead(&mut app, &ed), 15.0, "nor single spacing");
+    }
+
+    /// #190: with one source row, every row the editor adds is set at the source line's own leading (14
+    /// from its `TL`), or at the panel's line spacing times the size once one is chosen; `pos.lead` is that.
+    #[test]
+    fn one_source_row_sends_its_own_leading() {
+        let mut app = crate::PdfCraftApp::new();
+        app.open_bytes("one.pdf", None, pdf_of("BT /F1 12 Tf 14 TL 72 700 Td (One line) Tj ET\n")).unwrap();
+        let doc = app.session.get(app.views[0].id).unwrap();
+        let block = doc.text_blocks(0).remove(0);
+        let lines = doc.text_lines(0);
+        assert_eq!(block.rows.len(), 1);
+        let mut ed = LineEditor::for_test(0, &block.editor_text, block.rect.map(|v| v as f32));
+        ed.look = look_of(&block);
+        ed.look0 = ed.look.clone();
+        ed.source = Some((block, lines));
+        let lead = |app: &mut crate::PdfCraftApp, ed: &LineEditor| {
+            app.views[0].line_editor = Some(ed.clone());
+            app.own_place().expect("a place").pos()["lead"].clone()
+        };
+        assert_eq!(lead(&mut app, &ed), 14.0);
+        ed.extras.line_spacing = 2.0;
+        assert_eq!(lead(&mut app, &ed), 24.0, "the panel's double spacing at 12 pt");
     }
 
     #[test]

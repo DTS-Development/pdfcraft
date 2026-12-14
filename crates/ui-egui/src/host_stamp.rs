@@ -2000,6 +2000,7 @@ mod flow_tests {
         let place = h.state().own_place().expect("a place");
         assert_eq!((place.region(), place.typing.as_deref()), ("page:3".to_string(), Some("new note")));
         assert_eq!(place.pos()["size"], 9.5, "added text's size goes with its box");
+        assert!(place.pos().get("lead").is_none(), "added text sends no row pitch: the default row height");
         let [x0, y0, x1, y1] = quad_box(&serde_json::json!(place.quads[0]));
         assert!(
             (x0 - 30.0).abs() < 0.5 && (x1 - 180.0).abs() < 0.5 && (y0 - 200.0).abs() < 0.5 && (y1 - 220.0).abs() < 0.5,
