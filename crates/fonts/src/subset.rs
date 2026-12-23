@@ -56,19 +56,26 @@ pub fn face_for(text: &str) -> Option<&'static CraftFont> {
     faces().iter().copied().find(|f| crate::embedding::covers(f.bytes, text))
 }
 
+/// Characters that show nothing and take no room (zero-width space and joiner, byte order mark,
+/// emoji variation selector). Text pasted from the web or a messenger carries them.
+fn invisible(c: char) -> bool {
+    matches!(c, '\u{200B}' | '\u{200D}' | '\u{FE0F}' | '\u{FEFF}')
+}
+
 /// Which of [`faces`] draws each character of one text: the first face with every character when
 /// there is one (one face, one baseline), else each character in the first face that has it.
 /// That is how Korean text with ℃ or ㎜, or Korean with kanji, is drawn: no one face has both.
 /// A character none of them has is drawn as `?`, as WinAnsi writes it, and the rest stays in the
-/// faces ([`Self::missing`] says which came first).
+/// faces ([`Self::missing`] says which came first). An [`invisible`] one they lack is left out.
 #[derive(Clone)]
 pub struct Faces {
     /// The faces used, in the order the text first needs them.
     used: Vec<&'static CraftFont>,
     /// Each character's face, an index into `used` (line breaks aside).
     of: BTreeMap<char, usize>,
-    /// What is drawn in place of a character no face has: `?`, or a space for a tab.
-    stand_in: BTreeMap<char, char>,
+    /// What is drawn in place of a character no face has: `?`, a space for a tab, or nothing for
+    /// an [`invisible`] one.
+    stand_in: BTreeMap<char, Option<char>>,
     /// The first character of the text drawn as `?`.
     missing: Option<char>,
 }
@@ -87,9 +94,11 @@ impl Faces {
             if in_a_face(c) {
                 worth |= !matches!(c, '\n' | '\r') && !crate::win_ansi_encodable(c);
             } else if c == '\t' {
-                stand_in.insert(c, ' ');
+                stand_in.insert(c, Some(' '));
+            } else if invisible(c) {
+                stand_in.insert(c, None);
             } else {
-                stand_in.insert(c, '?');
+                stand_in.insert(c, Some('?'));
                 missing = missing.or(Some(c));
             }
         }
@@ -97,7 +106,7 @@ impl Faces {
             return None;
         }
         // The faces are chosen for what is drawn, so `?` never moves the rest to another face.
-        let shown: String = text.chars().map(|c| stand_in.get(&c).copied().unwrap_or(c)).collect();
+        let shown: String = text.chars().filter_map(|c| stand_in.get(&c).copied().unwrap_or(Some(c))).collect();
         Some(Self { stand_in, missing, ..Self::covering(&shown)? })
     }
 
@@ -133,7 +142,7 @@ impl Faces {
         if self.stand_in.is_empty() {
             return Cow::Borrowed(s);
         }
-        Cow::Owned(s.chars().map(|c| self.stand_in.get(&c).copied().unwrap_or(c)).collect())
+        Cow::Owned(s.chars().filter_map(|c| self.stand_in.get(&c).copied().unwrap_or(Some(c))).collect())
     }
 
     /// The faces used, in the order the text first needs them (at least one, unless the text is
@@ -426,8 +435,12 @@ mod tests {
         assert_eq!(same("日本語 Latin ㈜", "日本語 Latin ?"), Some('㈜'));
         assert_eq!(same("온도 25℃ ㈜ 배관", "온도 25℃ ? 배관"), Some('㈜'));
         assert_eq!(same("한글\tABC", "한글 ABC"), None, "a tab is a space, as in WinAnsi");
+        assert_eq!(same("\u{FEFF}한\u{200B}글\u{200D} 25℃\u{FE0F}", "한글 25℃"), None, "nothing is drawn for an invisible character");
+        assert_eq!(same("한글\u{200B} ㈜", "한글 ?"), Some('㈜'));
+        assert_eq!(Faces::of("한글\u{200B}").unwrap().width("\u{200B}", 12.0), 0.0);
         assert_eq!(Faces::of("한글 ?").unwrap().missing(), None, "a typed `?` is not a missing character");
         // Nothing the standard fonts lack can be drawn: they draw it, as before.
         assert!(Faces::of("㈜").is_none() && Faces::of("㈜ Latin").is_none() && Faces::of("\tLatin").is_none());
+        assert!(Faces::of("Latin\u{200B}").is_none() && Faces::of("\u{FEFF}").is_none());
     }
 }

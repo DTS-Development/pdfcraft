@@ -1839,6 +1839,44 @@ fn a_character_no_bundled_face_has_leaves_the_rest_of_the_text_drawn() {
     assert!(matches!(&err, AnnotError::Undrawable(m) if m.contains("\"㈜\" (U+321C)")), "{err:?}");
 }
 
+/// An invisible character no bundled face has (a zero-width space pasted from the web) is not
+/// drawn, not measured and not reported; the comment keeps it. Without Korean the text is drawn in
+/// the standard font as before, with `?`.
+#[test]
+fn invisible_characters_among_korean_are_left_out_of_the_drawing() {
+    if pdfcraft_fonts::subset::face().is_none() {
+        return;
+    }
+    let dict = |text: &str, width: f64| {
+        let mut d = Dict::new();
+        d.set(b"Rect".to_vec(), Object::Array([10.0, 10.0, 10.0 + width, 110.0].iter().map(|v| Object::Real(*v)).collect()));
+        d.set(b"DA".to_vec(), PdfString::literal(b"0 g /Helv 12 Tf".to_vec()));
+        d.set(b"Subtype".to_vec(), Object::name("FreeText"));
+        d.set(b"Contents".to_vec(), PdfString::text(text));
+        d
+    };
+    let typed = "한글\u{200B} \u{FEFF}메모\u{200D} ABC\u{FE0F} 배관";
+    let shown = "한글 메모 ABC 배관";
+    for width in [300.0, 60.0, 30.0] {
+        let d = dict(typed, width);
+        let drawn = appearance::build(&d).unwrap();
+        assert_eq!(drawn, appearance::build(&dict(shown, width)).unwrap(), "at {width}");
+        assert_eq!(appearance::drawn_as_question_mark(&d, &drawn), None);
+        assert_eq!(appearance::undrawable_text(&d), None);
+    }
+    assert_eq!(appearance::widest_line(typed, 12.0), appearance::widest_line(shown, 12.0));
+
+    let (_, _, doc, t) = text_box_ap(typed);
+    let d = list(&doc, 0)[t].clone();
+    assert_eq!(text(&d, b"Contents"), typed, "the text as typed, after a save");
+    assert_eq!(pdfcraft_fonts::undrawn_mark(&d), None);
+
+    let latin = dict("ABC\u{200B}", 300.0);
+    let drawn = appearance::build(&latin).unwrap();
+    assert_eq!(drawn, appearance::build_with(&latin, false).unwrap());
+    assert_eq!(appearance::drawn_as_question_mark(&latin, &drawn), Some('\u{200B}'));
+}
+
 #[test]
 fn a_question_mark_drawn_for_text_the_font_could_have_drawn_is_still_marked() {
     if pdfcraft_fonts::subset::face().is_none() {
