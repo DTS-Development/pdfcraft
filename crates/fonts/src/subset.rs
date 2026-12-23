@@ -56,10 +56,21 @@ pub fn face_for(text: &str) -> Option<&'static CraftFont> {
     faces().iter().copied().find(|f| crate::embedding::covers(f.bytes, text))
 }
 
-/// Characters that show nothing and take no room (zero-width space and joiner, byte order mark,
-/// emoji variation selector). Text pasted from the web or a messenger carries them.
+/// Characters that show nothing and take no room: zero-width space, joiners and byte order mark,
+/// direction marks, variation selectors (those of kanji too: the plain form is drawn). Text pasted
+/// from the web or a messenger, or typed with a Japanese input method, carries them. Not here:
+/// the Hangul fillers (U+115F, U+1160, U+3164), which take room.
 fn invisible(c: char) -> bool {
-    matches!(c, '\u{200B}' | '\u{200D}' | '\u{FE0F}' | '\u{FEFF}')
+    matches!(
+        c,
+        '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
 }
 
 /// Which of [`faces`] draws each character of one text: the first face with every character when
@@ -436,6 +447,15 @@ mod tests {
         assert_eq!(same("온도 25℃ ㈜ 배관", "온도 25℃ ? 배관"), Some('㈜'));
         assert_eq!(same("한글\tABC", "한글 ABC"), None, "a tab is a space, as in WinAnsi");
         assert_eq!(same("\u{FEFF}한\u{200B}글\u{200D} 25℃\u{FE0F}", "한글 25℃"), None, "nothing is drawn for an invisible character");
+        for c in "\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202E}\u{2060}\u{2066}\u{2069}\u{FE00}\u{FE0E}\u{FE0F}\u{FEFF}\u{E0100}\u{E01EF}"
+            .chars()
+        {
+            assert_eq!(same(&format!("한글{c} 메모"), "한글 메모"), None, "{c:?}");
+            assert!(Faces::of(&c.to_string()).is_none() && Faces::of(&format!("Latin{c} é")).is_none(), "{c:?}: no Korean, as before");
+        }
+        assert_eq!(same("葛\u{E0100}城", "葛城"), None);
+        assert_eq!(same("한글\u{3164}", "한글?"), Some('\u{3164}'), "a filler takes room, so it is not left out");
+        assert_eq!(Faces::of("한\u{AD}글").unwrap().runs("한\u{AD}글"), [(0, "한\u{AD}글".to_string())], "the faces have a soft hyphen");
         assert_eq!(same("한글\u{200B} ㈜", "한글 ?"), Some('㈜'));
         assert_eq!(Faces::of("한글\u{200B}").unwrap().width("\u{200B}", 12.0), 0.0);
         assert_eq!(Faces::of("한글 ?").unwrap().missing(), None, "a typed `?` is not a missing character");

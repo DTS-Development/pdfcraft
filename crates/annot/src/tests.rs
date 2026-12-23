@@ -1855,7 +1855,7 @@ fn invisible_characters_among_korean_are_left_out_of_the_drawing() {
         d.set(b"Contents".to_vec(), PdfString::text(text));
         d
     };
-    let typed = "한글\u{200B} \u{FEFF}메모\u{200D} ABC\u{FE0F} 배관";
+    let typed = "한글\u{200B} \u{FEFF}메모\u{200D} ABC\u{FE0F} 배관\u{E0100}";
     let shown = "한글 메모 ABC 배관";
     for width in [300.0, 60.0, 30.0] {
         let d = dict(typed, width);
@@ -1871,10 +1871,12 @@ fn invisible_characters_among_korean_are_left_out_of_the_drawing() {
     assert_eq!(text(&d, b"Contents"), typed, "the text as typed, after a save");
     assert_eq!(pdfcraft_fonts::undrawn_mark(&d), None);
 
-    let latin = dict("ABC\u{200B}", 300.0);
-    let drawn = appearance::build(&latin).unwrap();
-    assert_eq!(drawn, appearance::build_with(&latin, false).unwrap());
-    assert_eq!(appearance::drawn_as_question_mark(&latin, &drawn), Some('\u{200B}'));
+    for (typed, first) in [("ABC\u{200B}", '\u{200B}'), ("caf\u{E9} \u{E0100}", '\u{E0100}'), ("\u{2060}\u{200E}", '\u{2060}')] {
+        let latin = dict(typed, 300.0);
+        let drawn = appearance::build(&latin).unwrap();
+        assert_eq!(drawn, appearance::build_with(&latin, false).unwrap());
+        assert_eq!(appearance::drawn_as_question_mark(&latin, &drawn), Some(first));
+    }
 }
 
 #[test]
