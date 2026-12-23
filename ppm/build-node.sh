@@ -7,6 +7,8 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 export CRAFT_FONTS_DIR="$root/ppm/fonts-ko"
+# 글꼴이나 일본어 글꼴이 빠지면 글자가 □·?로 나오는 산출물 대신 빌드가 멈춘다.
+export CRAFT_FONTS_REQUIRED=1
 export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.99.1}"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 out="${1:-$root/dist/pdf-node}"

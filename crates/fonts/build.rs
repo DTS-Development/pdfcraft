@@ -13,7 +13,14 @@ fn main() {
     let mut src = String::from("pub static CRAFT_FONTS: &[CraftFont] = &[\n");
     if let Some(dir) = std::env::var_os("CRAFT_FONTS_DIR").map(PathBuf::from) {
         match craft_fonts(&dir) {
-            Ok(entries) => src.push_str(&entries),
+            Ok(entries) => {
+                // A web build without the Japanese interface face shows Japanese as boxes.
+                let wasm = std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|a| a == "wasm32");
+                if wasm && std::env::var_os("CRAFT_FONTS_REQUIRED").is_some() && !entries.contains("\"BIZ UDPGothic\"") {
+                    println!("cargo::error=CRAFT_FONTS_DIR={}: no BIZ UDPGothic Regular in fonts/manifest.txt", dir.display());
+                }
+                src.push_str(&entries);
+            }
             Err(e) if std::env::var_os("CRAFT_FONTS_REQUIRED").is_some() => {
                 println!("cargo::error=CRAFT_FONTS_DIR={}: {e}", dir.display());
             }
