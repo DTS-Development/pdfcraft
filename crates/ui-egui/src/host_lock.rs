@@ -857,6 +857,32 @@ mod tests {
             let date = app.date_text(None);
             let labels = crate::sign_ui::appearance_labels(crate::i18n::document());
             let bytes = app.session.save_bytes(id).unwrap().as_ref().clone();
+            // A text box comment in Hangul, hanja and symbols: its place, its drawing and its fonts, without
+            // the id and times that differ each time.
+            let comment = pdfcraft_engine::NewAnnotation {
+                page: 0,
+                shape: pdfcraft_engine::Shape::TextBox { rect: [10.0, 10.0, 70.0, 90.0], font_size: 12.0 },
+                style: pdfcraft_engine::Style { color: [1.0, 0.0, 0.0], opacity: 1.0, width: 1.0, fill: None },
+                contents: "가나 漢字、25℃ ※ 「あ」 mixed".into(),
+                author: "A".into(),
+            };
+            assert!(app.apply_edit(pdfcraft_engine::Edit::AddAnnotation(comment)), "{:?}", app.toast);
+            let saved = pdfcraft_cos::Document::open(app.session.save_bytes(id).unwrap()).unwrap();
+            let (mut drawn, mut type0) = (Vec::new(), 0);
+            for n in saved.object_numbers() {
+                match saved.get(pdfcraft_cos::ObjRef::new(n, 0)).as_ref() {
+                    pdfcraft_cos::Object::Stream(s) => drawn.push(format!("{n} {:?} {:?}", s.dict, s.decoded().unwrap())),
+                    pdfcraft_cos::Object::Dict(d) if d.name(b"Type") == Some(b"Font") => {
+                        type0 += usize::from(d.name(b"Subtype") == Some(b"Type0"));
+                        drawn.push(format!("{n} {d:?}"));
+                    }
+                    pdfcraft_cos::Object::Dict(d) if d.name(b"Subtype") == Some(b"FreeText") => {
+                        drawn.push(format!("{n} {:?} {:?}", d.get(b"Rect"), d.get(b"AP")));
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(type0, 2, "a Korean and a Japanese font draw it");
             // What the host is told when an edit is refused.
             let mut told = Vec::new();
             let rotate = || pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 };
@@ -868,7 +894,7 @@ mod tests {
             app.open_bytes("b.pdf", None, pdf()).unwrap();
             told.push(app.apply_placing(rotate(), "x").unwrap_err());
             crate::i18n::set_document(None);
-            (date, labels, told, bytes)
+            (date, labels, told, bytes, drawn)
         };
         let ko = made("ko");
         assert_eq!(ko.2[1], "관리자가 이 기능을 꺼 두었습니다.");
@@ -877,6 +903,7 @@ mod tests {
             let other = made(tag);
             assert_eq!((&other.0, &other.1, &other.2), (&ko.0, &ko.1, &ko.2), "{tag}");
             assert!(other.3 == ko.3, "{tag}: the saved file differs");
+            assert!(other.4 == ko.4, "{tag}: the comment is drawn differently");
         }
     }
 

@@ -2974,6 +2974,8 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     let host_stamp = if tool == QuickTool::HostStamp { app.armed_stamp.clone() } else { None };
     let mut open_signature = false;
     let mut hover_text: Option<(Pos2, String)> = None;
+    // The hover text is a comment, shown in the document's fonts.
+    let mut hover_comment = false;
     let mut badge_hover: Option<(Pos2, String)> = None;
     // A dialog, save prompt or palette covers the page. Hover tips are drawn above those
     // windows, so a comment under the pointer would otherwise float over the dialog.
@@ -3795,6 +3797,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
                         && let Some(text) = annotation_hover_text(a)
                     {
                         hover_text = Some((p, text));
+                        hover_comment = true;
                     }
                 }
             }
@@ -4188,7 +4191,8 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
         egui::Area::new(egui::Id::new("canvas-hover")).order(egui::Order::Tooltip).fixed_pos(pos + vec2(14.0, 16.0)).show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_max_width(320.0);
-                ui.label(text);
+                let size = egui::TextStyle::Body.resolve(ui.style()).size;
+                ui.label(egui::RichText::new(text).font(if hover_comment { theme::document(size) } else { theme::regular(size) }));
             });
         });
     }

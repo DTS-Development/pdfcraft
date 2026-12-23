@@ -1373,7 +1373,9 @@ fn composer_field(ui: &mut egui::Ui, text: &mut String, hint: &str, fresh: bool)
     if fresh {
         ui.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
     }
-    ui.add(egui::TextEdit::multiline(text).hint_text(hint).desired_rows(3).desired_width(f32::INFINITY).id(id))
+    // It floats over the page, so what is typed shows in the document's fonts.
+    let font = theme::document(egui::TextStyle::Body.resolve(ui.style()).size);
+    ui.add(egui::TextEdit::multiline(text).font(font).hint_text(hint).desired_rows(3).desired_width(f32::INFINITY).id(id))
 }
 
 /// The floating composer card (new note, new text box, edit). Returns the edit to apply.
@@ -2090,6 +2092,7 @@ mod tests {
         };
         for forget in [false, true] {
             let ctx = egui::Context::default();
+            theme::install_fonts(&ctx);
             let mut before = String::new();
             pass(&ctx, &mut before, 0.0, true, vec![]);
             pass(&ctx, &mut before, 0.1, false, vec![]);

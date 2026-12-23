@@ -374,7 +374,7 @@ fn card(
                         }
                         ui.add(label);
                     } else {
-                        text_click |= widgets::wrapped_text(ui, body, theme::regular(13.0), t.text, !selected).clicked();
+                        text_click |= widgets::wrapped_text(ui, body, theme::document(13.0), t.text, !selected).clicked();
                     }
                 }
                 if let Some((icon, label, c)) = status.and_then(status_badge) {
@@ -427,7 +427,7 @@ fn card(
                             edit_box(ui, t, view, rkey, &mut edit);
                         } else {
                             text_click |=
-                                widgets::wrapped_text(ui, r.contents.as_deref().unwrap_or(""), theme::regular(12.5), t.text, false).clicked();
+                                widgets::wrapped_text(ui, r.contents.as_deref().unwrap_or(""), theme::document(12.5), t.text, false).clicked();
                         }
                     });
                 });
@@ -552,7 +552,9 @@ fn card(
 /// to `edit`, Cancel (or Escape) drops it.
 fn edit_box(ui: &mut egui::Ui, t: &Tokens, view: &mut DocView, key: (usize, usize), edit: &mut Option<Edit>) {
     let Some((_, _, text)) = view.comments.editing.as_mut() else { return };
-    let r = ui.add(crate::widgets::block(text).desired_rows(2).desired_width(f32::INFINITY).id_salt(("comment-edit", key)));
+    // The comment's own text, so in the document's fonts; the boxes for new ones are the interface's.
+    let font = theme::document(egui::TextStyle::Body.resolve(ui.style()).size);
+    let r = ui.add(crate::widgets::block(text).font(font).desired_rows(2).desired_width(f32::INFINITY).id_salt(("comment-edit", key)));
     if !r.has_focus() && !ui.memory(|m| m.focused().is_some()) {
         r.request_focus();
     }
