@@ -967,14 +967,18 @@ mod tests {
 
         /// Opened with `sync`, joined at revision `rev` with ids from `from`.
         fn joined(bytes: Vec<u8>, own: Ownership, rev: u64, from: u64) -> Self {
-            let mut p = Page::new();
+            Page::new().join(bytes, own, rev, from)
+        }
+
+        fn join(mut self, bytes: Vec<u8>, own: Ownership, rev: u64, from: u64) -> Self {
+            let p = &mut self;
             p.open(bytes, own, true);
             p.send(json!({ "type": "pdfcraft:collab-sync-state", "rev": rev, "reset": false, "floor": rev }));
             let lease = p.took("collab-id-lease");
             assert_eq!(lease.len(), 1, "one lease request");
             assert_eq!(lease[0].0["n"], LEASE);
             p.send(json!({ "type": "pdfcraft:collab-ids", "from": from, "count": LEASE }));
-            p
+            self
         }
     }
 
@@ -983,6 +987,67 @@ mod tests {
         for (i, p) in pages.iter_mut().enumerate() {
             let own = i == from;
             p.send(json!({ "type": "pdfcraft:collab-apply", "changes": [{ "rev": rev, "baseRev": changed["baseRev"], "own": own, "seq": changed["seq"], "data": changed["data"] }], "floor": 0 }));
+        }
+    }
+
+    /// Every reason a hold gives is known to `hold_for_host`: one missing there would reach the host in the
+    /// interface language.
+    #[test]
+    fn every_hold_reason_can_be_told_to_the_host() {
+        let source = include_str!("host_sync.rs");
+        let mut found: Vec<&str> = Vec::new();
+        for name in ["fn sync_ids(", "fn sync_set_hold("] {
+            let body = source.split_once(name).unwrap().1.split_once("\n    }\n").unwrap().0;
+            found.extend(body.split("tl!(\"").skip(1).map(|s| s.split_once("\")").unwrap().0));
+        }
+        found.sort_unstable();
+        let mut known = crate::i18n::SYNC_HOLDS.to_vec();
+        known.sort_unstable();
+        assert_eq!(found, known);
+    }
+
+    /// The same edit sends the same change to the others in Korean, English and Japanese.
+    #[test]
+    fn changes_do_not_follow_the_interface_language() {
+        let sent = |tag: &str| {
+            let mut p = Page::new();
+            p.h.state_mut().host_lock = true;
+            p.h.state_mut().set_host_language(Some(tag));
+            let mut p = p.join(pdf(1), Ownership::default(), 0, 1000);
+            assert_eq!(crate::i18n::current().code(), tag);
+            let style = pdfcraft_engine::AddedText { rect: [10.0, 40.0, 11.0, 54.0], ..crate::content_ui::default_style() };
+            let draft =
+                crate::content_ui::TextDraft { page: 0, index: None, rect: style.rect, text: "“quoted” – … €".into(), style, focus: true };
+            p.h.state_mut().views[0].content.draft = Some(draft);
+            p.h.run_steps(3);
+            let edit = p.h.state_mut().views[0].content.finish_draft(&[]).expect("the box is written");
+            assert!(p.edit(edit), "{:?}", p.h.state().toast);
+            let text = p.took("collab-changed");
+            serve(&mut [&mut p], 0, &text[0].0, 1);
+            // A text box comment with Hangul, hanja and symbols.
+            assert!(p.edit(Edit::AddAnnotation(pdfcraft_engine::NewAnnotation {
+                page: 0,
+                shape: pdfcraft_engine::Shape::TextBox { rect: [10.0, 10.0, 90.0, 90.0], font_size: 12.0 },
+                style: pdfcraft_engine::Style { color: [1.0, 0.0, 0.0], opacity: 1.0, width: 1.0, fill: None },
+                contents: "가나 漢字、℃ ※ 「あ」".into(),
+                author: "A".into(),
+            })));
+            let comment = p.took("collab-changed");
+            crate::i18n::set_document(None);
+            assert_eq!((text.len(), comment.len()), (1, 1));
+            // Without the comment's id and times, which differ each time.
+            let mut comment = comment[0].0.to_string();
+            let id = comment.split_once("\"annot:").and_then(|(_, s)| s.split_once('"')).unwrap().0.to_owned();
+            comment = comment.replace(&id, "ID");
+            while let Some(at) = comment.find("\"D:") {
+                comment.replace_range(at..at + "\"D:20261223023949Z\"".len(), "TIME");
+            }
+            assert!(comment.contains("漢字"), "{comment}");
+            (text, comment)
+        };
+        let ko = sent("ko");
+        for tag in ["en", "ja"] {
+            assert!(sent(tag) == ko, "{tag}: the change differs");
         }
     }
 

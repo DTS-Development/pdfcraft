@@ -2740,3 +2740,6 @@ compare viewer	Couldn't build the overlay.	비교하지 못했습니다.
 	Loading the document	문서를 불러오는 중입니다
 	Open this in PPM	PPM에서 열어 주세요
 	The administrator has turned this off.	관리자가 이 기능을 꺼 두었습니다.
+	Couldn't open {name}: {reason}	{name}을(를) 열지 못했습니다: {reason}
+	Couldn't open {name}: the background worker stopped	{name}을(를) 열지 못했습니다: 백그라운드 작업이 중지되었습니다
+	The image is marked for redaction. Apply it with Redact a PDF	이미지를 교정 대상으로 표시했습니다. 'PDF 교정'에서 적용하세요.

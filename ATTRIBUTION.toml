@@ -184,7 +184,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "LICENSE-MIT"
 kind = "translation"
 usage = "Japanese UI strings, compiled in by crates/ui-egui/src/i18n/mod.rs"
-sha256 = "1848c65910b77a915a753076dcecca3655e8816803821cc50146d2cde7569d82"
+sha256 = "f5db5f8a544f8885ae66257898baa59154c5739d6a369fd4f521b5d62e93c076"
 
 [[asset]]
 path = "crates/ui-egui/src/i18n/uk.tsv"
@@ -3386,7 +3386,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "LICENSE-MIT"
 kind = "translation"
 usage = "Korean UI strings, compiled in by crates/ui-egui/src/i18n/mod.rs"
-sha256 = "d0495f8fae3c78142f11302ee2818d720145da75a8871ade81934e55d842b634"
+sha256 = "15d384cbed21224c5c07385f2b501d5ed48b4c99f59b14c58c323fd8e6df4d83"
 
 [[asset]]
 path = "ppm/fonts-ko/fonts/nanum-gothic/NanumGothic-Regular.ttf"

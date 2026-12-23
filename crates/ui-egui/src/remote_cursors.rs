@@ -476,7 +476,7 @@ pub fn paint_bubbles(p: &Painter, bubbles: &[Bubble]) {
         };
         // The face the paragraph editor draws in (regular), not the interface's medium; its rows as far
         // apart as the sender's editor sets them, when sent.
-        let mut job = egui::text::LayoutJob::simple(b.text.clone(), egui::FontId::proportional(b.font), Color32::BLACK, wrap);
+        let mut job = egui::text::LayoutJob::simple(b.text.clone(), crate::theme::document(b.font), Color32::BLACK, wrap);
         job.sections[0].format.line_height = b.line;
         let mut galley = p.layout_job(job);
         if let Some(line) = b.line {

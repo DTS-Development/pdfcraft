@@ -1214,7 +1214,7 @@ pub(crate) fn install_source_fonts(ctx: &egui::Context, doc: &pdfcraft_engine::D
                 })
                 .filter_map(|p| families.get(&p.resource).cloned()),
         );
-        if let Some(fallback) = definitions.families.get(&FontFamily::Proportional) {
+        if let Some(fallback) = definitions.families.get(&crate::theme::document_family(&FontFamily::Proportional)) {
             stack.extend(fallback.iter().cloned());
         }
         definitions.families.insert(FontFamily::Name(name.clone().into()), stack);

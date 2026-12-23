@@ -63,10 +63,10 @@ fn find_after_delete(annotations: &[pdfcraft_render::Annotation], parent: &pdfcr
 impl PdfCraftApp {
     /// Apply an edit to the active document. Returns `true` on success; failures are shown.
     pub fn apply_edit(&mut self, edit: Edit) -> bool {
+        self.refusal_for_host = None;
         let Some((i, id)) = self.active_ids() else { return false };
         // Host lock: a page or content edit works only through a command that is on, wherever on
         // screen it was started (the page grid's buttons, drags and keys included).
-        self.refusal_for_host = None;
         if self.host_lock && !self.host_edit_allowed(&edit) {
             self.refusal_for_host = Some(crate::i18n::in_document_language(|| crate::host_lock::host_off_text().to_string()));
             self.notify_host_off();

@@ -374,7 +374,7 @@ pub fn field_text_size(painter: &egui::Painter, f: &FormField, w: &FormWidget, t
         // Comb cells hold one character each, so only the height limits them.
         let comb = f.has(field_flags::COMB) && f.max_len.is_some_and(|m| m > 0);
         let fit = if comb { "" } else { text };
-        let font = |size: f64| egui::FontId::proportional(size as f32);
+        let font = |size: f64| crate::theme::document(size as f32);
         let line_width = |size: f64| f64::from(painter.layout_no_wrap(fit.to_string(), font(size), Color32::BLACK).size().x);
         // Wrapped as the editor and the page preview wrap it.
         let wrap = width.max(1.0) as f32;
@@ -404,7 +404,7 @@ fn paint_unbaked_widget(painter: &egui::Painter, xf: &PageXform, f: &FormField, 
                 // Multiline fields wrap at the box, as their page appearance does.
                 // At the width the size was fitted to: the box less 3 pt each side, scaled.
                 let wrap = if f.has(field_flags::MULTILINE) { (r.width() - 6.0 * zoom).max(1.0) } else { f32::INFINITY };
-                let galley = p.layout(display_text, egui::FontId::proportional(font_size), Color32::BLACK, wrap);
+                let galley = p.layout(display_text, crate::theme::document(font_size), Color32::BLACK, wrap);
                 p.galley(align.anchor_size(pos, galley.size()).min, galley, Color32::BLACK);
             }
         }
@@ -434,7 +434,7 @@ fn paint_unbaked_widget(painter: &egui::Painter, xf: &PageXform, f: &FormField, 
                     egui::pos2(r.min.x + 3.0, y + font_size * 0.15),
                     egui::Align2::LEFT_TOP,
                     display,
-                    egui::FontId::proportional(font_size),
+                    crate::theme::document(font_size),
                     Color32::BLACK,
                 );
                 y += row_h;
@@ -497,7 +497,7 @@ pub(crate) fn overlay(ctx: &egui::Context, view: &mut DocView, info: &DocInfo, f
                     // Wraps (inside the 3 px side margins) at the width the size was fitted to:
                     // the box less 3 pt each side, scaled.
                     .desired_width((rect.width() - 6.0 * zoom + 6.0).max(1.0))
-                    .font(egui::FontId::proportional(font))
+                    .font(crate::theme::document(font))
                     .background_color(FIELD_FILL)
                     .text_color(Color32::BLACK)
                     .margin(egui::Margin::symmetric(3, 1))

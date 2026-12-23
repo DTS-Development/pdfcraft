@@ -86,6 +86,12 @@ fn main() {
                         // `?lang=ko|en|ja`: the interface language of a host build, Korean when it is missing or
                         // another one. It is not saved, and what is written into documents does not follow it.
                         app.set_host_language(query_param("lang").as_deref());
+                        // Screen readers and the browser's translation read the page's language from here.
+                        if let Some(root) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.document_element())
+                            && let Err(e) = root.set_attribute("lang", app.ui_language().code())
+                        {
+                            eframe::web_sys::console::warn_1(&e);
+                        }
                         // A host-driven frame starts clean: the previous frame's open side panel
                         // (compare, ...) and egui memory in localStorage are neither read nor saved (#26).
                         app.start_fresh_for_host(&cc.egui_ctx);

@@ -450,7 +450,7 @@ impl PdfCraftApp {
             location: some(&d.location),
             certify: d.certify,
             appearance: d.appearance.clone(),
-            // The labels the preview shows: in the interface language, or all in English.
+            // The labels the preview shows: in the document language, or all in English.
             appearance_labels: appearance_labels(crate::i18n::document()).0,
             graphic,
             ..SignOptions::default()

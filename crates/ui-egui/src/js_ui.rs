@@ -562,8 +562,13 @@ fn date_format(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) {
     }
     ui.horizontal(|ui| {
         let label = ui.label(tl!("Language"));
-        let interface = crate::i18n::document().name();
-        let follow = crate::i18n::fmt(tl!("Same as interface ({language})"), &[("language", interface)]);
+        let document = crate::i18n::document();
+        // In a host build dates keep the document language whatever the interface's.
+        let follow = if document.code() == crate::i18n::current().code() {
+            crate::i18n::fmt(tl!("Same as interface ({language})"), &[("language", document.name())])
+        } else {
+            document.name().to_string()
+        };
         let current = app.session.date_language().map(str::to_string);
         let selected = DATE_LANGUAGES.iter().find(|l| current.as_deref() == Some(l.code)).map_or(follow.clone(), |l| l.name.to_string());
         egui::ComboBox::from_id_salt("date-language")

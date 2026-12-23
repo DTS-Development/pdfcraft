@@ -271,7 +271,6 @@ pub const SYSTEM_TAMIL_FALLBACK: &str = "system-tamil-fallback";
 ///
 /// `PDFCRAFT_SYSTEM_FONTS=0` leaves them out.
 pub fn installed_font_definitions(cjk: CjkPreference) -> FontDefinitions {
-    #[cfg_attr(target_arch = "wasm32", expect(unused_mut))]
     let mut fonts = font_definitions_for(cjk == CjkPreference::SimplifiedChinese);
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -454,6 +453,10 @@ fn font_definitions_for_platform(prefer_hans: bool, platform: FontPolicyPlatform
 
 pub fn regular(size: f32) -> FontId {
     FontId::proportional(size)
+}
+/// [`regular`] for text that is in the document ([`document_family`]).
+pub fn document(size: f32) -> FontId {
+    FontId::new(size, document_family(&FontFamily::Proportional))
 }
 pub fn medium(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("medium".into()))

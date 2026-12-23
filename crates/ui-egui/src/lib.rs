@@ -2593,7 +2593,7 @@ impl PdfCraftApp {
     }
 
     /// The language the interface is drawn in: the host's, else the user's preference.
-    pub(crate) fn ui_language(&self) -> i18n::Lang {
+    pub fn ui_language(&self) -> i18n::Lang {
         self.host_lang.unwrap_or_else(|| i18n::Lang::from_pref(&self.language))
     }
 

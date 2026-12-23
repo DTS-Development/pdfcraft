@@ -556,7 +556,7 @@
 	Color Images	カラー画像
 	Grayscale Images	グレースケール画像
 	Bicubic downsampling to	バイキュービック法でダウンサンプル:
-	for images above	対象画像の解像度:
+	for images above	次の解像度を超える画像:
 	Compression	圧縮
 	ZIP	ZIP
 	Retain existing	既存の設定を保持
@@ -1263,7 +1263,7 @@
 	Optional	任意
 	Planned · {m}	予定 · {m}
 	Planned for milestone {m} — open to see what it will include	マイルストーン {m} で対応予定 — 開くと予定内容を確認できます
-	Coming in milestone {m}. Items marked Ready work today.	マイルストーン {m} で対応予定です。「利用可能」の項目は現在使用できます。
+	Coming in milestone {m}. Items marked Ready work today.	マイルストーン {m} で対応予定です。「使用可能」の項目は現在使用できます。
 	1 mark	マーク 1 件
 	{n} marks	マーク {n} 件
 	Dynamic	動的
@@ -2387,7 +2387,7 @@ animation effects	Off	オフ
 # Historical snapshot notice bar (View signed version / View revision).
 	You are viewing the signed version of “{from}” (revision {rev}). It is a snapshot: changes here won't affect the original.	「{from}」の署名済みバージョン（リビジョン {rev}）を表示しています。これはスナップショットであり、ここでの変更は元の文書に影響しません。
 	You are viewing revision {rev} of “{from}”. It is a snapshot: changes here won't affect the original.	「{from}」のリビジョン {rev} を表示しています。これはスナップショットであり、ここでの変更は元の文書に影響しません。
-	Turn upside down (180°)	上下反転 (180°)
+	Turn upside down (180°)	180° 回転
 	4 x 6 in label (101.6 x 152.4 mm)	4 × 6 インチ ラベル (101.6 × 152.4 mm)
 	Cuts each page to its printed area, turns it upright and fits it to the sheet without stretching. One label per sheet.	各ページを印刷領域で切り抜き、正しい向きに回転して、伸縮させずに用紙に合わせます。1 枚に 1 ラベル。
 	Find untagged content	タグなしのコンテンツを検索
@@ -2444,15 +2444,15 @@ animation effects	Off	オフ
 	the whole document is being changed for everyone	全員の文書全体を変更しています
 	wait until the others have your last changes	最後の変更が他の人に届くまでお待ちください
 	Someone else changed the whole document first: your change to the whole document was cancelled.	他の人が先に文書全体を変更したため、文書全体への変更は取り消されました。
-	Some older undo steps were removed while editing together.	同時編集中のため、古い元に戻す履歴の一部を削除しました。
-	Not undone: someone else has already changed that edit.	元に戻していません: ほかの人がその編集をすでに変更しています。
+	Some older undo steps were removed while editing together.	同時編集中のため、古い取り消し履歴の一部を削除しました。
+	Not undone: someone else has already changed that edit.	取り消していません: ほかの人がその編集をすでに変更しています。
 	Not redone: someone else has already changed that edit.	やり直していません: ほかの人がその編集をすでに変更しています。
 	The change to the whole document was not taken: {why}.	文書全体の変更は反映されませんでした: {why}。
 	Some of your changes the server had not confirmed could not be kept.	サーバーが確認していない変更の一部を保持できませんでした。
 	Simultaneous editing is catching up with the server.	同時編集をサーバーと再同期しています。
 	Simultaneous editing stopped: {why}. Reopen the document.	同時編集が停止しました: {why}。文書を開き直してください。
 	Changing the whole document for everyone…	全員の文書全体を変更しています…
-	Can't undo or redo this right now: {why}	今は元に戻すこともやり直すこともできません: {why}
+	Can't undo or redo this right now: {why}	今は取り消しもやり直しもできません: {why}
 	typing	入力中
 	Paste	貼り付け
 	Select all	すべて選択
@@ -2652,7 +2652,7 @@ theme	Appearance	外観
 	Zoom out (⌘−)	縮小（⌘−）
 	alternate text hides an annotation inside it	代替テキストが内部の注釈を隠しています
 	alternate text on an element with no page content	ページ内容のない要素に代替テキストがあります
-	comments	コメント
+	comments	注釈
 	document security store	文書のセキュリティストア
 	document structure	文書の構造
 	form fill	フォームの入力
@@ -2728,16 +2728,16 @@ certificate	SHA-256 digest	SHA-256 ダイジェスト
 	Certificate authority	認証局
 	End entity	エンドエンティティ
 @plural	{n} file|{n} files	{n} 個のファイル
-@plural	{n} comment|{n} comments	{n} 件のコメント
+@plural	{n} comment|{n} comments	{n} 件の注釈
 @plural	{n} result|{n} results	{n} 件の結果
 	The password must have at least 8 characters.	パスワードは 8 文字以上にしてください。
 	{n} annotations can't be saved to the server (too large or not supported)	{n} 件の注釈をサーバーに保存できません（大きすぎるか、対応していない形式です）
-	this comment belongs to someone else	ほかの人のコメントです
-	the comment has replies from someone else	ほかの人の返信が付いているコメントです
-	this page has comments from someone else	このページにはほかの人のコメントがあります
+	this comment belongs to someone else	ほかの人の注釈です
+	the comment has replies from someone else	ほかの人の返信が付いている注釈です
+	this page has comments from someone else	このページにはほかの人の注釈があります
 	this page has a signature	このページには署名があります
 	the document is read-only	文書は読み取り専用です
-	this change isn't available here: only comments can be made in this view	この画面ではこの変更はできません。追加できるのはコメントだけです
+	this change isn't available here: only comments can be made in this view	この画面ではこの変更はできません。追加できるのは注釈だけです
 	a reply can't be replied to	返信に返信することはできません
 compare viewer	Change list	変更の一覧
 compare viewer	{n} differences	{n} 件の相違
@@ -2768,3 +2768,6 @@ compare viewer	Couldn't build the overlay.	重ね合わせを作成できませ�
 	Loading the document	文書を読み込んでいます
 	Open this in PPM	PPM で開いてください
 	The administrator has turned this off.	管理者がこの機能をオフにしています。
+	Couldn't open {name}: {reason}	{name} を開けませんでした: {reason}
+	Couldn't open {name}: the background worker stopped	{name} を開けませんでした: バックグラウンド処理が停止しました
+	The image is marked for redaction. Apply it with Redact a PDF	画像に墨消しマークを付けました。「PDF を墨消し」で適用してください。

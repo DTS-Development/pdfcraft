@@ -554,7 +554,7 @@ pub fn refusal(message: &str) -> String {
 }
 
 /// Why simultaneous editing holds edits back (`host_sync`). The session keeps the reason as it is shown.
-const SYNC_HOLDS: [&str; 8] = [
+pub(crate) const SYNC_HOLDS: [&str; 8] = [
     "the document has no more ids to give out",
     "you have used up your share of ids in this document",
     "this page is view-only",
@@ -1005,6 +1005,29 @@ mod tests {
         scan_ui_literals(false)
     }
 
+    /// The English text given straight to `notify_tr("…")` and `notify_fmt("…", …)`, which look it up themselves.
+    fn notification_literals() -> std::collections::BTreeSet<String> {
+        let mut literals = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")).expect("UI source directory") {
+            let path = entry.expect("UI source entry").path();
+            if path.extension().is_none_or(|ext| ext != "rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(path).expect("UI source file").replace("\r\n", "\n");
+            let source = source.split("#[cfg(test)]\nmod ").next().unwrap_or_default();
+            for call in ["notify_tr(", "notify_fmt("] {
+                for after in source.split(call).skip(1) {
+                    if let Some(text) = after.trim_start().strip_prefix('"') {
+                        let mut json = serde_json::Deserializer::from_str(&after[after.len() - text.len() - 1..]).into_iter::<String>();
+                        literals.insert(json.next().expect("a literal").expect("UI literal escapes"));
+                    }
+                }
+            }
+        }
+        assert!(literals.len() > 100, "source scan found only {} notifications", literals.len());
+        literals
+    }
+
     // Lithuanian also checks direct lookup calls and multiline literal arguments.
     fn scan_ui_literals(expanded: bool) -> std::collections::BTreeSet<String> {
         let mut stack = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
@@ -1102,7 +1125,8 @@ mod tests {
     fn japanese_covers_ui_literals() {
         let literals = ui_literals();
         assert!(literals.len() > 900, "source scan found only {} literals", literals.len());
-        let missing: Vec<_> = literals.iter().filter(|label| !has(JA(), label)).collect();
+        let notes = notification_literals();
+        let missing: Vec<_> = literals.iter().chain(&notes).filter(|label| !has(JA(), label)).collect();
         assert!(missing.is_empty(), "untranslated Japanese UI literals: {missing:#?}");
     }
 
@@ -1129,7 +1153,8 @@ mod tests {
     fn korean_covers_ui_literals() {
         let ko = Lang::from_code("ko").expect("ko registered");
         let literals = ui_literals();
-        let missing: Vec<_> = literals.iter().filter(|label| !has(ko, label)).collect();
+        let notes = notification_literals();
+        let missing: Vec<_> = literals.iter().chain(&notes).filter(|label| !has(ko, label)).collect();
         assert!(missing.is_empty(), "untranslated Korean UI literals: {missing:#?}");
     }
 
@@ -2493,8 +2518,15 @@ mod tests {
         );
     }
 
-    /// Said only in the PPM host build, which shows Korean, English or Japanese.
-    const HOST_ONLY: [&str; 3] = [crate::home::HOST_LOADING, crate::host_lock::OPEN_IN_PPM, crate::host_lock::HOST_OFF];
+    /// Translated only into the languages the PPM host build shows: Korean and Japanese.
+    const HOST_ONLY: [&str; 6] = [
+        crate::home::HOST_LOADING,
+        crate::host_lock::OPEN_IN_PPM,
+        crate::host_lock::HOST_OFF,
+        "Couldn't open {name}: {reason}",
+        "Couldn't open {name}: the background worker stopped",
+        "The image is marked for redaction. Apply it with Redact a PDF",
+    ];
 
     #[test]
     fn lithuanian_covers_bundled_catalog_keys_including_dynamic_dialog_labels() {
