@@ -1799,6 +1799,28 @@ fn a_value_its_font_cannot_draw_is_reported_by_the_edit_that_drew_it() {
     assert!(pdfcraft_forms::need_appearances(&saved));
 }
 
+/// A comment with one character no bundled face has is reported with that character, not with the
+/// first Korean one (which is drawn), until the character is gone.
+#[test]
+fn a_comment_with_a_character_no_font_has_is_reported_with_that_character() {
+    if pdfcraft_fonts::subset::face().is_none() {
+        return;
+    }
+    let (mut s, id) = session_with(1);
+    let shape = Shape::TextBox { rect: [10.0, 200.0, 150.0, 240.0], font_size: 11.0 };
+    s.apply(
+        id,
+        Edit::AddAnnotation(NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: "한글 ㈜ ABC".into(), author: "Ada".into() }),
+    )
+    .unwrap();
+    let n = &s.get(id).unwrap().edit_notices;
+    assert_eq!(n.iter().map(|n| (n.page, n.ch)).collect::<Vec<_>>(), [(0, '㈜')]);
+    let err = s.apply(id, Edit::Flatten { comments: true, fields: false }).unwrap_err().to_string();
+    assert!(err.contains("\"㈜\" (U+321C)") && err.contains("nothing was flattened"), "{err}");
+    s.apply(id, Edit::SetAnnotationContents { page: 0, index: 0, text: "한글 ABC".into() }).unwrap();
+    assert!(s.get(id).unwrap().edit_notices.is_empty());
+}
+
 #[test]
 fn filling_a_form_shows_saves_and_undoes() {
     let mut s = Session::new().with_clock(|| 1_700_000_000);

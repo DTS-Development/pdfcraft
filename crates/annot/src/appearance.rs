@@ -18,8 +18,8 @@ use pdfcraft_fonts::subset::{Faces, SubsetFont};
 use pdfcraft_fonts::{first_undrawable, literal, win_ansi};
 
 /// The bundled faces that draw `text`, when it has characters WinAnsi can't encode and the faces
-/// have a glyph for every one of them. Line breaking, box sizing and drawing all use this one
-/// decision, so what is measured is what is drawn.
+/// have a glyph for one of them (a character they lack is a `?` among the rest). Line breaking,
+/// box sizing and drawing all use this one decision, so what is measured is what is drawn.
 fn unicode_faces(text: &str) -> Option<Faces> {
     first_undrawable(text)?;
     Faces::of(text)
@@ -57,7 +57,7 @@ fn show_runs(faces: &Faces, fonts: &[SubsetFont], line: &str, size: f64, font: &
             out.extend(format!("/{} {} Tf ", font_name(i), n(size)).bytes());
             *font = i;
         }
-        out.extend(fonts[i].show(run));
+        out.extend(fonts[i].show(&run));
     }
     out
 }
@@ -366,9 +366,9 @@ fn text_turn(d: &Dict) -> i64 {
 /// it can be drawn.
 pub fn undrawable_text(d: &Dict) -> Option<(&'static str, char)> {
     let (what, text, c, eligible) = unencodable(d)?;
-    // Bundled faces with a glyph for every character draw it (see `build`).
-    if eligible && unicode_faces(&text).is_some() {
-        return None;
+    // The bundled faces draw what they have a glyph for (see `build`).
+    if eligible && let Some(faces) = unicode_faces(&text) {
+        return faces.missing().map(|c| (what, c));
     }
     Some((what, c))
 }
@@ -376,7 +376,7 @@ pub fn undrawable_text(d: &Dict) -> Option<(&'static str, char)> {
 /// What `stream`, just built from `d`, actually drew as `?`: [`undrawable_text`], except that
 /// text the bundled face was meant to draw but did not (its subset could not be cut) counts too.
 pub fn drawn_as_question_mark(d: &Dict, stream: &Stream) -> Option<char> {
-    let (_, _, c, eligible) = unencodable(d)?;
+    let (_, text, c, eligible) = unencodable(d)?;
     let unicode = stream
         .dict
         .get(b"Resources")
@@ -389,7 +389,11 @@ pub fn drawn_as_question_mark(d: &Dict, stream: &Stream) -> Option<char> {
             Object::Ref(_) => true,
             f => f.as_dict().is_some_and(|f| f.name(b"Subtype") == Some(b"Type0")),
         });
-    (!(eligible && unicode)).then_some(c)
+    if eligible && unicode {
+        // The bundled faces drew it, with `?` for what they lack.
+        return unicode_faces(&text).and_then(|faces| faces.missing());
+    }
+    Some(c)
 }
 
 /// [`undrawable_text`] before the bundled face is considered: what, the whole text, the first

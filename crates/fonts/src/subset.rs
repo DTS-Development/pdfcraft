@@ -7,6 +7,7 @@
 //! builder has no document, so the caller moves them into indirect objects when it stores the
 //! appearance (`pdfcraft_annot`'s `apply_appearance`).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
@@ -58,21 +59,53 @@ pub fn face_for(text: &str) -> Option<&'static CraftFont> {
 /// Which of [`faces`] draws each character of one text: the first face with every character when
 /// there is one (one face, one baseline), else each character in the first face that has it.
 /// That is how Korean text with ℃ or ㎜, or Korean with kanji, is drawn: no one face has both.
+/// A character none of them has is drawn as `?`, as WinAnsi writes it, and the rest stays in the
+/// faces ([`Self::missing`] says which came first).
 #[derive(Clone)]
 pub struct Faces {
     /// The faces used, in the order the text first needs them.
     used: Vec<&'static CraftFont>,
     /// Each character's face, an index into `used` (line breaks aside).
     of: BTreeMap<char, usize>,
+    /// What is drawn in place of a character no face has: `?`, or a space for a tab.
+    stand_in: BTreeMap<char, char>,
+    /// The first character of the text drawn as `?`.
+    missing: Option<char>,
 }
 
 impl Faces {
-    /// The faces for `text`, or `None` when one of its characters (line breaks aside) is in none
-    /// of [`faces`].
+    /// The faces for `text`, or `None` when they add nothing to the standard fonts: some of its
+    /// characters are in none of [`faces`], and so is every one WinAnsi can't encode.
     pub fn of(text: &str) -> Option<Self> {
+        if let Some(all) = Self::covering(text) {
+            return Some(all);
+        }
+        let in_a_face = |c: char| faces().iter().any(|f| crate::embedding::covers(f.bytes, c.encode_utf8(&mut [0; 4])));
+        let mut stand_in = BTreeMap::new();
+        let (mut missing, mut worth) = (None, false);
+        for c in text.chars() {
+            if in_a_face(c) {
+                worth |= !matches!(c, '\n' | '\r') && !crate::win_ansi_encodable(c);
+            } else if c == '\t' {
+                stand_in.insert(c, ' ');
+            } else {
+                stand_in.insert(c, '?');
+                missing = missing.or(Some(c));
+            }
+        }
+        if !worth {
+            return None;
+        }
+        // The faces are chosen for what is drawn, so `?` never moves the rest to another face.
+        let shown: String = text.chars().map(|c| stand_in.get(&c).copied().unwrap_or(c)).collect();
+        Some(Self { stand_in, missing, ..Self::covering(&shown)? })
+    }
+
+    /// The faces for `text` when they have every one of its characters (line breaks aside).
+    fn covering(text: &str) -> Option<Self> {
         let chars = || text.chars().filter(|c| !matches!(c, '\n' | '\r'));
         if let Some(face) = face_for(text) {
-            return Some(Self { used: vec![face], of: chars().map(|c| (c, 0)).collect() });
+            return Some(Self { used: vec![face], of: chars().map(|c| (c, 0)).collect(), stand_in: BTreeMap::new(), missing: None });
         }
         let mut used: Vec<&'static CraftFont> = Vec::new();
         let mut of = BTreeMap::new();
@@ -87,7 +120,20 @@ impl Faces {
             });
             of.insert(c, i);
         }
-        Some(Self { used, of })
+        Some(Self { used, of, stand_in: BTreeMap::new(), missing: None })
+    }
+
+    /// The first character of the text that no face has, which is drawn as `?`.
+    pub fn missing(&self) -> Option<char> {
+        self.missing
+    }
+
+    /// `s` as it is drawn: [`Self::stand_in`] in place of the characters no face has.
+    fn shown<'a>(&self, s: &'a str) -> Cow<'a, str> {
+        if self.stand_in.is_empty() {
+            return Cow::Borrowed(s);
+        }
+        Cow::Owned(s.chars().map(|c| self.stand_in.get(&c).copied().unwrap_or(c)).collect())
     }
 
     /// The faces used, in the order the text first needs them (at least one, unless the text is
@@ -96,16 +142,18 @@ impl Faces {
         &self.used
     }
 
-    /// `s` (a line of the text) cut where the face changes: each run with its index into
-    /// [`Self::used`]. A character not in the text stays in the run it falls in.
-    pub fn runs<'a>(&self, s: &'a str) -> Vec<(usize, &'a str)> {
+    /// `s` (a line of the text) as it is drawn, cut where the face changes: each run with its
+    /// index into [`Self::used`]. Measuring and drawing both go through this, so the `?` that is
+    /// drawn is the `?` that was measured. A character not in the text stays in the run it falls in.
+    pub fn runs(&self, s: &str) -> Vec<(usize, String)> {
+        let s = &*self.shown(s);
         let mut out = Vec::new();
         let (mut start, mut cur) = (0, None);
         for (at, c) in s.char_indices() {
             let face = self.of.get(&c).copied().or(cur).unwrap_or(0);
             match cur {
                 Some(k) if k != face => {
-                    out.push((k, &s[start..at]));
+                    out.push((k, s[start..at].to_string()));
                     start = at;
                     cur = Some(face);
                 }
@@ -114,19 +162,21 @@ impl Faces {
             }
         }
         if let Some(k) = cur {
-            out.push((k, &s[start..]));
+            out.push((k, s[start..].to_string()));
         }
         out
     }
 
     /// Advance of `s` (a line of the text) at `size` points, each run in its face.
     pub fn width(&self, s: &str, size: f64) -> f64 {
-        self.runs(s).into_iter().map(|(i, run)| width(self.used[i], run, size)).sum()
+        self.runs(s).into_iter().map(|(i, run)| width(self.used[i], &run, size)).sum()
     }
 
     /// One subset font per face used ([`Self::used`] order), holding the characters of `text` that
-    /// face draws. `None` when one can't be cut.
+    /// face draws. `None` when one can't be cut. A `?` drawn for a character no face has is a
+    /// plain `?` in the font, so it is copied and searched as `?` (as in the standard fonts).
     pub fn build(&self, text: &str) -> Option<Vec<SubsetFont>> {
+        let text = self.shown(text);
         (0..self.used.len())
             .map(|i| {
                 let mine: String = text.chars().filter(|c| self.of.get(c) == Some(&i)).collect();
@@ -324,7 +374,7 @@ mod tests {
         let mixed = Faces::of(text).unwrap();
         assert_eq!(mixed.used().len(), 2);
         let runs = mixed.runs(text);
-        assert_eq!(runs, vec![(0, "온도 25"), (1, "℃"), (0, " 배관")]);
+        assert_eq!(runs, [(0, "온도 25"), (1, "℃"), (0, " 배관")].map(|(i, r)| (i, r.to_string())));
         let fonts = mixed.build(text).unwrap();
         assert_eq!(fonts.len(), 2);
         assert_eq!(fonts[0].show("℃"), b"<0000>", "℃ is not in the Korean subset");
@@ -332,9 +382,32 @@ mod tests {
         let parts: f64 = runs.iter().map(|(i, r)| width(mixed.used()[*i], r, 10.0)).sum();
         assert!(parts > 0.0 && (mixed.width(text, 10.0) - parts).abs() < 1e-9);
 
-        // Korean with kanji, and a character neither face has.
+        // Korean with kanji.
         assert_eq!(Faces::of("배관 配管").unwrap().used().len(), 2);
-        assert!(Faces::of("한글 ㈜").is_none());
         assert!(Faces::of("\n").is_some_and(|f| f.runs("").is_empty()));
+    }
+
+    #[test]
+    fn a_character_no_face_has_is_a_question_mark_and_the_rest_stays_in_the_faces() {
+        if !korean_and_japanese() {
+            return;
+        }
+        let same = |text: &str, shown: &str| {
+            let (a, b) = (Faces::of(text).unwrap(), Faces::of(shown).unwrap());
+            assert_eq!(a.used().iter().map(|f| f.family).collect::<Vec<_>>(), b.used().iter().map(|f| f.family).collect::<Vec<_>>(), "{text}");
+            assert_eq!(a.runs(text), b.runs(shown), "{text}");
+            assert_eq!(a.width(text, 12.0), b.width(shown, 12.0), "{text}");
+            let (fa, fb) = (a.build(text).unwrap(), b.build(shown).unwrap());
+            assert!(fa.iter().zip(&fb).all(|(x, y)| x.dict == y.dict), "{text}: the font has a plain `?`");
+            a.missing()
+        };
+        assert_eq!(same("한글 ㈜ ABC", "한글 ? ABC"), Some('㈜'));
+        assert_eq!(same("㈜ 한글 签", "? 한글 ?"), Some('㈜'), "the first in the text's order");
+        assert_eq!(same("日本語 Latin ㈜", "日本語 Latin ?"), Some('㈜'));
+        assert_eq!(same("온도 25℃ ㈜ 배관", "온도 25℃ ? 배관"), Some('㈜'));
+        assert_eq!(same("한글\tABC", "한글 ABC"), None, "a tab is a space, as in WinAnsi");
+        assert_eq!(Faces::of("한글 ?").unwrap().missing(), None, "a typed `?` is not a missing character");
+        // Nothing the standard fonts lack can be drawn: they draw it, as before.
+        assert!(Faces::of("㈜").is_none() && Faces::of("㈜ Latin").is_none() && Faces::of("\tLatin").is_none());
     }
 }

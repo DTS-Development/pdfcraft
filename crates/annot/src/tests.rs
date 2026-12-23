@@ -1214,9 +1214,9 @@ fn comment_text_the_standard_fonts_cannot_draw_is_kept_and_marked() {
     let mut doc = fixture();
     let mark = |doc: &Document, i: usize| pdfcraft_fonts::undrawn_mark(&list(doc, 0)[i]);
     let mut boxed = new(0, Shape::TextBox { rect: [100.0, 600.0, 300.0, 650.0], font_size: 12.0 });
-    boxed.contents = "签名 Ada".into();
+    boxed.contents = "签张 Ada".into();
     let t = add_annotation(&mut doc, &boxed, &meta("t")).unwrap();
-    assert_eq!(text(&list(&doc, 0)[t], b"Contents"), "签名 Ada");
+    assert_eq!(text(&list(&doc, 0)[t], b"Contents"), "签张 Ada");
     assert!(ap_content(&doc, &list(&doc, 0)[t]).contains("(?? Ada)"), "{}", ap_content(&doc, &list(&doc, 0)[t]));
     assert_eq!(mark(&doc, t), Some('签'));
     let typed = Shape::Typewriter { rect: [100.0, 700.0, 200.0, 716.0], font_size: 11.0 };
@@ -1780,6 +1780,63 @@ fn korean_text_boxes_are_sized_with_the_font_they_are_drawn_in() {
     // Latin boxes are sized as before.
     assert_eq!(appearance::widest_line("Hello", 12.0), pdfcraft_fonts::helvetica_width("Hello", 12.0));
     assert_eq!(appearance::wrap("Hello world", 12.0, 40.0), pdfcraft_fonts::wrap("Hello world", 12.0, 40.0));
+}
+
+/// A character no bundled face has (㈜) is `?` in the faces the rest is drawn in, as if `?` had
+/// been typed there: same lines, same widths, same glyphs, same font. The comment keeps the text
+/// as typed and stays marked with that character until it is gone.
+#[test]
+fn a_character_no_bundled_face_has_leaves_the_rest_of_the_text_drawn() {
+    if !korean_and_japanese_faces() {
+        return;
+    }
+    let dict = |key: &[u8], text: &str, width: f64| {
+        let mut d = Dict::new();
+        d.set(b"Rect".to_vec(), Object::Array([10.0, 10.0, 10.0 + width, 110.0].iter().map(|v| Object::Real(*v)).collect()));
+        d.set(b"DA".to_vec(), PdfString::literal(b"0 g /Helv 12 Tf".to_vec()));
+        d.set(b"Subtype".to_vec(), Object::name(if key == b"Contents" { "FreeText" } else { "Stamp" }));
+        d.set(b"PCStamp".to_vec(), Object::Bool(true));
+        d.set(b"Name".to_vec(), Object::name(StampKind::DynApproved.name()));
+        d.set(key.to_vec(), PdfString::text(text));
+        d
+    };
+    for (typed, shown) in [("한글 ㈜ ABC", "한글 ? ABC"), ("㈜㈜㈜ 온도 25℃ ㈜ 배관", "??? 온도 25℃ ? 배관")] {
+        for (key, width) in [(&b"Contents"[..], 300.0), (b"Contents", 50.0), (b"PCByLine", 300.0), (b"PCByLine", 60.0)] {
+            let d = dict(key, typed, width);
+            let drawn = appearance::build(&d).unwrap();
+            assert_eq!(drawn, appearance::build(&dict(key, shown, width)).unwrap(), "{typed} at {width}");
+            assert_eq!(appearance::drawn_as_question_mark(&d, &drawn), Some('㈜'));
+            assert_eq!(appearance::undrawable_text(&d).map(|(_, c)| c), Some('㈜'));
+            // Past the font budget all of it is `?`, marked with the first as before.
+            let plain = appearance::build_with(&d, false).unwrap();
+            assert_eq!(appearance::drawn_as_question_mark(&d, &plain), typed.chars().find(|c| !c.is_ascii()));
+        }
+        assert_eq!(appearance::widest_line(typed, 12.0), appearance::widest_line(shown, 12.0));
+        let as_shown: Vec<String> = appearance::wrap(typed, 12.0, 40.0).iter().map(|l| l.replace('㈜', "?")).collect();
+        assert_eq!(as_shown, appearance::wrap(shown, 12.0, 40.0));
+    }
+
+    let (content, _, doc, t) = text_box_ap("한글 ㈜ ABC");
+    let mut doc = doc;
+    let d = list(&doc, 0)[t].clone();
+    assert_eq!(text(&d, b"Contents"), "한글 ㈜ ABC", "the text as typed, after a save");
+    assert_eq!(pdfcraft_fonts::undrawn_mark(&d), Some('㈜'), "marked, after a save");
+    // A restyle of the reopened file draws the same text and keeps the mark.
+    let line = |c: &str| c.lines().find(|l| l.ends_with("Tj")).unwrap().to_string();
+    set_style(&mut doc, 0, t, Some([1.0, 0.0, 0.0]), None, None, None, &meta("")).unwrap();
+    let d = list(&doc, 0)[t].clone();
+    assert_eq!(line(&ap_content(&doc, &d)), line(&content));
+    assert_eq!(pdfcraft_fonts::undrawn_mark(&d), Some('㈜'));
+    // Without ㈜ the mark goes.
+    set_contents(&mut doc, 0, t, "한글 ABC", &meta("")).unwrap();
+    assert_eq!(pdfcraft_fonts::undrawn_mark(&list(&doc, 0)[t]), None);
+
+    // Another program's appearance of such text is still kept: a restyle is refused.
+    set_contents(&mut doc, 0, t, "한글 ㈜", &meta("")).unwrap();
+    let r = annots(&doc, page_ref(&doc, 0).unwrap())[t].as_ref().unwrap();
+    doc.update_dict(r, |d| pdfcraft_fonts::set_undrawn_mark(d, None)).unwrap();
+    let err = set_style(&mut doc, 0, t, Some([0.0, 1.0, 0.0]), None, None, None, &meta("")).unwrap_err();
+    assert!(matches!(&err, AnnotError::Undrawable(m) if m.contains("\"㈜\" (U+321C)")), "{err:?}");
 }
 
 #[test]
