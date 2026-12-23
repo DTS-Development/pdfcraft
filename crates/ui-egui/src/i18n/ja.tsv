@@ -29,7 +29,7 @@
 	Auto follows the system's text size. Pages always render at the display's full resolution.	自動にすると、システムの文字サイズに合わせます。ページは常にディスプレイの最大解像度で描画されます。
 	Identity	個人情報
 	Name on new comments	新しい注釈の作成者名
-	Hide hover previews for highlights without comment text	コメントテキストのないハイライトのホバープレビューを非表示にする
+	Hide hover previews for highlights without comment text	注釈テキストのないハイライトのホバープレビューを非表示にする
 	Open…	開く…
 	Open Recent	最近のファイルを開く
 	Clear Recent Files	最近のファイルをクリア
@@ -84,7 +84,7 @@
 	Next tab	次のタブ
 	Previous tab	前のタブ
 	Switch light / dark theme	明るい／暗いテーマを切り替え
-	Comments panel	コメントパネル
+	Comments panel	注釈パネル
 	Form fields panel	フォームフィールドパネル
 	Clear form	フォームをクリア
 	Find tools and commands…	ツールとコマンドを検索…
@@ -144,7 +144,7 @@
 	Use system setting	システム設定を使用
 	Light gray	ライトグレー
 	Dark gray	ダークグレー
-	Comments	コメント
+	Comments	注釈
 	Bookmarks	しおり
 	Fields	フィールド
 	Layers	レイヤー
@@ -203,12 +203,12 @@
 	Replace text	テキストを置換
 	Attach a file	ファイルを添付
 	Erase drawings	描画を消去
-	Flatten comments	コメントを統合
-	Import comments…	コメントを読み込む…
+	Flatten comments	注釈を統合
+	Import comments…	注釈を読み込む…
 	Add a stamp	スタンプを追加
-	Export all comments to data file…	すべてのコメントをデータファイルに書き出す…
-	Hide all comments	すべてのコメントを非表示
-	Summarize comments	コメントの一覧を作成
+	Export all comments to data file…	すべての注釈をデータファイルに書き出す…
+	Hide all comments	すべての注釈を非表示
+	Summarize comments	注釈の一覧を作成
 	Import form data…	フォームデータを読み込む…
 	Export form data…	フォームデータを書き出す…
 	PDF/A…	PDF/A…
@@ -374,7 +374,7 @@
 	Set page transitions	ページ切り替え効果を設定
 	Page labels	ページラベル
 	Page transitions	ページ切り替え効果
-	Add comments	コメントを追加
+	Add comments	注釈を追加
 	Markup	テキストマークアップ
 	Sticky note	ノート注釈
 	Underline	下線
@@ -388,7 +388,7 @@
 	Cloud	雲形
 	Stamp	スタンプ
 	Review	レビュー
-	Comment list	コメント一覧
+	Comment list	注釈一覧
 	Scan & OCR	スキャンと OCR
 	Recognize text	テキストを認識
 	In this file	このファイル内
@@ -2201,7 +2201,7 @@
 @plural	{n} page|{n} pages	{n} ページ
 signature pad	Type	入力
 	Flatten Fill & Sign when saving	保存時に入力と署名を統合する
-	Text, marks and signatures become part of the page. Other comments stay editable.	テキスト、マーク、署名がページの一部になります。その他のコメントは引き続き編集できます。
+	Text, marks and signatures become part of the page. Other comments stay editable.	テキスト、マーク、署名がページの一部になります。その他の注釈は引き続き編集できます。
 	Scroll tabs left	タブを左にスクロール
 	Scroll tabs right	タブを右にスクロール
 
@@ -2322,7 +2322,7 @@ animation effects	Off	オフ
 	Opening the browser's print dialog…	ブラウザーの印刷ダイアログを開いています…
 	Couldn't print from the browser ({e}); downloaded {name} to print instead	ブラウザーから印刷できませんでした ({e})。代わりに印刷用の {name} をダウンロードしました
 	Tools panel side	ツールパネルの位置
-	Add comment	コメントを追加
+	Add comment	注釈を追加
 	Change tag properties	タグのプロパティを変更
 # Accessibility structure tags.
 	Tags panel	タグパネル
@@ -2464,7 +2464,7 @@ animation effects	Off	オフ
 	Save changes?	変更内容を保存しますか？
 	Page {n}	{n} ページ
 	of	/
-	Comment	コメント
+	Comment	注釈
 	Font	フォント
 	Color	色
 theme	Appearance	外観
@@ -2493,7 +2493,7 @@ theme	Appearance	外観
 	Copy to clipboard	クリップボードにコピー
 	Copied to clipboard	クリップボードにコピーしました
 	Organize	整理
-	Comment and review	コメントとレビュー
+	Comment and review	注釈とレビュー
 	Search results	検索結果
 	No results	結果はありません
 	Page {n} of {total}	{total} ページ中 {n} ページ
