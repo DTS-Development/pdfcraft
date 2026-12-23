@@ -2737,3 +2737,6 @@ compare viewer	Couldn't build the overlay.	비교하지 못했습니다.
 	wait until the others have your last changes	방금 바꾼 내용이 다른 사람에게 전해질 때까지 기다리세요
 	Can't undo or redo this right now: {why}	지금은 실행 취소하거나 다시 실행할 수 없습니다: {why}
 	typing	입력 중
+	Loading the document	문서를 불러오는 중입니다
+	Open this in PPM	PPM에서 열어 주세요
+	The administrator has turned this off.	관리자가 이 기능을 꺼 두었습니다.

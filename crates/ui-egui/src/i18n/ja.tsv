@@ -2454,3 +2454,317 @@ animation effects	Off	オフ
 	Changing the whole document for everyone…	全員の文書全体を変更しています…
 	Can't undo or redo this right now: {why}	今は元に戻すこともやり直すこともできません: {why}
 	typing	入力中
+	Paste	貼り付け
+	Select all	すべて選択
+	Next	次へ
+	Previous	前へ
+	Choose…	選択…
+	Refresh	更新
+	Loading…	読み込み中…
+	Save changes?	変更内容を保存しますか？
+	Page {n}	{n} ページ
+	of	/
+	Comment	コメント
+	Font	フォント
+	Color	色
+theme	Appearance	外観
+	Theme	テーマ
+	System	システム
+	Save file	ファイルを保存
+	Import	読み込み
+	Help…	ヘルプ…
+	Automatically	自動
+	Never	しない
+	Always	常に
+	On	オン
+	Enabled	有効
+	Disabled	無効
+	Error	エラー
+	Warning	警告
+	Information	情報
+	Success	成功
+	Folder	フォルダー
+	Choose a file…	ファイルを選択…
+	Choose a folder…	フォルダーを選択…
+	Open folder	フォルダーを開く
+	Create folder	フォルダーを作成
+	Duplicate	複製
+	Move	移動
+	Copy to clipboard	クリップボードにコピー
+	Copied to clipboard	クリップボードにコピーしました
+	Organize	整理
+	Comment and review	コメントとレビュー
+	Search results	検索結果
+	No results	結果はありません
+	Page {n} of {total}	{total} ページ中 {n} ページ
+	Mouse wheel scroll speed	マウスホイールのスクロール速度
+	Not opened: unsaved changes. Save or close first.	開いていません: 保存していない変更があります。先に保存するか閉じてください。
+	This file changed on disk. Reload it to see the new version; your unsaved changes will be lost.	このファイルはディスク上で変更されました。新しいバージョンを表示するには再読み込みしてください。保存していない変更は失われます。
+	 on page {label}	 （{label} ページ）
+	A font isn't embedded	フォントが埋め込まれていません
+	A {} action isn't allowed	{} アクションは許可されていません
+	A {} annotation has additional actions	{} 注釈に追加アクションがあります
+	A {} annotation has no appearance stream	{} 注釈に外観ストリームがありません
+	A {} annotation isn't set to print, or is hidden	{} 注釈が印刷されない設定か、非表示になっています
+	Accessibility Report	アクセシビリティレポート
+	Add the PDFs to combine	結合する PDF を追加してください
+	Added the first {n} PDFs in {folder}	{folder} の最初の {n} 個の PDF を追加しました
+	CRL Signing	CRL 署名
+	Certificate Signing	証明書の署名
+	Change Author	作成者を変更
+	Change Keywords	キーワードを変更
+	Change Subject	サブタイトルを変更
+	Change Title	タイトルを変更
+	Choose a digital ID.	デジタル ID を選択してください。
+	Create links	リンクを作成
+	Creator	作成アプリケーション
+	Cut and stack needs Two-sided: Off. Print single-sided sheets.	「断裁して重ねる」では両面印刷をオフにし、片面で印刷してください。
+	Data Encipherment	データの暗号化
+	Decipher Only	復号のみ
+	Detailed Report	詳細レポート
+	DeviceCMYK is used, but the PDF/A output intent isn't a CMYK profile	DeviceCMYK が使用されていますが、PDF/A の出力インテントが CMYK プロファイルではありません
+	DeviceRGB is used, but the PDF/A output intent isn't an RGB profile	DeviceRGB が使用されていますが、PDF/A の出力インテントが RGB プロファイルではありません
+	Digital Signature	デジタル署名
+	Document properties (⌘D)	文書のプロパティ（⌘D）
+	Drop PDFs or folders here, or choose them.	PDF またはフォルダーをここにドロップするか、選択してください。
+	Encipher Only	暗号化のみ
+	English	英語
+	Enter a URL	URL を入力してください
+	Enter a name.	名前を入力してください。
+	Enter a page number	ページ番号を入力してください
+	Enter the field names	フィールド名を入力してください
+	Every PDF in the folder	フォルダー内のすべての PDF
+	Every PDF in the folder and the folders inside it	フォルダーとそのサブフォルダー内のすべての PDF
+	Field "{}" on page {p} has no description (tooltip)	フィールド「{}」（{p} ページ）に説明（ツールチップ）がありません
+	Filename	ファイル名
+	Flatten Fill & Sign	入力と署名を統合
+	Font (unnamed) on page {p} doesn't map its characters to Unicode	{p} ページのフォント（名前なし）は文字が Unicode に対応付けられていません
+	Font {} on page {p} doesn't map its characters to Unicode	フォント {}（{p} ページ）は文字が Unicode に対応付けられていません
+	Form field on page {p} isn't tagged	{p} ページのフォームフィールドにタグがありません
+	H{n} follows an H{d}; headings should not skip levels	H{d} の次に H{n} があります。見出しレベルは飛ばさないでください
+	Inserted text	挿入されたテキスト
+	Key Agreement	鍵の合意
+	Key Encipherment	鍵の暗号化
+	Margins (in)	余白（インチ）
+	New bookmark (⌘B)	新しいしおり（⌘B）
+	Next (⌘G)	次へ（⌘G）
+	No PDFs found in {folder}	{folder} に PDF が見つかりませんでした
+	No document language is set	文書の言語が設定されていません
+	No page has text: the document appears to be images of pages	テキストのあるページがありません。文書はページの画像で構成されているようです
+	Non-Repudiation	否認防止
+	Only the document's owner can change its security (open it with the permissions password)	セキュリティを変更できるのは文書の所有者だけです（権限パスワードで開いてください）
+	Open a PDF (⌘O)	PDF を開く（⌘O）
+	Page {p} doesn't tab in structure order	{p} ページのタブ順序が構造の順序に従っていません
+	Page {p}: {n} untagged content item	{p} ページ: タグなしのコンテンツ項目 {n} 個
+	Page {p}: {n} untagged content items	{p} ページ: タグなしのコンテンツ項目 {n} 個
+	Page {} has additional actions	ページ {} に追加アクションがあります
+	Panel layout could not be restored: {error}	パネルのレイアウトを復元できませんでした: {error}
+	Panel move was not applied: {error}	パネルを移動できませんでした: {error}
+	PdfCraft can't check this signature yet: {}.	PdfCraft ではこの署名をまだ検証できません: {}。
+	Previous (⇧⌘G)	前へ（⇧⌘G）
+	Print (⌘P)	印刷（⌘P）
+	Producer	PDF 変換
+	Redo {action}	やり直し: {action}
+	Rendering…	レンダリング中…
+	Report created	レポートを作成しました
+	Rev. {rev}: Certified by an unknown signer	リビジョン {rev}: 不明な署名者が証明
+	Rev. {rev}: Certified by {name}	リビジョン {rev}: {name} が証明
+	Rev. {rev}: Signed by an unknown signer	リビジョン {rev}: 不明な署名者が署名
+	Rev. {rev}: Signed by {name}	リビジョン {rev}: {name} が署名
+	Rotate view clockwise (⇧⌘+)	表示を右に回転（⇧⌘+）
+	Rule Name	ルール名
+	Save (M4)	保存（M4）
+	Save as {level}	{level} として保存
+	Signature is invalid	署名は無効です
+	Signature is valid	署名は有効です
+	Signature validity is unknown	署名の有効性は不明です
+	Signing time is from the clock on the signer's computer.	署名日時は署名者のコンピューターの時計によるものです。
+	Still rendering — this page is unusually complex…	レンダリング中です。このページは非常に複雑です…
+	The ECDSA signature is not in canonical DER (trailing bytes, padding or a missing sign byte); it was read anyway.	ECDSA 署名が正規の DER 形式ではありませんが（末尾の余分なバイト、パディング、または符号バイトの欠落）、そのまま読み取りました。
+	The ECDSA signature is the raw r and s values instead of a DER sequence; it was read anyway.	ECDSA 署名が DER シーケンスではなく r と s の生の値ですが、そのまま読み取りました。
+	The RSA signature value does not have the length of the key's modulus (leading zero bytes dropped or added); it was read anyway.	RSA 署名値の長さが鍵のモジュラスの長さと一致しませんが（先頭のゼロバイトの欠落または追加）、そのまま読み取りました。
+	The RSA signature's DigestInfo has no NULL parameter (older signers write it so); it was read anyway.	RSA 署名の DigestInfo に NULL パラメーターがありませんが（古い署名ソフトウェアの書き方です）、そのまま読み取りました。
+	The certificate of {} does not allow this many CA certificates below it (path length), so it is not used to vouch for {}.	{} の証明書は下位にこの数の CA 証明書を許可していないため（パス長）、{} の保証には使用されません。
+	The certificate of {} is not a CA certificate that may issue certificates, so it is not used to vouch for {}.	{} の証明書は証明書を発行できる CA 証明書ではないため、{} の保証には使用されません。
+	The certificate of {} was not valid at the time of signing, so it is not used to vouch for {}.	{} の証明書は署名時に有効ではなかったため、{} の保証には使用されません。
+	The checker found problems which may prevent the document from being fully accessible.	文書のアクセシビリティを完全に確保する妨げになる可能性のある問題が見つかりました。
+	The document has been altered or corrupted since the signature was applied.	署名の適用後に文書が変更されたか、破損しています。
+	The document has been altered or corrupted since the timestamp was applied.	タイムスタンプの適用後に文書が変更されたか、破損しています。
+	The document has been altered since this signature was applied in ways it does not permit ({}).	この署名の適用後に、許可されていない方法で文書が変更されました（{}）。
+	The document has been altered since this timestamp was applied in ways it does not permit ({}).	このタイムスタンプの適用後に、許可されていない方法で文書が変更されました（{}）。
+	The document has been modified since this signature was applied, but the changes are permitted ({}).	この署名の適用後に文書が変更されましたが、許可されている変更です（{}）。
+	The document has been modified since this timestamp was applied, but the changes are permitted ({}).	このタイムスタンプの適用後に文書が変更されましたが、許可されている変更です（{}）。
+	The document has no tags (structure tree)	文書にタグ（構造ツリー）がありません
+	The document has no title	文書にタイトルがありません
+	The document isn't marked as tagged (MarkInfo Marked)	文書がタグ付きとして指定されていません（MarkInfo Marked）
+	The document isn't tagged, so none of its content is	文書にタグがないため、内容にもタグがありません
+	The document's embedded revocation information shows that the signer's certificate has not been revoked.	文書に埋め込まれた失効情報によると、署名者の証明書は失効していません。
+	The embedded timestamp token is valid and its authority is trusted; trusted time is {}.	埋め込まれたタイムスタンプトークンは有効で、発行局も信頼されています。信頼できる日時は {} です。
+	The font {} isn't embedded	フォント {} が埋め込まれていません
+	The metadata doesn't identify the file as {}	メタデータでファイルが {} として識別されていません
+	The password is incorrect.	パスワードが正しくありません。
+	The password must have at least 6 characters.	パスワードは 6 文字以上にしてください。
+	The passwords do not match.	パスワードが一致しません。
+	The security settings don't allow screen readers to read the text	セキュリティ設定により、スクリーンリーダーによるテキストの読み取りが許可されていません
+	The signature algorithm and the SignerInfo's digest algorithm name different hashes; the signature was made with the SignerInfo's.	署名アルゴリズムと SignerInfo のダイジェストアルゴリズムが異なるハッシュを示しています。署名には SignerInfo のハッシュが使用されています。
+	The signature carries an unverified timestamp ({}): the timestamp authority is not in your list of trusted certificates, so the signing time claimed by the signer is used instead.	署名に未検証のタイムスタンプ（{}）があります。タイムスタンプ局が信頼済み証明書の一覧にないため、署名者が示した署名日時を使用します。
+	The signature contents are not hexadecimal.	署名の内容が 16 進数ではありません。
+	The signature could not be checked ({}).	署名を確認できませんでした（{}）。
+	The signature could not be read ({}).	署名を読み取れませんでした（{}）。
+	The signature could not be verified ({}).	署名を検証できませんでした（{}）。
+	The signature has no valid byte range.	署名に有効なバイト範囲がありません。
+	The signature includes an embedded timestamp.	署名にはタイムスタンプが埋め込まれています。
+	The signature is BER-encoded (indefinite lengths) rather than DER; it was read leniently.	署名が DER ではなく BER（不定長）でエンコードされているため、許容して読み取りました。
+	The signature uses the legacy adbe.x509.rsa_sha1 format.	署名は旧形式の adbe.x509.rsa_sha1 を使用しています。
+	The signature value does not match the signer's certificate: the signature is corrupt.	署名値が署名者の証明書と一致しません。署名は破損しています。
+	The signature's byte range does not exclude exactly its contents.	署名のバイト範囲が、署名の内容だけを正確に除外していません。
+	The signature's byte range does not match the file.	署名のバイト範囲がファイルと一致しません。
+	The signature's timestamp token could not be verified ({}).	署名のタイムスタンプトークンを検証できませんでした（{}）。
+	The signature's timestamp token does not cover the signature value.	署名のタイムスタンプトークンが署名値を対象としていません。
+	The signed content is a constructed (segmented) OCTET STRING, as BER allows; it was read anyway.	署名対象の内容が BER で許可されている構造型（分割）の OCTET STRING ですが、そのまま読み取りました。
+	The signer's certificate does not allow digital signatures (its key usage has neither digital signature nor non-repudiation).	署名者の証明書はデジタル署名を許可していません（鍵の用途にデジタル署名も否認防止もありません）。
+	The signer's certificate has been revoked ({}).	署名者の証明書は失効しています（{}）。
+	The signer's certificate has critical extensions PdfCraft does not recognize ({}).	署名者の証明書に、PdfCraft が認識できない重要な拡張があります（{}）。
+	The signer's certificate is not in the signature.	署名者の証明書が署名に含まれていません。
+	The signer's certificate is not issued for signing documents (its extended key usage has no document-signing purpose).	署名者の証明書は文書の署名用に発行されていません（拡張鍵用途に文書の署名がありません）。
+	The signer's certificate was not valid at the time of signing.	署名者の証明書は署名時に有効ではありませんでした。
+	The signer's identity is unknown because it has not been included in your list of trusted certificates and none of its parent certificates are trusted certificates.	署名者の証明書が信頼済み証明書の一覧になく、上位の証明書も信頼されていないため、署名者の身元は不明です。
+	The signer's identity is valid.	署名者の身元は有効です。
+	The timestamp authority's certificate was not valid at the time of timestamping.	タイムスタンプ局の証明書はタイムスタンプの時点で有効ではありませんでした。
+	The timestamp contents are not hexadecimal.	タイムスタンプの内容が 16 進数ではありません。
+	The timestamp has no valid byte range.	タイムスタンプに有効なバイト範囲がありません。
+	The timestamp token could not be read ({}).	タイムスタンプトークンを読み取れませんでした（{}）。
+	The timestamp token is valid and its authority is trusted.	タイムスタンプトークンは有効で、発行局も信頼されています。
+	The timestamp token is valid, but the timestamp authority is not in your list of trusted certificates.	タイムスタンプトークンは有効ですが、タイムスタンプ局が信頼済み証明書の一覧にありません。
+	The timestamp's byte range does not exclude exactly its contents.	タイムスタンプのバイト範囲が、タイムスタンプの内容だけを正確に除外していません。
+	The timestamp's byte range does not match the file.	タイムスタンプのバイト範囲がファイルと一致しません。
+	The window shows the file name, not the title (Initial View > Show)	ウィンドウにタイトルではなくファイル名が表示されます（初期表示 > 表示）
+	There is no folder to save the digital ID in.	デジタル ID を保存するフォルダーがありません。
+	This document has not been modified since this signature was applied.	この署名の適用後、文書は変更されていません。
+	This document has not been modified since this timestamp was applied.	このタイムスタンプの適用後、文書は変更されていません。
+	This signature uses RIPEMD-160, a legacy 160-bit hash algorithm that is no longer recommended for signatures. It still validates, but it should not be relied on.	この署名は、署名への使用が推奨されなくなった 160 ビットの旧式ハッシュアルゴリズム RIPEMD-160 を使用しています。検証はできますが、信頼すべきではありません。
+	This signature uses SHA-1, a weak hash algorithm: collisions in it have been demonstrated. It still validates because many documents signed years ago use it, but it should not be relied on.	この署名は、弱いハッシュアルゴリズムである SHA-1 を使用しています。SHA-1 では衝突が実証されています。以前に署名された多くの文書で使用されているため検証はできますが、信頼すべきではありません。
+	Undo {action}	取り消し: {action}
+	Unsigned signature field	未署名の署名フィールド
+	Unsigned signature field: {name}	未署名の署名フィールド: {name}
+	Zoom in (⌘+)	拡大（⌘+）
+	Zoom in / out (also pinch or ⌘-scroll)	拡大／縮小（ピンチ操作や ⌘＋スクロールも使用可能）
+	Zoom out (⌘−)	縮小（⌘−）
+	alternate text hides an annotation inside it	代替テキストが内部の注釈を隠しています
+	alternate text on an element with no page content	ページ内容のない要素に代替テキストがあります
+	comments	コメント
+	document security store	文書のセキュリティストア
+	document structure	文書の構造
+	form fill	フォームの入力
+	its alternate text is inside another element's and will never be read	代替テキストが別の要素の代替テキストの内部にあるため、読み上げられません
+	links	リンク
+	metadata	メタデータ
+	no alternate text	代替テキストがありません
+	no header cells (TH)	見出しセル（TH）がありません
+	no summary	概要がありません
+	not in a TR	TR の中にありません
+	not in a Table, THead, TBody or TFoot	Table、THead、TBody、TFoot のいずれの中にもありません
+	not in an L (list)	L（リスト）の中にありません
+	not in an LI (list item)	LI（リスト項目）の中にありません
+	other changes	その他の変更
+	page content	ページ内容
+	page {n} is out of range (1–{count})	ページ {n} は範囲外です（1–{count}）
+	pages added or removed	ページの追加または削除
+	rows have between {min} and {max} columns	行の列数が {min}～{max} の範囲でばらついています
+	the first heading is an H{n}; headings should not skip levels	最初の見出しが H{n} です。見出しレベルは飛ばさないでください
+	the signed version could not be read	署名済みのバージョンを読み取れませんでした
+	{n} pages and no bookmarks	{n} ページあり、しおりがありません
+	{page} is not a page number or label	{page} はページ番号でもページラベルでもありません
+	{ty} element on page {p}: {what}	{p} ページの {ty} 要素: {what}
+	{ty} element: {what}	{ty} 要素: {what}
+	{who}, certificate issued by an unknown issuer.	{who}、不明な発行者が発行した証明書です。
+	{who}, certificate issued by {issuer}.	{who}、{issuer} が発行した証明書です。
+	{} annotation on page {p} isn't tagged	{} 注釈（{p} ページ）にタグがありません
+	{} annotations aren't allowed	{} 注釈は許可されていません
+	… and {n} more	… 他 {n} 件
+@plural	Delete {n} field|Delete {n} fields	{n} 個のフィールドを削除
+@plural	{n} byte|{n} bytes	{n} バイト
+@plural	{n} image optimized|{n} images optimized	{n} 個の画像を最適化しました
+@plural	{n} item discarded|{n} items discarded	{n} 個の項目を破棄しました
+@plural	{n} pixel|{n} pixels	{n} ピクセル
+action wizard	Start	開始
+comment menu	Edit	編集
+calendar date	January	1月
+calendar date	February	2月
+calendar date	March	3月
+calendar date	April	4月
+calendar date	May	5月
+calendar date	June	6月
+calendar date	July	7月
+calendar date	August	8月
+calendar date	September	9月
+calendar date	October	10月
+calendar date	November	11月
+calendar date	December	12月
+calendar weekday	Su	日
+calendar weekday	Mo	月
+calendar weekday	Tu	火
+calendar weekday	We	水
+calendar weekday	Th	木
+calendar weekday	Fr	金
+calendar weekday	Sa	土
+certificate	Subject	サブジェクト
+certificate	Issued to	発行先
+certificate	Issued by	発行者
+certificate	Valid from	有効期間の開始
+certificate	Valid to	有効期間の終了
+certificate	Intended usage	使用目的
+certificate	Version	バージョン
+certificate	Serial number	シリアル番号
+certificate	Issuer	発行者
+certificate	Validity starts	有効期間の開始
+certificate	Validity ends	有効期間の終了
+certificate	Public key	公開鍵
+certificate	Basic constraints	基本制約
+certificate	Key usage	鍵の用途
+certificate	Self-signed	自己署名
+certificate	SHA-1 digest	SHA-1 ダイジェスト
+certificate	SHA-256 digest	SHA-256 ダイジェスト
+	Certificate authority	認証局
+	End entity	エンドエンティティ
+@plural	{n} file|{n} files	{n} 個のファイル
+@plural	{n} comment|{n} comments	{n} 件のコメント
+@plural	{n} result|{n} results	{n} 件の結果
+	The password must have at least 8 characters.	パスワードは 8 文字以上にしてください。
+	{n} annotations can't be saved to the server (too large or not supported)	{n} 件の注釈をサーバーに保存できません（大きすぎるか、対応していない形式です）
+	this comment belongs to someone else	ほかの人のコメントです
+	the comment has replies from someone else	ほかの人の返信が付いているコメントです
+	this page has comments from someone else	このページにはほかの人のコメントがあります
+	this page has a signature	このページには署名があります
+	the document is read-only	文書は読み取り専用です
+	this change isn't available here: only comments can be made in this view	この画面ではこの変更はできません。追加できるのはコメントだけです
+	a reply can't be replied to	返信に返信することはできません
+compare viewer	Change list	変更の一覧
+compare viewer	{n} differences	{n} 件の相違
+compare viewer	Page {n}	ページ {n}
+compare viewer	Delete	削除
+compare viewer	Insert	挿入
+compare viewer	Edit	変更
+compare viewer	Old	旧
+compare viewer	New	新
+compare viewer	Overlay	重ねて表示
+compare viewer	Lines only in the current file	現在のファイルにのみある線
+compare viewer	Lines only in the chosen file	選択したファイルにのみある線
+compare viewer	Same place	同じ位置
+compare viewer	Previous + overlay	前のファイル＋重ね合わせ
+compare viewer	Words only in the current file or changed	現在のファイルにのみあるか、変更された文字
+compare viewer	Words only in the chosen file or changed	選択したファイルにのみあるか、変更された文字
+compare viewer	Red: words only in the current file or changed / Green: words only in the chosen file or changed	赤: 現在のファイルにのみあるか、変更された文字 / 緑: 選択したファイルにのみあるか、変更された文字
+compare viewer	Only words are shown. For pictures and drawings, use Overlay.	文字の相違のみを表示しています。図や図面の相違は「重ねて表示」で確認してください。
+compare viewer	Only the first {n} pages were compared (current {a}, chosen {b}).	最初の {n} ページのみを比較しました（現在 {a} ページ、選択 {b} ページ）。
+compare viewer	the current file	現在のファイル
+compare viewer	the chosen file	選択したファイル
+compare viewer	Lines only in {name}	{name} にのみある線
+compare viewer	Words only in {name} or changed	{name} にのみあるか、変更された文字
+compare viewer	Red: words only in {a} or changed / Green: words only in {b} or changed	赤: {a} にのみあるか、変更された文字 / 緑: {b} にのみあるか、変更された文字
+compare viewer	Only the first {n} pages were compared ({an} {a}, {bn} {b}).	最初の {n} ページのみを比較しました（{an} {a} ページ、{bn} {b} ページ）。
+compare viewer	{name} + overlay	{name}＋重ね合わせ
+compare viewer	Couldn't build the overlay.	重ね合わせを作成できませんでした。
+	Loading the document	文書を読み込んでいます
+	Open this in PPM	PPM で開いてください
+	The administrator has turned this off.	管理者がこの機能をオフにしています。
