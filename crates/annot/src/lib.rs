@@ -1459,7 +1459,8 @@ struct FontPool {
 }
 
 impl FontPool {
-    const MAX_FONTS: usize = 64;
+    /// A text box may take two (Korean and Japanese).
+    const MAX_FONTS: usize = 128;
     const MAX_BYTES: usize = 8 << 20;
 
     /// Start with the fonts `d`'s current appearance embeds, if they are ours.
@@ -1484,9 +1485,9 @@ impl FontPool {
         }
     }
 
-    /// Whether another font of `bytes` may be embedded.
-    fn allows(&self, bytes: usize) -> bool {
-        self.count < Self::MAX_FONTS && self.bytes.saturating_add(bytes) <= Self::MAX_BYTES
+    /// Whether `count` more fonts, `bytes` together, may be embedded.
+    fn allows(&self, count: usize, bytes: usize) -> bool {
+        self.count.saturating_add(count) <= Self::MAX_FONTS && self.bytes.saturating_add(bytes) <= Self::MAX_BYTES
     }
 }
 
@@ -1521,20 +1522,27 @@ fn embedded_fonts(doc: &Document, stream: &Stream) -> Vec<(Vec<u8>, Option<FontK
 }
 
 /// Make the built appearance's embedded fonts indirect objects shared through `pool` (streams
-/// must be indirect; the same font is stored once). False when `pool` has no room for one.
+/// must be indirect; the same font is stored once). False when `pool` has no room for all of
+/// them: none is stored then, so an appearance that falls back to `?` takes no room.
 fn place_fonts(doc: &mut Document, stream: &mut Stream, pool: &mut FontPool) -> bool {
-    for (resource, key) in embedded_fonts(doc, stream) {
-        let Some(Object::Dict(res)) = stream.dict.get_mut(b"Resources") else { return true };
-        let Some(Object::Dict(fonts)) = res.get_mut(b"Font") else { return true };
+    let embedded = embedded_fonts(doc, stream);
+    let Some(Object::Dict(res)) = stream.dict.get_mut(b"Resources") else { return true };
+    let Some(Object::Dict(fonts)) = res.get_mut(b"Font") else { return true };
+    let new: Vec<usize> = embedded
+        .iter()
+        .filter(|(_, key)| key.as_ref().is_none_or(|k| !pool.fonts.contains_key(k)))
+        .map(|(resource, _)| fonts.get(resource).map_or(0, nested_stream_bytes))
+        .collect();
+    if !pool.allows(new.len(), new.iter().sum()) {
+        return false;
+    }
+    for (resource, key) in embedded {
         let Some(slot) = fonts.get_mut(&resource) else { continue };
         if let Some(shared) = key.as_ref().and_then(|k| pool.fonts.get(k)) {
             *slot = shared.clone();
             continue;
         }
         let bytes = nested_stream_bytes(slot);
-        if !pool.allows(bytes) {
-            return false;
-        }
         hoist_streams(doc, slot);
         let font = std::mem::replace(slot, Object::Null);
         *slot = Object::Ref(doc.add(font));

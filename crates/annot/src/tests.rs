@@ -1873,13 +1873,13 @@ fn display_copies_share_subset_fonts_and_stop_at_the_limit() {
 
     // More distinct glyph sets than the pool allows: the rest are drawn with `?` and marked.
     let mut doc = fixture();
-    let many: Vec<ObjRef> = (0..70u32).map(|i| bare_free_text(&mut doc, &format!("가{}", char::from_u32(0xAC00 + 1 + i).unwrap()), 100.0)).collect();
+    let many: Vec<ObjRef> = (0..140u32).map(|i| bare_free_text(&mut doc, &format!("가{}", char::from_u32(0xAC00 + 1 + i).unwrap()), 100.0)).collect();
     let shown = with_missing_appearances(&doc).expect("a display copy");
     let marked = many.iter().filter(|r| shown.get(**r).as_dict().and_then(pdfcraft_fonts::undrawn_mark).is_some()).count();
-    assert_eq!(marked, 70 - FontPool::MAX_FONTS);
+    assert_eq!(marked, 140 - FontPool::MAX_FONTS);
     let mut cache = AppearanceCache::default();
     let _ = with_missing_appearances_cached(&doc, &mut cache);
-    assert!(cache.bytes > 70 * 1000, "embedded font streams count against the cache budget: {}", cache.bytes);
+    assert!(cache.bytes > 140 * 1000, "embedded font streams count against the cache budget: {}", cache.bytes);
 }
 
 /// What the text of a one-line annotation drawn in the bundled faces reads as: each code shown,
@@ -1984,6 +1984,39 @@ fn a_display_copy_shares_a_font_for_each_order_of_the_same_characters() {
         let stored = shown.object_numbers().into_iter().filter(|n| type0(&shown.get(ObjRef { num: *n, generation: 0 }))).count();
         assert_eq!(stored, 42, "40 sets once each, and one in its two orders");
     }
+}
+
+/// A text box in two faces is stored with both fonts or with neither: one that no longer fits
+/// falls back to `?` (marked) and leaves the room to the boxes after it.
+#[test]
+fn a_text_box_that_needs_two_fonts_takes_both_or_no_room() {
+    if !korean_and_japanese_faces() {
+        return;
+    }
+    let faces = pdfcraft_fonts::subset::faces();
+    let in_script = |c: char, script: &str| faces.iter().any(|f| f.covers(script) && pdfcraft_fonts::embedding::covers(f.bytes, &c.to_string()));
+    let mut kanji = ('\u{4E00}'..='\u{9FFF}').filter(|c| in_script(*c, "Jpan") && !in_script(*c, "Kore"));
+    let mut hangul = '\u{AC01}'..='\u{D7A3}';
+    let mut doc = fixture();
+    let mut add = |text: String| bare_free_text(&mut doc, &text, 100.0);
+    let first = add(format!("가{}", hangul.next().unwrap()));
+    // One font so far; these take two each and leave room for exactly one.
+    let mixed: Vec<ObjRef> =
+        (0..FontPool::MAX_FONTS / 2 - 1).map(|_| add(format!("가{}{} ㈜", hangul.next().unwrap(), kanji.next().unwrap()))).collect();
+    let refused = add(format!("나{}{} ㈜", hangul.next().unwrap(), kanji.next().unwrap()));
+    let last = add(format!("다{}", hangul.next().unwrap()));
+    let over = add(format!("라{}", hangul.next().unwrap()));
+    let shown = with_missing_appearances(&doc).expect("a display copy");
+    let mark = |r: ObjRef| shown.get(r).as_dict().and_then(pdfcraft_fonts::undrawn_mark);
+    let embedded = |r: ObjRef| matches!(helv(&shown, r), Object::Ref(_));
+    assert!(embedded(first) && mark(first).is_none());
+    assert!(mixed.iter().all(|r| embedded(*r) && mark(*r) == Some('㈜')), "only the character no face has is `?`");
+    assert!(!embedded(refused) && mark(refused) == Some('나'), "past the limit all of it is `?`, marked with the first");
+    assert!(embedded(last) && mark(last).is_none(), "the refused box took no room");
+    assert!(!embedded(over) && mark(over) == Some('라'));
+    let type0 = |o: &Object| o.as_dict().is_some_and(|d| d.name(b"Subtype") == Some(b"Type0"));
+    let stored = shown.object_numbers().into_iter().filter(|n| type0(&shown.get(ObjRef { num: *n, generation: 0 }))).count();
+    assert_eq!(stored, FontPool::MAX_FONTS, "no font is stored without being used");
 }
 
 #[test]
