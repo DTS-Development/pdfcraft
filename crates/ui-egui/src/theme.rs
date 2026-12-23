@@ -194,6 +194,11 @@ pub enum CjkPreference {
     Default,
     SimplifiedChinese,
     TraditionalChinese,
+    /// A host build in Korean or English: Korean faces first, so Hanja and symbols keep the look they have there.
+    Korean,
+    /// A host build in Japanese: Japanese faces first, but text typed into a document ([`document_family`])
+    /// takes the Korean ones first, as in the host's other languages.
+    HostJapanese,
 }
 
 impl CjkPreference {
@@ -205,6 +210,30 @@ impl CjkPreference {
             _ => Self::Default,
         }
     }
+
+    /// The preference for a host build's language code (see [`crate::i18n::host_language`]).
+    pub fn for_host(code: &str) -> Self {
+        if code == "ja" { Self::HostJapanese } else { Self::Korean }
+    }
+}
+
+/// The family that shows and measures text typed into a document where the interface would use `family`. The same
+/// faces, except that a host build keeps their order whatever its language: the width of a typed box is saved.
+pub fn document_family(family: &FontFamily) -> FontFamily {
+    FontFamily::Name(match family {
+        FontFamily::Monospace => "document-mono".into(),
+        FontFamily::Name(name) if name.as_ref() == "semibold" => "document-semibold".into(),
+        _ => "document".into(),
+    })
+}
+
+/// Move the Korean faces of `stack` before its Japanese ones.
+pub(crate) fn korean_first(stack: &mut Vec<String>) {
+    let korean: Vec<String> = pdfcraft_fonts::ui_korean_fonts().iter().map(|f| f.name()).filter(|n| stack.contains(n)).collect();
+    let japanese: Vec<String> = pdfcraft_fonts::ui_japanese_fonts().iter().map(|f| f.name()).collect();
+    stack.retain(|n| !korean.contains(n));
+    let at = stack.iter().position(|n| japanese.contains(n)).unwrap_or(stack.len());
+    stack.splice(at..at, korean);
 }
 
 /// Install the interface fonts with the CJK fallback order for the UI language (Chinese
@@ -264,7 +293,7 @@ pub fn installed_font_definitions(cjk: CjkPreference) -> FontDefinitions {
             _ if !pdfcraft_fonts::ui_chinese_fonts().is_empty() => Need::Other,
             CjkPreference::SimplifiedChinese => Need::Hans,
             CjkPreference::TraditionalChinese => Need::Hant,
-            CjkPreference::Default => Need::Other,
+            CjkPreference::Default | CjkPreference::Korean | CjkPreference::HostJapanese => Need::Other,
         };
         if let Some(data) = fallback(need) {
             fonts.font_data.insert(SYSTEM_FALLBACK.to_owned(), data);
@@ -275,6 +304,14 @@ pub fn installed_font_definitions(cjk: CjkPreference) -> FontDefinitions {
                     Need::Hans | Need::Hant => stack.iter().position(|n| japanese.contains(n)),
                 };
                 stack.insert(at.unwrap_or(stack.len()), SYSTEM_FALLBACK.to_owned());
+            }
+        }
+    }
+    if matches!(cjk, CjkPreference::Korean | CjkPreference::HostJapanese) {
+        let document = [FontFamily::Proportional, FontFamily::Monospace, FontFamily::Name("semibold".into())].map(|f| document_family(&f));
+        for (family, stack) in &mut fonts.families {
+            if cjk == CjkPreference::Korean || document.contains(family) {
+                korean_first(stack);
             }
         }
     }
@@ -407,6 +444,10 @@ fn font_definitions_for_platform(prefer_hans: bool, platform: FontPolicyPlatform
         let mut stack = vec![primary.to_owned()];
         stack.extend(fallback.iter().cloned());
         fonts.families.insert(FontFamily::Name(fam.into()), stack);
+    }
+    for family in [FontFamily::Proportional, FontFamily::Monospace, FontFamily::Name("semibold".into())] {
+        let stack = fonts.families.get(&family).cloned().unwrap_or_default();
+        fonts.families.insert(document_family(&family), stack);
     }
     fonts
 }
@@ -759,6 +800,26 @@ mod tests {
                     let r = contrast(fg, bg);
                     assert!(r >= 4.5, "{kind:?} {name} on {bg:?}: {r:.2}:1, WCAG AA needs 4.5:1");
                 }
+            }
+        }
+    }
+
+    /// A host build puts Korean faces first in Korean and English, Japanese ones in Japanese; text typed into
+    /// a document takes the Korean ones first in all three.
+    #[test]
+    fn host_font_order_follows_the_language_except_in_documents() {
+        let (korean, japanese) = (pdfcraft_fonts::ui_korean_fonts(), pdfcraft_fonts::ui_japanese_fonts());
+        let (Some(k), Some(j)) = (korean.first(), japanese.first()) else { return };
+        let korean_leads = |code: &str, family: &FontFamily| {
+            let defs = installed_font_definitions(CjkPreference::for_host(code));
+            let stack = &defs.families[family];
+            let at = |name: String| stack.iter().position(|n| *n == name).unwrap();
+            at(k.name()) < at(j.name())
+        };
+        for family in [FontFamily::Proportional, FontFamily::Monospace, FontFamily::Name("semibold".into())] {
+            assert!(korean_leads("ko", &family) && korean_leads("en", &family) && !korean_leads("ja", &family), "{family:?}");
+            for code in ["ko", "en", "ja"] {
+                assert!(korean_leads(code, &document_family(&family)), "{code} {family:?}");
             }
         }
     }

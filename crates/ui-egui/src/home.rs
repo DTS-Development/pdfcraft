@@ -18,11 +18,14 @@ fn card_lift(ui: &egui::Ui, t: &Tokens, rect: Rect, press: theme::Press) {
     }
 }
 
+/// Shown until the host sends the document. Not a `tl!` literal: only the host's languages have it.
+pub(crate) const HOST_LOADING: &str = "Loading the document";
+
 pub fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     // Host lock: no Open card, recent list, community links or tips; the host sends the document.
     if app.host_locked() {
         ui.centered_and_justified(|ui| {
-            ui.label(egui::RichText::new("문서를 불러오는 중입니다").color(Tokens::get(ui.ctx()).text_muted).font(theme::regular(15.0)));
+            ui.label(egui::RichText::new(crate::i18n::t(HOST_LOADING)).color(Tokens::get(ui.ctx()).text_muted).font(theme::regular(15.0)));
         });
         return;
     }

@@ -1131,6 +1131,12 @@ fn fallback_paths(doc: &Document) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// Whether the build has a Japanese serif: without one (the PPM build has BIZ UDPGothic alone)
+/// serif text is drawn in the Gothic.
+fn has_mincho() -> bool {
+    pdfcraft_fonts::CRAFT_FONTS.iter().any(|f| f.family.ends_with("Mincho"))
+}
+
 #[test]
 fn japanese_line_fallback_uses_real_source_family_and_weight() {
     if without_craft_fonts("japanese_line_fallback_uses_real_source_family_and_weight") {
@@ -1143,7 +1149,9 @@ fn japanese_line_fallback_uses_real_source_family_and_weight() {
     text::replace_line(&mut sans, 0, 0, replacement).unwrap();
     text::replace_line(&mut bold, 0, 0, replacement).unwrap();
     text::replace_line(&mut serif, 0, 0, replacement).unwrap();
-    assert_ne!(fallback_paths(&sans), fallback_paths(&serif), "sans source must not use Mincho outlines");
+    if has_mincho() {
+        assert_ne!(fallback_paths(&sans), fallback_paths(&serif), "sans source must not use Mincho outlines");
+    }
     if pdfcraft_fonts::CRAFT_FONTS.iter().any(|f| f.family == "BIZ UDPGothic" && f.style == "Bold") {
         assert_ne!(fallback_paths(&sans), fallback_paths(&bold), "bold must change the actual glyph paths");
     }
@@ -1178,7 +1186,9 @@ fn japanese_paragraph_fallback_honors_requested_family_and_weight() {
         &text::BlockStyle { family: Some((added::Family::Times, false, false)), ..Default::default() },
     )
     .unwrap();
-    assert_ne!(fallback_paths(&regular), fallback_paths(&serif), "requested serif must change actual outlines");
+    if has_mincho() {
+        assert_ne!(fallback_paths(&regular), fallback_paths(&serif), "requested serif must change actual outlines");
+    }
     if pdfcraft_fonts::CRAFT_FONTS.iter().any(|f| f.family == "BIZ UDPGothic" && f.style == "Bold") {
         assert_ne!(fallback_paths(&regular), fallback_paths(&bold), "requested bold must change actual outlines");
         let mut source_bold = styled_text_page("Helvetica-Bold");

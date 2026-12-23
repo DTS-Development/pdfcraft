@@ -451,7 +451,7 @@ impl PdfCraftApp {
             certify: d.certify,
             appearance: d.appearance.clone(),
             // The labels the preview shows: in the interface language, or all in English.
-            appearance_labels: appearance_labels(crate::i18n::current()).0,
+            appearance_labels: appearance_labels(crate::i18n::document()).0,
             graphic,
             ..SignOptions::default()
         };
@@ -1004,7 +1004,7 @@ fn sign_as(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool {
     if d.rect.is_some() || d.field.is_some() {
         ui.label(egui::RichText::new(tl!("Appearance")).font(theme::semibold(12.5)));
         let graphic = graphic_of(app.signature.as_ref(), &d.graphic);
-        let (labels, in_english) = appearance_labels(crate::i18n::current());
+        let (labels, in_english) = appearance_labels(crate::i18n::document());
         let lines = detail_lines(&d.appearance, &labels, &entry.name, &d.reason, &d.location, &date);
         preview(ui, t, &entry.name, &d.appearance, &lines, graphic.as_ref(), &mut app.sign_graphic_preview);
         if in_english && d.appearance.labels {

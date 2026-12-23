@@ -149,9 +149,10 @@ impl OutlinePen for Pen<'_> {
     }
 }
 
-/// The interface's faces in the order egui looks a character up in them.
+/// The interface's faces in the order a Korean host build looks a character up in them.
 fn faces(defs: &egui::FontDefinitions) -> Vec<FontRef<'_>> {
-    let names = defs.families.get(&egui::FontFamily::Proportional).map(Vec::as_slice).unwrap_or_default();
+    let mut names = defs.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
+    crate::theme::korean_first(&mut names);
     names
         .iter()
         .filter_map(|name| defs.font_data.get(name))

@@ -563,11 +563,14 @@ pub(crate) fn viewer_ownership() -> pdfcraft_engine::Ownership {
     pdfcraft_engine::Ownership { scope: EditScope::Viewer, ..Default::default() }
 }
 
+/// Shown by [`open_in_ppm_screen`]. As [`HOST_OFF`], not a `tl!` literal.
+pub(crate) const OPEN_IN_PPM: &str = "Open this in PPM";
+
 /// The page every host build shows, and nothing else, when no embedding page is connected.
 pub(crate) fn open_in_ppm_screen(ui: &mut egui::Ui) {
     egui::CentralPanel::default().show(ui, |ui| {
         ui.centered_and_justified(|ui| {
-            ui.label(egui::RichText::new("PPM에서 열어 주세요").size(22.0));
+            ui.label(egui::RichText::new(crate::i18n::t(OPEN_IN_PPM)).size(22.0));
         });
     });
 }
@@ -575,13 +578,12 @@ pub(crate) fn open_in_ppm_screen(ui: &mut egui::Ui) {
 use crate::PdfCraftApp;
 
 /// What a refused action says. Not a `tl!` literal, so the 23 other catalogs need no entry for a
-/// text only a host build shows; a host build starts in Korean, so the Korean text is kept here.
+/// text only a host build shows; the host's languages (Korean and Japanese) have it.
 pub(crate) const HOST_OFF: &str = "The administrator has turned this off.";
-const HOST_OFF_KO: &str = "관리자가 이 기능을 꺼 두었습니다.";
 
-/// [`HOST_OFF`] in the current language: Korean, or English in any other.
+/// [`HOST_OFF`] in the current language.
 pub(crate) fn host_off_text() -> &'static str {
-    if crate::i18n::current().code() == "ko" { HOST_OFF_KO } else { HOST_OFF }
+    crate::i18n::t(HOST_OFF)
 }
 
 impl PdfCraftApp {
@@ -800,6 +802,82 @@ mod tests {
         let mut app = PdfCraftApp::new();
         app.host_lock = true;
         app
+    }
+
+    /// The host's language is shown and not saved, and no saved language takes its place; a build that is
+    /// not for a host does not take one.
+    #[test]
+    fn the_host_chooses_the_language_and_it_is_not_saved() {
+        let mut app = locked();
+        let before = app.persist();
+        for (tag, want) in [(Some("ja-JP"), "ja"), (Some("en"), "en"), (None, "ko"), (Some("fr"), "ko")] {
+            app.set_host_language(tag);
+            assert_eq!(app.ui_language().code(), want, "{tag:?}");
+            assert_eq!(app.persist(), before, "{tag:?}");
+        }
+        app.set_host_language(Some("en"));
+        app.restore(r#"{"language":"ja"}"#);
+        assert_eq!(app.ui_language().code(), "en");
+        let mut upstream = PdfCraftApp::new();
+        upstream.host_lock = false;
+        upstream.set_option("language", "de").unwrap();
+        upstream.set_host_language(Some("ja"));
+        assert_eq!(upstream.ui_language().code(), "de");
+    }
+
+    /// The same edits made in Korean, English and Japanese save the same bytes and tell the host the same.
+    #[test]
+    fn documents_and_host_errors_do_not_follow_the_language() {
+        let made = |tag: &str| {
+            let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_eframe(|_| {
+                let mut app = locked();
+                app.set_host_language(Some(tag));
+                app.host_save = Some(Box::new(|_, _, _, _| Ok(())));
+                app.open_bytes("a.pdf", None, pdf()).unwrap();
+                app
+            });
+            h.run_steps(4);
+            assert_eq!(crate::i18n::current().code(), tag);
+            // Text boxes: the width egui measured is saved.
+            for (i, text) in ["plain text", "“quoted” – … €", "§ × ÷ ± °"].into_iter().enumerate() {
+                for bold in [false, true] {
+                    let y = 40.0 + 40.0 * i as f64 + if bold { 20.0 } else { 0.0 };
+                    let style = pdfcraft_engine::AddedText { rect: [10.0, y, 11.0, y + 14.0], bold, ..crate::content_ui::default_style() };
+                    let draft = crate::content_ui::TextDraft { page: 0, index: None, rect: style.rect, text: text.into(), style, focus: true };
+                    h.state_mut().views[0].content.draft = Some(draft);
+                    h.run_steps(3);
+                    let edit = h.state_mut().views[0].content.finish_draft(&[]).expect("the box is written");
+                    assert!(h.state_mut().apply_edit(edit), "{:?}", h.state().toast);
+                    h.run_steps(2);
+                }
+            }
+            let app = h.state_mut();
+            let id = app.active_ids().unwrap().1;
+            app.session.set_date_format("d mmmm yyyy dddd").unwrap();
+            let date = app.date_text(None);
+            let labels = crate::sign_ui::appearance_labels(crate::i18n::document());
+            let bytes = app.session.save_bytes(id).unwrap().as_ref().clone();
+            // What the host is told when an edit is refused.
+            let mut told = Vec::new();
+            let rotate = || pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 };
+            app.session.sync_hold(id, pdfcraft_engine::SyncHold::Everything(tl!("this page is view-only").to_string()));
+            told.push(app.apply_placing(rotate(), "x").unwrap_err());
+            app.session.sync_hold(id, pdfcraft_engine::SyncHold::Nothing);
+            let off = ["page.rotate", "page.rotate_ccw", "page.rotate_dialog"].map(|c| (c.to_string(), false)).to_vec();
+            app.session.set_open_ownership(with_policy(Ownership::default(), off));
+            app.open_bytes("b.pdf", None, pdf()).unwrap();
+            told.push(app.apply_placing(rotate(), "x").unwrap_err());
+            crate::i18n::set_document(None);
+            (date, labels, told, bytes)
+        };
+        let ko = made("ko");
+        assert_eq!(ko.2[1], "관리자가 이 기능을 꺼 두었습니다.");
+        assert!(ko.2[0].contains("보기 전용"), "{:?}", ko.2);
+        for tag in ["en", "ja"] {
+            let other = made(tag);
+            assert_eq!((&other.0, &other.1, &other.2), (&ko.0, &ko.1, &ko.2), "{tag}");
+            assert!(other.3 == ko.3, "{tag}: the saved file differs");
+        }
     }
 
     /// Every command is classified once: a new one is in no list and fails here until someone
@@ -1347,12 +1425,18 @@ mod tests {
         assert_eq!(app.session.get(app.active_ids().unwrap().1).unwrap().info.pages.len(), n);
     }
 
-    /// A refused action says so in Korean in a Korean UI and in English in any other.
+    /// What only a host build shows is said in the host's languages: the Korean it always had, and Japanese.
     #[test]
     fn the_refusal_text_follows_the_language() {
         use crate::i18n::{Lang, set_current};
         set_current(Lang::from_code("ko").unwrap());
-        assert_eq!(host_off_text(), HOST_OFF_KO);
+        assert_eq!(host_off_text(), "관리자가 이 기능을 꺼 두었습니다.");
+        assert_eq!(crate::i18n::t(crate::home::HOST_LOADING), "문서를 불러오는 중입니다");
+        assert_eq!(crate::i18n::t(OPEN_IN_PPM), "PPM에서 열어 주세요");
+        let ja = Lang::from_code("ja").unwrap();
+        for s in [HOST_OFF, crate::home::HOST_LOADING, OPEN_IN_PPM] {
+            assert!(crate::i18n::has(ja, s), "no Japanese for: {s}");
+        }
         set_current(Lang::EN);
         assert_eq!(host_off_text(), HOST_OFF);
     }

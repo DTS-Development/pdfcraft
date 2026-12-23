@@ -405,7 +405,7 @@ impl PdfCraftApp {
         };
         let before = names(self);
         if !self.apply_edit(edit) {
-            return Err(self.toast.as_ref().map(|(m, _)| m.clone()).unwrap_or_else(|| failed.to_string()));
+            return Err(self.refusal_for_host.take().or_else(|| self.toast.as_ref().map(|(m, _)| m.clone())).unwrap_or_else(|| failed.to_string()));
         }
         let Some(doc) = self.active_ids().and_then(|(_, d)| self.session.get(d)) else { return Ok(Vec::new()) };
         let mut placed: Vec<StampPlacement> = doc

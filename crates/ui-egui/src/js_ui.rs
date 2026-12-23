@@ -263,7 +263,7 @@ fn reading_mode_label(mode: &str) -> &'static str {
 /// Preferences: interface language and size, appearance, identity and JavaScript. Returns `true` to close.
 pub(crate) fn preferences_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool {
     ui.label(egui::RichText::new(tl!("Preferences")).font(theme::semibold(18.0)));
-    // A host build is always Korean, so it offers no choice of language.
+    // The host chooses a host build's language, so it offers no choice here.
     if !crate::HOST_LOCK {
         ui.horizontal(|ui| {
             ui.label(tl!("Interface language"));
@@ -281,7 +281,7 @@ pub(crate) fn preferences_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tok
             });
             // Relabel the rest of this dialog in the new language right away, not next frame.
             if app.language != before {
-                crate::i18n::set_current(crate::i18n::Lang::from_pref(&app.language));
+                app.use_language();
             }
         });
     }
@@ -562,7 +562,7 @@ fn date_format(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) {
     }
     ui.horizontal(|ui| {
         let label = ui.label(tl!("Language"));
-        let interface = crate::i18n::current().name();
+        let interface = crate::i18n::document().name();
         let follow = crate::i18n::fmt(tl!("Same as interface ({language})"), &[("language", interface)]);
         let current = app.session.date_language().map(str::to_string);
         let selected = DATE_LANGUAGES.iter().find(|l| current.as_deref() == Some(l.code)).map_or(follow.clone(), |l| l.name.to_string());

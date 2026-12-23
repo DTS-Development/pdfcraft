@@ -1749,7 +1749,8 @@ fn type3_faces(text: &str, family: crate::added::Family, bold: bool) -> Result<(
     let mut japanese = pdfcraft_fonts::document_japanese_fonts_for_style(family == crate::added::Family::Times, bold);
     // Hangul takes the Korean face (the Japanese ones have none), when the build embeds one.
     if text.chars().any(|c| matches!(c, '\u{1100}'..='\u{11ff}' | '\u{3130}'..='\u{318f}' | '\u{a960}'..='\u{a97f}' | '\u{ac00}'..='\u{d7ff}' | '\u{ffa0}'..='\u{ffdc}')) {
-        japanese.extend(pdfcraft_fonts::ui_korean_fonts());
+        // First, so its Hanja and symbols keep their look; the Japanese faces take what it lacks as a whole.
+        japanese.splice(0..0, pdfcraft_fonts::ui_korean_fonts());
     }
     if !text.chars().any(crate::bidi::is_hebrew) {
         return Ok((japanese, false));
@@ -3003,6 +3004,15 @@ pub(crate) fn translate_blocks(doc: &mut Document, page: usize, indexes: &[usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Hangul text takes the Korean face for its Hanja and symbols too, before the Japanese ones.
+    #[test]
+    fn hangul_text_takes_the_korean_face_first() {
+        let Some(korean) = pdfcraft_fonts::ui_korean_fonts().first().map(|f| f.name()) else { return };
+        let first = |s: &str| type3_faces(s, crate::added::Family::Helvetica, false).unwrap().0.first().map(|f| f.name());
+        assert_eq!(first("한글 漢字 ℃"), Some(korean.clone()));
+        assert_ne!(first("漢字"), Some(korean));
+    }
 
     #[test]
     fn paragraph_wrapping_keeps_ideographic_spaces() {

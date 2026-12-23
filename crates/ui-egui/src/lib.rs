@@ -138,14 +138,14 @@ pub mod i18n;
 
 /// [`PdfCraftApp::date_text`] for callers that already borrow other parts of the app.
 pub(crate) fn date_text(session: &Session, fmt: Option<&str>) -> Result<String, String> {
-    let lang = session.date_language().unwrap_or(i18n::current().code());
+    let lang = session.date_language().unwrap_or(i18n::document().code());
     session.today_text(fmt, Some(lang))
 }
 
 /// Today in Preferences ▸ Date format for stamping into a PDF; refused when it has characters
 /// Fill & Sign can't write yet (see [`pdfcraft_engine::dates::unwritable`]).
 pub(crate) fn date_text_for_pdf(session: &Session) -> Result<String, String> {
-    let lang = session.date_language().unwrap_or(i18n::current().code());
+    let lang = session.date_language().unwrap_or(i18n::document().code());
     session.today_text_for_pdf(None, Some(lang))
 }
 
@@ -687,6 +687,12 @@ pub struct PdfCraftApp {
     /// A build for an embedding page (see [`HOST_LOCK`]). Private and set only from the build, so
     /// nothing at run time unlocks it; tests of this crate set it to try both.
     pub(crate) host_lock: bool,
+    /// The interface language the host asked for ([`Self::set_host_language`]); it wins over [`Self::language`]
+    /// and is not saved.
+    host_lang: Option<i18n::Lang>,
+    /// Why the last [`Self::apply_edit`] was refused, as the host is told it: in the document language,
+    /// so what the host receives does not follow the interface language.
+    pub(crate) refusal_for_host: Option<String>,
     /// While the host names the user ([`Self::set_host_author`]): the name saved in settings, which
     /// `persist` keeps writing so the host's name never reaches a PdfCraft opened without a host.
     stored_author: Option<String>,
@@ -1131,6 +1137,8 @@ impl PdfCraftApp {
             os_events: None,
             host_save: None,
             host_lock: host_lock::STARTS_LOCKED,
+            host_lang: None,
+            refusal_for_host: None,
             stored_author: None,
             host_fresh: None,
             host_dirty: None,
@@ -2576,6 +2584,25 @@ impl PdfCraftApp {
         self.comment_prefs.author = name.chars().take(MAX_AUTHOR_CHARS).collect();
     }
 
+    /// The interface language of a host build, from the host's `?lang=` (see [`i18n::host_language`]).
+    /// Nothing is saved; a build that is not for a host keeps the user's own choice.
+    pub fn set_host_language(&mut self, tag: Option<&str>) {
+        if self.host_lock {
+            self.host_lang = Some(i18n::host_language(tag));
+        }
+    }
+
+    /// The language the interface is drawn in: the host's, else the user's preference.
+    pub(crate) fn ui_language(&self) -> i18n::Lang {
+        self.host_lang.unwrap_or_else(|| i18n::Lang::from_pref(&self.language))
+    }
+
+    /// Make [`Self::ui_language`] the current one, with a host build's documents staying Korean.
+    pub(crate) fn use_language(&self) {
+        i18n::set_current(self.ui_language());
+        i18n::set_document(self.host_lang.and_then(|_| i18n::Lang::from_code("ko")));
+    }
+
     /// For a frame an embedding page drives (`?host=parent`): start from a clean screen, whatever an
     /// earlier frame of the origin left. Drops the side panel restored from settings and the egui
     /// memory eframe loaded from localStorage before the app was created, and stops saving both.
@@ -2728,7 +2755,7 @@ impl PdfCraftApp {
         if let Some(defaults) = v["default_zoom"].as_str().and_then(|zoom| self.view_defaults.with_zoom(zoom)) {
             self.view_defaults = defaults;
         }
-        // A host build is always Korean: a saved language choice is not restored.
+        // A host build shows the language the host asks for: a saved choice is not restored.
         if let Some(language) = v["language"].as_str().and_then(i18n::normalize_pref).filter(|_| !self.host_lock) {
             self.language = language.to_string();
         }
@@ -3317,8 +3344,8 @@ impl eframe::App for PdfCraftApp {
         self.window_state.repair(ctx);
         self.dialog_epoch();
         // Notices raised outside `ui` (opened files, OS events, the control channel) translate too.
-        let lang = i18n::Lang::from_pref(&self.language);
-        i18n::set_current(lang);
+        let lang = self.ui_language();
+        self.use_language();
         #[cfg(not(target_arch = "wasm32"))]
         {
             if let Some(worker) = &self.open_worker {
@@ -3327,7 +3354,8 @@ impl eframe::App for PdfCraftApp {
             self.poll_pending_opens();
         }
         // Chinese wants its own faces before the Japanese ones (one baseline per line).
-        let cjk = theme::CjkPreference::for_language(lang.code());
+        let cjk =
+            if self.host_lang.is_some() { theme::CjkPreference::for_host(lang.code()) } else { theme::CjkPreference::for_language(lang.code()) };
         if !self.styled {
             egui_extras::install_image_loaders(ctx);
             theme::install_fonts_for(ctx, cjk);
@@ -3597,7 +3625,7 @@ impl eframe::App for PdfCraftApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        i18n::set_current(i18n::Lang::from_pref(&self.language));
+        self.use_language();
         // Fonts registered via set_fonts only take effect next frame; named families would panic now.
         if !self.fonts_ready {
             ctx.request_repaint();

@@ -66,7 +66,9 @@ impl PdfCraftApp {
         let Some((i, id)) = self.active_ids() else { return false };
         // Host lock: a page or content edit works only through a command that is on, wherever on
         // screen it was started (the page grid's buttons, drags and keys included).
+        self.refusal_for_host = None;
         if self.host_lock && !self.host_edit_allowed(&edit) {
+            self.refusal_for_host = Some(crate::i18n::in_document_language(|| crate::host_lock::host_off_text().to_string()));
             self.notify_host_off();
             return false;
         }
@@ -228,6 +230,11 @@ impl PdfCraftApp {
                 self.note_annot_denied(id, &edit, &e);
                 let message = if matches!(edit, Edit::MoveObjects { .. }) { crate::object_ui::move_error(&e) } else { e.to_string() };
                 // The sharing rules' refusals are said in the UI language; other engine errors stay as they are.
+                let hosted = crate::i18n::hold_for_host(&message);
+                self.refusal_for_host = Some(crate::i18n::in_document_language(|| {
+                    let e = crate::i18n::refusal(&hosted);
+                    crate::i18n::fmt(crate::i18n::t("{label} failed: {e}"), &[("label", &crate::i18n::edit_label(&label)), ("e", &e)])
+                }));
                 let message = crate::i18n::refusal(&message);
                 self.notify_fmt("{label} failed: {e}", &[("label", &crate::i18n::edit_label(&label)), ("e", &message)]);
                 false

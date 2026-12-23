@@ -372,7 +372,7 @@ pub(crate) fn editor_font(look: &pdfcraft_engine::AddedText, size: f32) -> FontI
         (_, true) => FontFamily::Name("semibold".into()),
         (_, false) => FontFamily::Proportional,
     };
-    FontId::new(size, family)
+    FontId::new(size, crate::theme::document_family(&family))
 }
 
 fn color32(color: [f64; 3]) -> Color32 {

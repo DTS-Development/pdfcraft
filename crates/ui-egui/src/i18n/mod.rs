@@ -352,6 +352,14 @@ fn auto_language(host_lock: bool, detect: impl FnOnce() -> Lang) -> Lang {
     detect()
 }
 
+/// The interface language a host asks for with `?lang=`: Korean, English or Japanese by the tag's first part
+/// (`en-US`, `ja_JP`). Korean when the tag is missing or names any other language.
+pub fn host_language(tag: Option<&str>) -> Lang {
+    let primary = tag.unwrap_or_default().trim().split(['-', '_']).next().unwrap_or_default().to_ascii_lowercase();
+    let code = if matches!(primary.as_str(), "en" | "ja") { primary.as_str() } else { "ko" };
+    Lang::from_code(code).unwrap_or(Lang::EN)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn detect_system_lang() -> Lang {
     for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
@@ -424,6 +432,28 @@ thread_local! {
     // Per thread, as in PhotoCraft: independent app and test threads (kittest harnesses run in
     // parallel) must not change each other's drawing language.
     static CURRENT: Cell<Lang> = const { Cell::new(Lang::EN) };
+    static DOCUMENT: Cell<Option<Lang>> = const { Cell::new(None) };
+}
+
+/// Set the language of what the interface writes into documents and tells the host ([`document`]);
+/// `None` follows the interface. A host build fixes it, so the same edit saves the same bytes
+/// whatever language the host shows the editor in.
+pub fn set_document(lang: Option<Lang>) {
+    DOCUMENT.set(lang);
+}
+
+/// The language of dates and labels written into a document, and of refusals told to the host.
+pub fn document() -> Lang {
+    DOCUMENT.get().unwrap_or_else(current)
+}
+
+/// Run `f` with [`document`] as the current language.
+pub fn in_document_language<T>(f: impl FnOnce() -> T) -> T {
+    let shown = current();
+    set_current(document());
+    let out = f();
+    set_current(shown);
+    out
 }
 
 /// Set the UI language for drawing (the shell calls this once per frame from the preference), so
@@ -521,6 +551,23 @@ const OWNERSHIP_REFUSALS: [&str; 7] = [
 /// `message` said in the UI language if it is one of the sharing rules' refusals, else as it is.
 pub fn refusal(message: &str) -> String {
     if OWNERSHIP_REFUSALS.contains(&message) { words(message) } else { message.to_owned() }
+}
+
+/// Why simultaneous editing holds edits back (`host_sync`). The session keeps the reason as it is shown.
+const SYNC_HOLDS: [&str; 8] = [
+    "the document has no more ids to give out",
+    "you have used up your share of ids in this document",
+    "this page is view-only",
+    "the document's ids are too far ahead for the server to give out more",
+    "the server gave ids that the document already uses",
+    "the whole document is being changed for everyone",
+    "Simultaneous editing is catching up with the server.",
+    "wait until the others have your last changes",
+];
+
+/// `message` in the [`document`] language if it is a hold's reason in the current one, else as it is.
+pub fn hold_for_host(message: &str) -> String {
+    SYNC_HOLDS.iter().find(|s| t(s) == message).map_or(message, |s| tr(document(), s)).to_owned()
 }
 
 /// Like [`tr`], for an English string that needs a disambiguating `context`.
@@ -1103,6 +1150,49 @@ mod tests {
         assert_eq!(auto_language(false, JA), JA());
     }
 
+    #[test]
+    fn the_host_language_is_one_of_three() {
+        for (tag, want) in [
+            (Some("ko"), "ko"),
+            (Some("en"), "en"),
+            (Some("ja"), "ja"),
+            (Some("en-US"), "en"),
+            (Some("ja-JP"), "ja"),
+            (Some("JA_jp"), "ja"),
+            (Some("ko-KR"), "ko"),
+            (None, "ko"),
+            (Some(""), "ko"),
+            (Some("auto"), "ko"),
+            (Some("fr"), "ko"),
+            (Some("english"), "ko"),
+            (Some("zh-Hans"), "ko"),
+        ] {
+            assert_eq!(host_language(tag).code(), want, "{tag:?}");
+        }
+    }
+
+    /// Whatever a Korean screen can say, a Japanese one says too: the same keys in the same contexts,
+    /// none empty, with the same placeholders.
+    #[test]
+    fn japanese_covers_the_korean_catalog() {
+        let ko = parse_entries(Lang::from_code("ko").expect("ko registered").0.source, 1).0;
+        let ja = parse_entries(JA().0.source, 1).0;
+        let mut wrong = Vec::new();
+        for k in &ko {
+            match ja.iter().find(|j| j.context == k.context && j.source == k.source) {
+                None => wrong.push(format!("missing: {:?} {:?}", k.context, k.source)),
+                Some(j) if j.translation.trim().is_empty() => wrong.push(format!("empty: {:?}", k.source)),
+                Some(j) => {
+                    let set = |s: &str| placeholders(s).into_iter().map(str::to_owned).collect::<std::collections::BTreeSet<_>>();
+                    if set(&j.translation) != set(&k.translation) || j.translation.matches("{}").count() != k.translation.matches("{}").count() {
+                        wrong.push(format!("placeholders: {:?} -> {:?}", k.source, j.translation));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// The refusals a shared document shows (someone else's comment, a read-only or viewer-only page)
     /// are said in Korean, not in the English of the layer below.
     #[test]
@@ -1185,7 +1275,7 @@ mod tests {
     fn history_labels_keep_captured_names() {
         set_current(JA());
         assert_eq!(action_label("Insert pages from Save {e}.pdf"), "Save {e}.pdf からページを挿入");
-        assert_eq!(command_label("Undo Insert pages from Save {e}.pdf"), "取り消し Save {e}.pdf からページを挿入");
+        assert_eq!(command_label("Undo Insert pages from Save {e}.pdf"), "取り消し: Save {e}.pdf からページを挿入");
         assert_eq!(action_label("Untranslated custom action"), "Untranslated custom action");
         assert_eq!(menu_label("file.open", "Open…"), "開く…");
         set_current(Lang::EN);
@@ -2403,6 +2493,9 @@ mod tests {
         );
     }
 
+    /// Said only in the PPM host build, which shows Korean, English or Japanese.
+    const HOST_ONLY: [&str; 3] = [crate::home::HOST_LOADING, crate::host_lock::OPEN_IN_PPM, crate::host_lock::HOST_OFF];
+
     #[test]
     fn lithuanian_covers_bundled_catalog_keys_including_dynamic_dialog_labels() {
         // Compare English keys, not other languages' translations. Literal scans alone
@@ -2412,7 +2505,7 @@ mod tests {
         for reference in LANGUAGES.iter().filter(|language| language.code != "lt") {
             let (entries, errors) = catalog::parse_entries(reference.source, reference.plural_forms());
             assert!(errors.is_empty(), "{}: invalid reference catalog: {errors:?}", reference.code);
-            for entry in entries {
+            for entry in entries.into_iter().filter(|e| !HOST_ONLY.contains(&e.source.as_str())) {
                 let translated = match entry.context.as_str() {
                     "" => lt.catalog().plain(&entry.source),
                     "@id" => lt.catalog().id(&entry.source),
@@ -2625,7 +2718,7 @@ mod tests {
         for reference in LANGUAGES.iter().filter(|language| language.code != "vi") {
             let (entries, errors) = catalog::parse_entries(reference.source, reference.plural_forms());
             assert!(errors.is_empty(), "{}: invalid reference catalog: {errors:?}", reference.code);
-            for entry in entries {
+            for entry in entries.into_iter().filter(|e| !HOST_ONLY.contains(&e.source.as_str())) {
                 let translated = match entry.context.as_str() {
                     "" => vi.catalog().plain(&entry.source),
                     "@id" => vi.catalog().id(&entry.source),
