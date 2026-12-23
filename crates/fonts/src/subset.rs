@@ -196,6 +196,9 @@ pub fn width(face: &CraftFont, s: &str, size: f64) -> f64 {
     sum / upem * size
 }
 
+/// More than the ToUnicode map of any [`SubsetFont`] decodes to, with every character of the face in it.
+pub const MAX_TO_UNICODE: usize = 1 << 20;
+
 /// A subset font for one run of text.
 #[derive(Clone)]
 pub struct SubsetFont {
@@ -385,6 +388,23 @@ mod tests {
         // Korean with kanji.
         assert_eq!(Faces::of("배관 配管").unwrap().used().len(), 2);
         assert!(Faces::of("\n").is_some_and(|f| f.runs("").is_empty()));
+    }
+
+    #[test]
+    fn the_map_of_a_whole_face_is_within_the_limit() {
+        for face in faces() {
+            let all: String = FontRef::new(face.bytes)
+                .unwrap()
+                .charmap()
+                .mappings()
+                .filter_map(|(c, _)| char::from_u32(c))
+                .filter(|c| crate::embedding::covers(face.bytes, c.encode_utf8(&mut [0; 4])))
+                .collect();
+            let font = cut(face, &all).unwrap();
+            let Some(Object::Stream(map)) = font.dict.get(b"ToUnicode") else { panic!() };
+            let size = map.decoded().unwrap().len();
+            assert!(all.chars().count() > 5000 && size < MAX_TO_UNICODE / 2, "{}: {size}", face.family);
+        }
     }
 
     #[test]

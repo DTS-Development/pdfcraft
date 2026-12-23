@@ -1961,6 +1961,37 @@ fn a_font_without_a_readable_map_is_not_reused() {
     }
 }
 
+/// Another program's font may have a map of any size: one past the limit is not decoded in full.
+#[test]
+fn a_map_too_big_to_be_ours_is_not_read() {
+    use pdfcraft_fonts::subset::MAX_TO_UNICODE;
+    let doc = fixture();
+    for (size, read) in [(MAX_TO_UNICODE, true), (MAX_TO_UNICODE + 1, false)] {
+        let data = vec![b' '; size];
+        for map in [Stream::flate(Dict::new(), &data), Stream { dict: Dict::new(), raw: data.clone().into() }] {
+            let mut font = Dict::new();
+            font.set(b"Subtype".to_vec(), Object::name("Type0"));
+            font.set(b"BaseFont".to_vec(), Object::name("ABCDEF+NanumGothic"));
+            font.set(b"ToUnicode".to_vec(), Object::Stream(map));
+            assert_eq!(font_key(&doc, &font).is_some(), read, "{size}");
+        }
+    }
+    if pdfcraft_fonts::subset::face().is_none() {
+        return;
+    }
+    // A comment in such a font gets a new one when it is redrawn.
+    let mut doc = fixture();
+    let t = add_annotation(&mut doc, &new(0, Shape::TextBox { rect: [20.0, 600.0, 220.0, 700.0], font_size: 12.0 }), &meta("k")).unwrap();
+    set_contents(&mut doc, 0, t, "가나", &meta("")).unwrap();
+    let r = annots(&doc, page_ref(&doc, 0).unwrap())[t].as_ref().unwrap();
+    let old = helv(&doc, r);
+    let big = doc.add(Object::Stream(Stream::flate(Dict::new(), &vec![b' '; MAX_TO_UNICODE + 1])));
+    doc.update_dict(old.as_ref().unwrap(), |f| f.set(b"ToUnicode".to_vec(), Object::Ref(big))).unwrap();
+    set_style(&mut doc, 0, t, Some([1.0, 0.0, 0.0]), None, None, None, &meta("")).unwrap();
+    assert_ne!(helv(&doc, r), old);
+    assert_eq!(drawn_text(&doc, r), "가나");
+}
+
 /// In one display copy: past the cache of cut subsets, one set of characters comes in two
 /// orders. Each has its font, and both are shared from then on.
 #[test]

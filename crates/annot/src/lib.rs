@@ -1497,11 +1497,12 @@ impl FontPool {
 /// common reads as other characters.
 type FontKey = (Vec<u8>, Vec<u8>);
 
-/// The [`FontKey`] of a Type0 font, or `None` when it has no name or no map that can be read.
+/// The [`FontKey`] of a Type0 font, or `None` when it has no name or no map that can be read. The
+/// font may be another program's: a map bigger than any of ours is not one of ours, and not read.
 fn font_key(doc: &Document, font: &Dict) -> Option<FontKey> {
     let name = font.name(b"BaseFont").filter(|_| font.name(b"Subtype") == Some(b"Type0"))?.to_vec();
     match &*doc.resolve(font.get(b"ToUnicode")?) {
-        Object::Stream(map) => Some((name, map.decoded().ok()?)),
+        Object::Stream(map) => Some((name, map.decoded_within(pdfcraft_fonts::subset::MAX_TO_UNICODE).ok()?)),
         _ => None,
     }
 }
