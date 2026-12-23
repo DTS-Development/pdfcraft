@@ -1452,8 +1452,8 @@ fn nested_stream_bytes(o: &Object) -> usize {
 /// text falls back to `?`, marked as such.
 #[derive(Default)]
 struct FontPool {
-    /// Embedded fonts by `/BaseFont` (which carries the glyph-set tag).
-    by_name: std::collections::HashMap<Vec<u8>, Object>,
+    /// Embedded fonts by [`font_key`].
+    fonts: std::collections::HashMap<FontKey, Object>,
     count: usize,
     bytes: usize,
 }
@@ -1477,10 +1477,9 @@ impl FontPool {
         // Text in several bundled faces has a subset font for each (`Helv`, `Helv1`…).
         for (_, font) in fonts.iter() {
             if let Object::Ref(_) = font
-                && let Some(name) =
-                    doc.resolve(font).as_dict().filter(|f| f.name(b"Subtype") == Some(b"Type0")).and_then(|f| f.name(b"BaseFont")).map(<[u8]>::to_vec)
+                && let Some(key) = doc.resolve(font).as_dict().and_then(|f| font_key(doc, f))
             {
-                self.by_name.insert(name, font.clone());
+                self.fonts.insert(key, font.clone());
             }
         }
     }
@@ -1491,9 +1490,24 @@ impl FontPool {
     }
 }
 
+/// What makes two subset fonts the same one: `/BaseFont`, which carries the glyph-set tag, and the
+/// decoded ToUnicode map. The tag is the same for the same characters in any order, but the codes
+/// follow the order of the text the font was cut for, so text shown in a font with only the tag in
+/// common reads as other characters.
+type FontKey = (Vec<u8>, Vec<u8>);
+
+/// The [`FontKey`] of a Type0 font, or `None` when it has no name or no map that can be read.
+fn font_key(doc: &Document, font: &Dict) -> Option<FontKey> {
+    let name = font.name(b"BaseFont").filter(|_| font.name(b"Subtype") == Some(b"Type0"))?.to_vec();
+    match &*doc.resolve(font.get(b"ToUnicode")?) {
+        Object::Stream(map) => Some((name, map.decoded().ok()?)),
+        _ => None,
+    }
+}
+
 /// The embedded fonts of a built appearance (one per bundled face its text is drawn in): their
-/// resource names and `/BaseFont`s.
-fn embedded_fonts(stream: &Stream) -> Vec<(Vec<u8>, Vec<u8>)> {
+/// resource names and [`FontKey`]s.
+fn embedded_fonts(doc: &Document, stream: &Stream) -> Vec<(Vec<u8>, Option<FontKey>)> {
     let Some(fonts) = stream.dict.get(b"Resources").and_then(Object::as_dict).and_then(|r| r.get(b"Font")).and_then(Object::as_dict) else {
         return Vec::new();
     };
@@ -1501,19 +1515,19 @@ fn embedded_fonts(stream: &Stream) -> Vec<(Vec<u8>, Vec<u8>)> {
         .iter()
         .filter_map(|(k, v)| {
             let f = v.as_dict().filter(|f| f.name(b"Subtype") == Some(b"Type0"))?;
-            Some((k.clone(), f.name(b"BaseFont")?.to_vec()))
+            Some((k.clone(), font_key(doc, f)))
         })
         .collect()
 }
 
 /// Make the built appearance's embedded fonts indirect objects shared through `pool` (streams
-/// must be indirect; the same glyph set is stored once). False when `pool` has no room for one.
+/// must be indirect; the same font is stored once). False when `pool` has no room for one.
 fn place_fonts(doc: &mut Document, stream: &mut Stream, pool: &mut FontPool) -> bool {
-    for (resource, base) in embedded_fonts(stream) {
+    for (resource, key) in embedded_fonts(doc, stream) {
         let Some(Object::Dict(res)) = stream.dict.get_mut(b"Resources") else { return true };
         let Some(Object::Dict(fonts)) = res.get_mut(b"Font") else { return true };
         let Some(slot) = fonts.get_mut(&resource) else { continue };
-        if let Some(shared) = pool.by_name.get(&base) {
+        if let Some(shared) = key.as_ref().and_then(|k| pool.fonts.get(k)) {
             *slot = shared.clone();
             continue;
         }
@@ -1524,7 +1538,9 @@ fn place_fonts(doc: &mut Document, stream: &mut Stream, pool: &mut FontPool) -> 
         hoist_streams(doc, slot);
         let font = std::mem::replace(slot, Object::Null);
         *slot = Object::Ref(doc.add(font));
-        pool.by_name.insert(base, slot.clone());
+        if let Some(key) = key {
+            pool.fonts.insert(key, slot.clone());
+        }
         pool.count += 1;
         pool.bytes += bytes;
     }

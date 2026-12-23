@@ -1882,6 +1882,110 @@ fn display_copies_share_subset_fonts_and_stop_at_the_limit() {
     assert!(cache.bytes > 70 * 1000, "embedded font streams count against the cache budget: {}", cache.bytes);
 }
 
+/// What the text of a one-line annotation drawn in the bundled faces reads as: each code shown,
+/// through the ToUnicode map of the font it is shown in.
+fn drawn_text(doc: &Document, r: ObjRef) -> String {
+    let content = ap_content(doc, doc.get(r).as_dict().unwrap());
+    let tokens: Vec<&str> = content.split_whitespace().collect();
+    let (mut map, mut out) = (std::collections::HashMap::new(), String::new());
+    for (i, t) in tokens.iter().enumerate() {
+        if *t == "Tf" {
+            let font = ap_font(doc, r, tokens[i - 2].trim_start_matches('/').as_bytes());
+            let Object::Stream(tu) = &*doc.resolve(doc.resolve(&font).as_dict().unwrap().get(b"ToUnicode").unwrap()) else { panic!() };
+            let tu = String::from_utf8(tu.decoded().unwrap()).unwrap();
+            map = tu
+                .lines()
+                .filter_map(|l| l.strip_prefix('<')?.strip_suffix('>')?.split_once("> <"))
+                .map(|(code, c)| (code.to_string(), char::from_u32(u32::from_str_radix(c, 16).unwrap()).unwrap()))
+                .collect();
+        } else if *t == "Tj" {
+            let codes = tokens[i - 1].trim_matches(['<', '>']);
+            out.extend(codes.as_bytes().chunks(4).map(|c| map[std::str::from_utf8(c).unwrap()]));
+        }
+    }
+    out
+}
+
+/// A subset font numbers its glyphs in the order of the text it was cut for, so a font of the
+/// same characters in another order is another font: a reopened comment retyped with its own
+/// characters in another order shows the new text, not the old font's.
+#[test]
+fn the_same_characters_in_another_order_are_drawn_as_typed_after_reopening() {
+    if !korean_and_japanese_faces() {
+        return;
+    }
+    for (first, then) in [("가나 다", "다 나가"), ("온도 25℃ 배관㎜", "㎜ 배관 ℃52 도온")] {
+        let mut doc = fixture();
+        let t = add_annotation(&mut doc, &new(0, Shape::TextBox { rect: [20.0, 600.0, 220.0, 700.0], font_size: 12.0 }), &meta("k")).unwrap();
+        set_contents(&mut doc, 0, t, first, &meta("")).unwrap();
+        let r = annots(&doc, page_ref(&doc, 0).unwrap())[t].as_ref().unwrap();
+        assert_eq!(drawn_text(&doc, r), first);
+        let bytes = write_incremental(&doc, &SaveOptions::default()).unwrap();
+        // Another run of the program: no subset cut before (the cache is per thread).
+        std::thread::spawn(move || {
+            let mut doc = Document::open(Arc::new(bytes)).unwrap();
+            set_contents(&mut doc, 0, t, then, &meta("")).unwrap();
+            assert_eq!(text(&list(&doc, 0)[t], b"Contents"), then);
+            assert_eq!(drawn_text(&doc, r), then);
+            // The new font is reused in turn.
+            let (font, objects) = (helv(&doc, r), doc.object_numbers().len());
+            set_style(&mut doc, 0, t, Some([1.0, 0.0, 0.0]), None, None, None, &meta("")).unwrap();
+            assert_eq!((helv(&doc, r), drawn_text(&doc, r).as_str()), (font, then));
+            assert!(doc.object_numbers().len() <= objects + 1, "only the new appearance stream is added");
+        })
+        .join()
+        .unwrap();
+    }
+}
+
+/// A font whose ToUnicode map is gone or can't be read is not reused: nothing says what its codes are.
+#[test]
+fn a_font_without_a_readable_map_is_not_reused() {
+    if pdfcraft_fonts::subset::face().is_none() {
+        return;
+    }
+    for map in [None, Some(Object::Int(1))] {
+        let mut doc = fixture();
+        let t = add_annotation(&mut doc, &new(0, Shape::TextBox { rect: [20.0, 600.0, 220.0, 700.0], font_size: 12.0 }), &meta("k")).unwrap();
+        set_contents(&mut doc, 0, t, "가나", &meta("")).unwrap();
+        let r = annots(&doc, page_ref(&doc, 0).unwrap())[t].as_ref().unwrap();
+        let old = helv(&doc, r);
+        doc.update_dict(old.as_ref().unwrap(), |f| match map {
+            Some(m) => f.set(b"ToUnicode".to_vec(), m),
+            None => drop(f.remove(b"ToUnicode")),
+        })
+        .unwrap();
+        set_style(&mut doc, 0, t, Some([1.0, 0.0, 0.0]), None, None, None, &meta("")).unwrap();
+        assert_ne!(helv(&doc, r), old);
+        assert_eq!(drawn_text(&doc, r), "가나");
+    }
+}
+
+/// In one display copy: past the cache of cut subsets, one set of characters comes in two
+/// orders. Each has its font, and both are shared from then on.
+#[test]
+fn a_display_copy_shares_a_font_for_each_order_of_the_same_characters() {
+    if pdfcraft_fonts::subset::face().is_none() {
+        return;
+    }
+    let mut doc = fixture();
+    // More sets than the subset cache holds between the two orders.
+    let others = |from: u32| (0..40).map(move |i| format!("하{}", char::from_u32(0xAC10 + from + i).unwrap()));
+    let texts: Vec<String> =
+        ["가나".to_string()].into_iter().chain(others(0)).chain(["나가".into()]).chain(others(0)).chain(["가나".into(), "나가".into()]).collect();
+    let all: Vec<ObjRef> = texts.iter().map(|t| bare_free_text(&mut doc, t, 100.0)).collect();
+    let mut cache = AppearanceCache::default();
+    for pass in 0..2 {
+        let shown = with_missing_appearances_cached(&doc, &mut cache).expect("a display copy");
+        for (r, t) in all.iter().zip(&texts) {
+            assert_eq!(&drawn_text(&shown, *r), t, "pass {pass}");
+        }
+        let type0 = |o: &Object| o.as_dict().is_some_and(|d| d.name(b"Subtype") == Some(b"Type0"));
+        let stored = shown.object_numbers().into_iter().filter(|n| type0(&shown.get(ObjRef { num: *n, generation: 0 }))).count();
+        assert_eq!(stored, 42, "40 sets once each, and one in its two orders");
+    }
+}
+
 #[test]
 fn editing_a_korean_comment_reuses_its_font_when_the_glyphs_stay() {
     if pdfcraft_fonts::subset::face().is_none() {
