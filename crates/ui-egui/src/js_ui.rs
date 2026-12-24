@@ -6,6 +6,7 @@ use pdfcraft_engine::js::{JsOutput, Request};
 use pdfcraft_engine::{DocId, Edit};
 
 use crate::theme::{self, Tokens};
+use crate::widgets::LongList;
 use crate::{PdfCraftApp, widgets};
 
 /// The JavaScript console: the input and the output so far.
@@ -269,7 +270,7 @@ pub(crate) fn preferences_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tok
             ui.label(tl!("Interface language"));
             let selected = crate::i18n::Lang::from_code(&app.language).map_or(tl!("Auto"), crate::i18n::Lang::name);
             let before = app.language.clone();
-            egui::ComboBox::from_id_salt("interface-language").selected_text(selected).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("interface-language").selected_text(selected).show_long(ui, |ui| {
                 if ui.selectable_value(&mut app.language, crate::i18n::AUTO.to_string(), tl!("Auto")).clicked() {
                     ui.close();
                 }
@@ -293,7 +294,7 @@ pub(crate) fn preferences_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tok
         let auto_percent = ui_scale::percent(ui_scale::drawn(None, app.system_text_scale, native));
         let auto = crate::i18n::fmt(tl!("Auto ({percent}%)"), &[("percent", &auto_percent.to_string())]);
         let selected = app.ui_scale.map_or_else(|| auto.clone(), |f| format!("{}%", ui_scale::percent(f)));
-        egui::ComboBox::from_id_salt("interface-size").selected_text(selected).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("interface-size").selected_text(selected).show_long(ui, |ui| {
             if ui.selectable_value(&mut app.ui_scale, None, auto).clicked() {
                 ui.close();
             }
@@ -517,7 +518,7 @@ fn date_format(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) {
         egui::ComboBox::from_id_salt("date-format")
             .selected_text(selected)
             .width(240.0)
-            .show_ui(ui, |ui| {
+            .show_long(ui, |ui| {
                 for f in DATE_FORMATS {
                     if ui.selectable_label(current == f, sample(app, f)).clicked() && app.session.set_date_format(f).is_ok() {
                         app.date_format_draft = None;
@@ -574,7 +575,7 @@ fn date_format(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) {
         egui::ComboBox::from_id_salt("date-language")
             .selected_text(selected)
             .width(240.0)
-            .show_ui(ui, |ui| {
+            .show_long(ui, |ui| {
                 if ui.selectable_label(current.is_none(), follow).clicked() && app.session.set_date_language(None).is_ok() {
                     ui.close();
                 }

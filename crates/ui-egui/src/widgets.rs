@@ -240,6 +240,26 @@ pub fn submenu(ui: &mut egui::Ui, label: &str, contents: impl FnOnce(&mut egui::
     ui.menu_button(label, |ui| menu_contents(ui, contents));
 }
 
+/// A drop-down list that can be longer than its popup, which then scrolls. A click on an item closes
+/// it; a click on its scroll bar does not, as it does with [`egui::ComboBox::show_ui`].
+pub trait LongList {
+    fn show_long<R>(self, ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<Option<R>>;
+}
+
+impl LongList for egui::ComboBox {
+    fn show_long<R>(self, ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<Option<R>> {
+        self.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show_ui(ui, |ui| {
+            let out = contents(ui);
+            // The scroll bar takes clicks too, but it is the only thing here that can be dragged.
+            let clicked = ui.ctx().interaction_snapshot(|s| s.clicked).and_then(|id| ui.ctx().read_response(id));
+            if clicked.is_some_and(|r| r.layer_id == ui.layer_id() && !r.sense.senses_drag()) {
+                ui.close();
+            }
+            out
+        })
+    }
+}
+
 /// Corner radius of a checkbox's box. With the widgets' radius (`Tokens::radius`, 6) egui's 14 px
 /// box is a circle, the shape of a radio button, and View ▸ Page display has both.
 const CHECKBOX_RADIUS: u8 = 3;
@@ -873,7 +893,52 @@ mod tests {
 #[cfg(test)]
 mod long_menus {
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{By, Queryable};
+
+    use super::LongList;
+
+    fn short_click<S>(h: &mut Harness<'_, S>, at: egui::Pos2) {
+        h.hover_at(at);
+        h.run_steps(2);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            h.run_steps(1);
+        }
+        h.run_steps(3);
+    }
+
+    /// A short click on the scroll bar of a long drop-down list scrolls it; it closed the list. An item
+    /// still closes it, and so does a click outside.
+    #[test]
+    fn a_click_on_a_long_lists_scroll_bar_keeps_it_open() {
+        let mut h = Harness::builder().with_size(egui::vec2(400.0, 400.0)).build_ui_state(
+            |ui, picked: &mut usize| {
+                egui::ComboBox::from_id_salt("long").selected_text("list").show_long(ui, |ui| {
+                    for i in 0..30 {
+                        ui.selectable_value(picked, i, format!("Item {i:02}"));
+                    }
+                });
+            },
+            99,
+        );
+        let open = |h: &Harness<'_, usize>| h.query_by_label("Item 00").is_some();
+        let bar = |h: &Harness<'_, usize>| h.query_all(By::new().role(egui::accesskit::Role::ScrollBar)).next().map(|n| n.rect());
+        let button = h.get_by_role(egui::accesskit::Role::ComboBox).rect().center();
+        short_click(&mut h, button);
+        assert!(open(&h), "the button opens it");
+        let at = bar(&h).expect("a scroll bar");
+        short_click(&mut h, egui::pos2(at.center().x, at.bottom() - 4.0));
+        assert!(open(&h), "the bar closes the list");
+        assert!(h.get_by_label("Item 00").rect().bottom() < at.top(), "the click scrolls");
+        let item = h.query_all_by_label_contains("Item ").map(|n| n.rect()).find(|r| at.contains(egui::pos2(at.center().x, r.center().y))).unwrap();
+        short_click(&mut h, item.center());
+        assert!(!open(&h), "an item leaves the list open");
+        assert_ne!(*h.state(), 99);
+        short_click(&mut h, button);
+        assert!(open(&h));
+        short_click(&mut h, egui::pos2(380.0, 380.0));
+        assert!(!open(&h), "a click outside leaves the list open");
+    }
 
     /// In a window lower than one item, a menu still has room for one.
     #[test]

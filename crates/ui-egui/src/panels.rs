@@ -6,6 +6,7 @@ use pdfcraft_engine::catalog::{self, Availability, TOOL_GROUPS, ToolGroup};
 use pdfcraft_render::{DocInfo, FieldKind, OutlineItem};
 
 use crate::theme::{self, Tokens};
+use crate::widgets::LongList;
 use crate::{LeftPanel, PdfCraftApp, RightPanel, icons, widgets};
 
 const COLLAPSED_TOOLS: usize = 14;
@@ -403,7 +404,7 @@ fn format_section(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) {
                     .and_then(|r| font_choices.iter().find(|f| &f.resource == r))
                     .map_or(tl!("Keep source fonts"), |f| f.face.as_str()),
             )
-            .show_ui(ui, |ui| {
+            .show_long(ui, |ui| {
                 changed |= ui.selectable_value(&mut ed.font_resource, None, tl!("Keep source fonts")).changed();
                 for font in font_choices.iter().filter(|f| !f.resource.starts_with("PCApproved")) {
                     changed |= ui.selectable_value(&mut ed.font_resource, Some(font.resource.clone()), &font.face).changed();
@@ -413,7 +414,7 @@ fn format_section(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) {
             app.pick_files(crate::files::FilePurpose::TextFont { page: ed.page }, false);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        egui::ComboBox::from_id_salt("installed-document-font").selected_text(tl!("Installed fonts…")).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("installed-document-font").selected_text(tl!("Installed fonts…")).show_long(ui, |ui| {
             if let Some(fonts) = crate::files::installed_font_files(ui.ctx()) {
                 if fonts.is_empty() {
                     ui.label(tl!("No openly licensed document fonts found. Load a font file."));

@@ -7,6 +7,7 @@ use pdfcraft_engine::DocId;
 use pdfcraft_engine::compare::{Comparison, Kind};
 
 use crate::theme::{self, Tokens};
+use crate::widgets::LongList;
 use crate::{PdfCraftApp, RightPanel, widgets};
 
 /// The last comparison.
@@ -181,7 +182,7 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> (boo
         ui.label(tl!("Old file:"));
         let shown =
             others.iter().find(|(id, _)| Some(*id) == app.compare_old).map_or(tl!("Open the older version first").to_string(), |(_, n)| n.clone());
-        egui::ComboBox::from_id_salt("compare-old").selected_text(shown).width(320.0).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("compare-old").selected_text(shown).width(320.0).show_long(ui, |ui| {
             for (id, n) in &others {
                 ui.selectable_value(&mut app.compare_old, Some(*id), n);
             }

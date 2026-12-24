@@ -7,6 +7,7 @@ use egui::{Align, Layout};
 use pdfcraft_engine::actions::{Action, Step, builtin};
 
 use crate::theme::{self, Tokens};
+use crate::widgets::LongList;
 use crate::{PdfCraftApp, widgets};
 
 /// The Action Wizard's state.
@@ -343,7 +344,7 @@ fn edit_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool {
     let all = Step::all();
     let add = &mut app.wizard.add;
     ui.horizontal(|ui| {
-        egui::ComboBox::from_id_salt("action-add-step").selected_text(tl!(all[(*add).min(all.len() - 1)].label())).width(240.0).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("action-add-step").selected_text(tl!(all[(*add).min(all.len() - 1)].label())).width(240.0).show_long(ui, |ui| {
             for (i, s) in all.iter().enumerate() {
                 ui.selectable_value(add, i, tl!(s.label()));
             }
