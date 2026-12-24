@@ -200,7 +200,8 @@ pub fn menu_item(ui: &mut egui::Ui, label: &str, shortcut: &str) -> Response {
 
 /// The contents of a menu, which scrolls when it is taller than the window. egui moves a menu into
 /// the window but never shortens it, so the items past the bottom edge could not be reached. A menu
-/// that fits is laid out as if this were not here.
+/// that fits is laid out as if this were not here. A click on the scroll bar is a click in the menu,
+/// so the popup needs [`egui::PopupCloseBehavior::CloseOnClickOutside`], and its items close it.
 pub fn menu_contents<R>(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let frame = egui::Frame::menu(ui.style());
     let room = (ui.ctx().content_rect().height() - frame.total_margin().sum().y).max(0.0);
@@ -214,9 +215,13 @@ pub fn menu_contents<R>(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui) 
         ui.spacing_mut().scroll.bar_outer_margin = -frame.inner_margin.rightf();
         let area = egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
             let out = contents(ui);
-            // An item reached with the keyboard comes into view.
-            let focused = ui.memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id));
-            if let Some(item) = focused.filter(|r| r.gained_focus() && r.layer_id == ui.layer_id()) {
+            // An item reached with the keyboard comes into view, once, so the wheel can leave it. The
+            // arrow keys move the focus after the pass, so `gained_focus` never tells of it.
+            let focus = ui.memory(|m| m.focused());
+            let seen = ui.id().with("seen focus");
+            if ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<Option<egui::Id>>(seen), focus)) != focus
+                && let Some(item) = focus.and_then(|id| ui.ctx().read_response(id)).filter(|r| r.layer_id == ui.layer_id())
+            {
                 ui.scroll_to_rect(item.rect, None);
             }
             out
@@ -862,5 +867,77 @@ mod tests {
         assert!(long.starts_with(fitted.trim_end_matches('\u{2026}')));
         assert_eq!(fit_line(long, 0.0, width), "");
         assert_eq!(fit_line("ééé", 2.0, width), "é\u{2026}");
+    }
+}
+
+#[cfg(test)]
+mod long_menus {
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    /// In a window lower than one item, a menu still has room for one.
+    #[test]
+    fn a_menu_in_a_very_low_window_has_room_for_an_item() {
+        for height in [1.0, 12.0, 30.0] {
+            let mut h = Harness::builder().with_size(egui::vec2(300.0, height)).build_ui_state(
+                |ui, seen: &mut f32| {
+                    let button = ui.button("menu");
+                    let popup = egui::Popup::menu(&button).open(true).show(|ui| {
+                        super::menu_contents(ui, |ui| {
+                            for i in 0..20 {
+                                let _ = ui.button(format!("Item {i:02}"));
+                            }
+                        });
+                    });
+                    *seen = popup.map_or(0.0, |p| p.response.rect.height());
+                },
+                0.0,
+            );
+            h.run_steps(6);
+            let item = h.ctx.global_style().spacing.interact_size.y;
+            assert!(*h.state() >= item, "{height}: {} of {item}", h.state());
+        }
+    }
+
+    /// The arrow keys and Tab move through a menu that scrolls, and the item reached is in view. The wheel
+    /// still scrolls away from it.
+    #[test]
+    fn a_menu_follows_the_keyboard() {
+        for key in [egui::Key::ArrowDown, egui::Key::Tab] {
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 200.0));
+            let mut h = Harness::builder().with_size(window.size()).build_ui(|ui| {
+                let button = ui.button("menu");
+                egui::Popup::menu(&button).open(true).show(|ui| {
+                    super::menu_contents(ui, |ui| {
+                        for i in 0..20 {
+                            let _ = ui.button(format!("Item {i:02}"));
+                        }
+                    });
+                });
+            });
+            h.run_steps(6);
+            h.get_by_label("Item 00").focus();
+            h.run_steps(20);
+            for i in 1..20 {
+                h.key_press(key);
+                h.run_steps(20);
+                let label = format!("Item {i:02}");
+                let item = h.get_by_label(&label);
+                assert!(item.is_focused(), "{key:?}: {i} is not reached");
+                assert!(window.contains_rect(item.rect()), "{key:?}: {i} is out of view at {:?}", item.rect());
+            }
+            h.hover_at(h.get_by_label("Item 19").rect().center());
+            for _ in 0..20 {
+                h.event(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, 60.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: Default::default(),
+                });
+                h.run_steps(1);
+            }
+            h.run_steps(20);
+            assert!(window.contains_rect(h.get_by_label("Item 00").rect()), "{key:?}: the wheel cannot leave the focused item");
+        }
     }
 }

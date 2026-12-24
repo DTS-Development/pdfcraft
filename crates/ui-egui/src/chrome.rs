@@ -583,7 +583,8 @@ pub fn mode_bar(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
 fn main_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let resp = widgets::ghost_button(ui, "panel-left", tl!("Menu"));
-    egui::Popup::menu(&resp).show(|ui| {
+    // Not at every click: one on a scroll bar scrolls. The items close the menu themselves.
+    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         ui.set_min_width(230.0);
         // Host lock: a submenu whose commands the host turned off is not offered at all.
         if crate::commands::menu_shown(app, "File") {
@@ -605,16 +606,20 @@ fn main_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                 ui.label(egui::RichText::new(tl!("Zoom")).color(t.text_faint).small());
                 if widgets::menu_item(ui, tl!("Actual size"), &key(ACTUAL_SIZE)).clicked() {
                     v.set_zoom(1.0);
+                    ui.close();
                 }
                 if widgets::menu_item(ui, tl!("Zoom to page level"), &key(PAGE_LEVEL)).clicked() {
                     v.fit = Fit::Page;
+                    ui.close();
                 }
                 if widgets::menu_item(ui, tl!("Fit to width"), &key(FIT_WIDTH)).clicked() {
                     v.fit = Fit::Width;
+                    ui.close();
                 }
                 if widgets::menu_item(ui, tl!("Fit to height"), "").clicked() {
                     v.fit = Fit::Height;
                     v.goto = Some((v.current, 0.0));
+                    ui.close();
                 }
                 if allow.on("view.fit_visible")
                     && widgets::menu_item(ui, tl!("Fit visible"), &crate::commands::command_shortcut_label(&ctx, "view.fit_visible")).clicked()
@@ -625,15 +630,19 @@ fn main_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                 }
                 if widgets::menu_item(ui, tl!("Zoom in"), &key(ZOOM_IN)).clicked() {
                     v.zoom_step(true);
+                    ui.close();
                 }
                 if widgets::menu_item(ui, tl!("Zoom out"), &key(ZOOM_OUT)).clicked() {
                     v.zoom_step(false);
+                    ui.close();
                 }
                 if widgets::menu_item(ui, tl!("Rotate view clockwise"), &key(ROTATE_CW)).clicked() {
                     v.rotate_view(true);
+                    ui.close();
                 }
                 if widgets::menu_item(ui, tl!("Rotate view counterclockwise"), &key(ROTATE_CCW)).clicked() {
                     v.rotate_view(false);
+                    ui.close();
                 }
                 // Host lock: the navigation block and the page display block are left out
                 // whole when every command in them is off, and no separator is left over.
@@ -644,11 +653,13 @@ fn main_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                         && ui.add_enabled(!v.back.is_empty(), egui::Button::new(tl!("Previous view")).shortcut_text(key(PREV_VIEW))).clicked()
                     {
                         v.view_history(false);
+                        ui.close();
                     }
                     if allow.on("view.next_view")
                         && ui.add_enabled(!v.forward.is_empty(), egui::Button::new(tl!("Next view")).shortcut_text(key(NEXT_VIEW))).clicked()
                     {
                         v.view_history(true);
+                        ui.close();
                     }
                 }
                 if allow.page_display() {
@@ -683,6 +694,7 @@ fn main_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                     }
                     if ui.add(widgets::radio(app.right == Some(p), tl!(label))).clicked() {
                         app.choose_right_panel(Some(p));
+                        ui.close();
                     }
                 }
             });
@@ -830,6 +842,7 @@ pub fn right_rail(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                 let tip = crate::i18n::fmt(tl!("Page display: {layout}"), &[("layout", tl!(view.layout.label()))]);
                 let resp = icons::button(ui, view.layout.icon(), 32.0, false, &tip);
                 page_display = egui::Popup::menu(&resp)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
                         ui.set_min_width(220.0);
                         widgets::menu_contents(ui, |ui| rail_view_menu(ui, view, &allow))

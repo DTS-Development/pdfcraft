@@ -670,62 +670,64 @@ pub(crate) fn header_controls(ui: &mut egui::Ui, info: &DocInfo, view: &mut DocV
     let filter = icons::button(ui, "filter", 26.0, active, tl!("Filter comments"));
     egui::Popup::menu(&filter).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         ui.set_min_width(200.0);
-        let toggle = |ui: &mut egui::Ui, list: &mut Vec<String>, value: &str, label: &str| {
-            let mut shown = !list.iter().any(|x| x == value);
-            if ui.add(widgets::checkbox(&mut shown, label)).changed() {
-                if shown {
-                    list.retain(|x| x != value);
-                } else {
-                    list.push(value.to_string());
+        widgets::menu_contents(ui, |ui| {
+            let toggle = |ui: &mut egui::Ui, list: &mut Vec<String>, value: &str, label: &str| {
+                let mut shown = !list.iter().any(|x| x == value);
+                if ui.add(widgets::checkbox(&mut shown, label)).changed() {
+                    if shown {
+                        list.retain(|x| x != value);
+                    } else {
+                        list.push(value.to_string());
+                    }
                 }
+            };
+            ui.label(egui::RichText::new(tl!("Type")).small());
+            for ty in &types {
+                toggle(ui, &mut cv.hidden_types, ty, tl!(ty));
             }
-        };
-        ui.label(egui::RichText::new(tl!("Type")).small());
-        for ty in &types {
-            toggle(ui, &mut cv.hidden_types, ty, tl!(ty));
-        }
-        ui.separator();
-        ui.label(egui::RichText::new(tl!("Author")).small());
-        for (a, name) in &authors {
-            toggle(ui, &mut cv.hidden_authors, a, if a.is_empty() { tl!("Unknown author") } else { name });
-        }
-        ui.separator();
-        ui.label(egui::RichText::new(tl!("Status")).small());
-        for s in ["None", "Accepted", "Rejected", "Cancelled", "Completed"] {
-            toggle(ui, &mut cv.hidden_statuses, s, tl!(s));
-        }
-        ui.separator();
-        ui.label(egui::RichText::new(tl!("Colour")).small());
-        for (key, c) in &colors {
-            ui.horizontal(|ui| {
-                let name = crate::comments::SWATCHES
-                    .iter()
-                    .find(|(_, s)| c.is_some_and(|c| (0..3).all(|i| (s[i] as f32 - c[i]).abs() < 0.02)))
-                    .map(|(n, _)| tl!(n).to_string())
-                    .unwrap_or_else(|| if key.is_empty() { tl!("No colour").to_string() } else { format!("#{key}") });
-                toggle(ui, &mut cv.hidden_colors, key, &name);
-                if let Some(c) = c {
-                    let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-                    ui.painter().rect_filled(
-                        r,
-                        CornerRadius::same(2),
-                        Color32::from_rgb((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8),
-                    );
-                }
-            });
-        }
-        ui.separator();
-        ui.label(egui::RichText::new(tl!("Checkmark")).small());
-        for s in ["Checked", "Unchecked"] {
-            toggle(ui, &mut cv.hidden_checks, s, tl!(s));
-        }
-        if active && ui.button(tl!("Show all")).clicked() {
-            cv.hidden_types.clear();
-            cv.hidden_authors.clear();
-            cv.hidden_statuses.clear();
-            cv.hidden_colors.clear();
-            cv.hidden_checks.clear();
-        }
+            ui.separator();
+            ui.label(egui::RichText::new(tl!("Author")).small());
+            for (a, name) in &authors {
+                toggle(ui, &mut cv.hidden_authors, a, if a.is_empty() { tl!("Unknown author") } else { name });
+            }
+            ui.separator();
+            ui.label(egui::RichText::new(tl!("Status")).small());
+            for s in ["None", "Accepted", "Rejected", "Cancelled", "Completed"] {
+                toggle(ui, &mut cv.hidden_statuses, s, tl!(s));
+            }
+            ui.separator();
+            ui.label(egui::RichText::new(tl!("Colour")).small());
+            for (key, c) in &colors {
+                ui.horizontal(|ui| {
+                    let name = crate::comments::SWATCHES
+                        .iter()
+                        .find(|(_, s)| c.is_some_and(|c| (0..3).all(|i| (s[i] as f32 - c[i]).abs() < 0.02)))
+                        .map(|(n, _)| tl!(n).to_string())
+                        .unwrap_or_else(|| if key.is_empty() { tl!("No colour").to_string() } else { format!("#{key}") });
+                    toggle(ui, &mut cv.hidden_colors, key, &name);
+                    if let Some(c) = c {
+                        let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            r,
+                            CornerRadius::same(2),
+                            Color32::from_rgb((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8),
+                        );
+                    }
+                });
+            }
+            ui.separator();
+            ui.label(egui::RichText::new(tl!("Checkmark")).small());
+            for s in ["Checked", "Unchecked"] {
+                toggle(ui, &mut cv.hidden_checks, s, tl!(s));
+            }
+            if active && ui.button(tl!("Show all")).clicked() {
+                cv.hidden_types.clear();
+                cv.hidden_authors.clear();
+                cv.hidden_statuses.clear();
+                cv.hidden_colors.clear();
+                cv.hidden_checks.clear();
+            }
+        });
     });
     command
 }

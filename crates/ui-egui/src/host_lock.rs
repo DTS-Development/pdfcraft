@@ -925,6 +925,182 @@ mod tests {
         assert!(menu.height() > size.y && menu.contains_rect(last(&h)), "{menu:?}");
     }
 
+    type MenuHarness = egui_kittest::Harness<'static, PdfCraftApp>;
+
+    /// Press and let go at once, without moving.
+    fn short_click(h: &mut MenuHarness, at: egui::Pos2) {
+        h.hover_at(at);
+        h.run_steps(2);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            h.run_steps(1);
+        }
+        h.run_steps(4);
+    }
+
+    /// The scroll bar of the open menu `menu`, at its right edge (panels under the menu have theirs).
+    fn menu_bar(h: &MenuHarness, menu: egui::Rect) -> Option<egui::Rect> {
+        use egui_kittest::kittest::{By, Queryable};
+        h.query_all(By::new().role(egui::accesskit::Role::ScrollBar))
+            .map(|n| n.rect())
+            .find(|r| menu.contains(r.center()) && r.right() > menu.right() - 14.0 && r.height() > menu.height() * 0.9)
+    }
+
+    /// The item of the open menu `menu` whose text (in English) starts with `label`. Its shortcut follows.
+    fn menu_entry(h: &MenuHarness, menu: egui::Rect, label: &str) -> egui::Rect {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let text = crate::i18n::t(label);
+        let found = h.query_all_by_label_contains(text).filter(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with(text)));
+        found.map(|n| n.rect()).find(|r| menu.contains(r.center())).unwrap_or_else(|| panic!("no {label} ({text}) in {menu:?}"))
+    }
+
+    fn open_view_menu(h: &mut MenuHarness) -> egui::Rect {
+        use egui_kittest::kittest::Queryable;
+        h.get_by_label("메뉴").click();
+        h.run_steps(6);
+        point_at(h, "보기");
+        open_menus(h)[1]
+    }
+
+    fn wheel(h: &mut MenuHarness, down: f32) {
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -down),
+            phase: egui::TouchPhase::Move,
+            modifiers: Default::default(),
+        });
+        h.run_steps(1);
+    }
+
+    /// A short click on the scroll bar of a menu scrolls it; it closed the menu.
+    #[test]
+    fn a_click_on_a_menus_scroll_bar_keeps_it_open() {
+        use egui_kittest::kittest::Queryable;
+        let size = egui::vec2(900.0, 640.0);
+        let mut h = menu_harness(size);
+        let menu = open_view_menu(&mut h);
+        let bar = menu_bar(&h, menu).expect("a scroll bar");
+        let last = |h: &MenuHarness| h.get_by_label("측면 패널 ⏵").rect();
+        let before = last(&h);
+        assert!(before.bottom() > menu.bottom());
+        short_click(&mut h, egui::pos2(bar.center().x, bar.bottom() - 60.0));
+        assert!(open_menus(&h).contains(&menu), "the bar closes the menu");
+        assert!(last(&h).top() < before.top(), "the click scrolls");
+        // Outside, a click still closes it.
+        short_click(&mut h, egui::pos2(size.x - 200.0, size.y / 2.0));
+        assert!(!menu_is_open(&h), "a click outside leaves it open");
+
+        // The side rail's menu.
+        let size = egui::vec2(900.0, 330.0);
+        let mut h = menu_harness(size);
+        let layout = crate::i18n::t(h.state().views[0].layout.label()).to_string();
+        let button = crate::i18n::fmt(crate::i18n::t("Page display: {layout}"), &[("layout", &layout)]);
+        h.get_by_label(&button).click();
+        h.run_steps(6);
+        let menu = *open_menus(&h).iter().max_by(|a, b| a.height().total_cmp(&b.height())).unwrap();
+        assert!(egui::Rect::from_min_size(egui::Pos2::ZERO, size).contains_rect(menu), "{menu:?}");
+        let bar = menu_bar(&h, menu).expect("a scroll bar");
+        short_click(&mut h, egui::pos2(bar.center().x, bar.bottom() - 4.0));
+        assert!(open_menus(&h).contains(&menu), "the bar closes the rail's menu");
+        let last = menu_entry(&h, menu, "Show cover page in two-page view");
+        assert!(menu.contains_rect(last), "{last:?} in {menu:?}");
+        for _ in 0..10 {
+            wheel(&mut h, -60.0);
+        }
+        h.run_steps(20);
+        let at = menu_entry(&h, menu, "Actual size").center();
+        short_click(&mut h, at);
+        assert!(!open_menus(&h).contains(&menu), "an item leaves the rail's menu open");
+        assert_eq!(h.state().views[0].zoom, 1.0);
+    }
+
+    fn menu_is_open(h: &MenuHarness) -> bool {
+        use egui_kittest::kittest::Queryable;
+        h.query_by_label("보기 ⏵").is_some()
+    }
+
+    /// Every item of the View menu closes the menus it is in, as it did.
+    #[test]
+    fn an_item_of_the_view_menu_closes_it() {
+        let mut h = menu_harness(egui::vec2(1440.0, 900.0));
+        let mut wrong = Vec::new();
+        for label in [
+            "Actual size",
+            "Zoom to page level",
+            "Fit to width",
+            "Fit to height",
+            "Zoom in",
+            "Zoom out",
+            "Rotate view clockwise",
+            "Rotate view counterclockwise",
+            "Previous view",
+            "Next view",
+            "Two-page view",
+            "Continuous scrolling",
+        ] {
+            h.state_mut().views[0].back = vec![0];
+            h.state_mut().views[0].forward = vec![0];
+            h.run_steps(2);
+            let menu = open_view_menu(&mut h);
+            let at = menu_entry(&h, menu, label).center();
+            short_click(&mut h, at);
+            if menu_is_open(&h) {
+                wrong.push(label);
+                egui::Popup::close_all(&h.ctx);
+                h.run_steps(4);
+            }
+        }
+        for (parent, item) in [("화면 테마", "Dark gray"), ("측면 패널", "Bookmarks")] {
+            let menu = open_view_menu(&mut h);
+            point_at(&mut h, parent);
+            let sub = open_menus(&h).into_iter().find(|r| r.left() >= menu.right() - 1.0).expect("a submenu");
+            let at = menu_entry(&h, sub, item).center();
+            short_click(&mut h, at);
+            if menu_is_open(&h) {
+                wrong.push(item);
+                egui::Popup::close_all(&h.ctx);
+                h.run_steps(4);
+            }
+        }
+        assert!(wrong.is_empty(), "left open by {wrong:?}");
+    }
+
+    /// Comments ▸ Filter has a line for every author, status and colour. In a window too short for it, it
+    /// scrolls to the last one.
+    #[test]
+    fn the_comment_filter_menu_scrolls_in_a_short_window() {
+        use egui_kittest::kittest::Queryable;
+        use pdfcraft_engine::{Edit, NewAnnotation, NoteIcon, Shape, Style};
+        let size = egui::vec2(1200.0, 520.0);
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        let mut h = menu_harness(size);
+        for i in 0..12 {
+            let shape = Shape::Note { at: [20.0 + f64::from(i) * 10.0, 50.0], icon: NoteIcon::Comment };
+            let note = NewAnnotation { page: 0, shape, style: Style::default(), contents: "n".into(), author: format!("Author {i:02}") };
+            assert!(h.state_mut().apply_edit(Edit::AddAnnotation(note)));
+        }
+        h.state_mut().choose_right_panel(Some(crate::RightPanel::Comments));
+        h.run_steps(6);
+        h.get_by_label(crate::i18n::t("Filter comments")).click();
+        h.run_steps(6);
+        let menu = open_menus(&h)[0];
+        assert!(window.contains_rect(menu), "{menu:?}");
+        let bar = menu_bar(&h, menu).expect("a scroll bar");
+        short_click(&mut h, egui::pos2(bar.center().x, bar.bottom() - 4.0));
+        assert!(open_menus(&h).contains(&menu), "the bar closes it");
+        h.hover_at(menu.center());
+        for _ in 0..30 {
+            wheel(&mut h, 60.0);
+        }
+        h.run_steps(20);
+        let last = menu_entry(&h, menu, "Unchecked");
+        assert!(menu.contains_rect(last), "{last:?} in {menu:?}");
+        // Its items keep it open, as before: several are chosen at a time.
+        short_click(&mut h, last.center());
+        assert!(open_menus(&h).contains(&menu));
+        assert_eq!(h.state().views[0].comments.hidden_checks, ["Unchecked"]);
+    }
+
     /// The same edits made in Korean, English and Japanese save the same bytes and tell the host the same.
     #[test]
     fn documents_and_host_errors_do_not_follow_the_language() {
