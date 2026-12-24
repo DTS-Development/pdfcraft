@@ -5255,10 +5255,12 @@ fn organize_toolbar(view: &mut DocView, info: &DocInfo, editable: bool, dirty: b
     // Preferences deleted the selected pages).
     if editable && unobstructed && !ui.ctx().egui_wants_keyboard_input() {
         use egui::{Key, Modifiers};
+        // Escape closes an open menu instead.
+        let menu_open = egui::Popup::is_any_open(ui.ctx());
         let (del, esc) = ui.input_mut(|i| {
             (
                 i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace),
-                i.consume_key(Modifiers::NONE, Key::Escape),
+                !menu_open && i.consume_key(Modifiers::NONE, Key::Escape),
             )
         });
         // ⌘C / ⌘X / ⌘V copy, cut and paste pages (egui delivers them as clipboard events).

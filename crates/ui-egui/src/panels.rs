@@ -1107,6 +1107,8 @@ fn pages(ui: &mut egui::Ui, t: &Tokens, info: &DocInfo, view: &mut crate::DocVie
     if !modal
         && !view.selected.is_empty()
         && !ui.ctx().egui_wants_keyboard_input()
+        // An open menu closes with it instead.
+        && !egui::Popup::is_any_open(ui.ctx())
         && ui.rect_contains_pointer(ui.clip_rect())
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {

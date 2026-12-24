@@ -3803,6 +3803,8 @@ fn the_delete_key_deletes_pages_picked_in_the_pages_panel_but_never_every_page()
     assert!(h.query_by(|n| n.label().as_deref() == Some("Delete pages") && n.is_disabled()).is_some());
     h.key_press(Key::Escape);
     h.run_steps(2);
+    assert!(h.query_by_label("Delete pages").is_none(), "Escape closes the menu");
+    assert_eq!(picked(&h), [0, 1, 2], "and leaves the pages picked");
     // Pages 2 and 3 picked (page 2 current): Delete deletes them, and page 1 becomes current.
     h.state_mut().views[0].select_pages(&[1, 2]);
     h.hover_at(p1);
