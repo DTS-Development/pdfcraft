@@ -1034,7 +1034,12 @@ mod tests {
         let comments = |h: &MenuHarness| h.state().session.get(h.state().views[0].id).unwrap().info.annotations.len();
         let mut wrong = Vec::new();
         for menu_name in ["view", "filter"] {
-            for key in [egui::Key::Delete, egui::Key::Backspace] {
+            for (key, modifiers) in [
+                (egui::Key::Delete, egui::Modifiers::NONE),
+                (egui::Key::Backspace, egui::Modifiers::NONE),
+                (egui::Key::Delete, egui::Modifiers::COMMAND),
+                (egui::Key::Backspace, egui::Modifiers::COMMAND),
+            ] {
                 let mut h = menu_harness(egui::vec2(1200.0, 520.0));
                 for i in 0..12 {
                     let shape = Shape::Note { at: [20.0 + f64::from(i) * 10.0, 50.0], icon: NoteIcon::Comment };
@@ -1057,9 +1062,10 @@ mod tests {
                 assert!(!h.ctx.egui_wants_keyboard_input(), "{menu_name}: something has the keyboard");
                 assert_eq!(h.state().views[0].comments.selected, Some((0, 0)));
                 h.event(egui::Event::Text("v".into()));
-                press(&mut h, key);
+                h.key_press_modifiers(modifiers, key);
+                h.run_steps(3);
                 if comments(&h) != 12 {
-                    wrong.push((menu_name, key));
+                    wrong.push((menu_name, key, modifiers));
                     continue;
                 }
                 assert!(open_menus(&h).contains(&menu), "{menu_name}: {key:?} closes it");
@@ -1072,11 +1078,35 @@ mod tests {
                 egui::Popup::close_all(&h.ctx);
                 h.run_steps(4);
                 h.state_mut().views[0].comments.selected = Some((0, 0));
-                press(&mut h, key);
+                h.key_press_modifiers(modifiers, key);
+                h.run_steps(3);
                 assert_eq!(comments(&h), 11, "{menu_name}: {key:?} after the menu");
             }
         }
         assert!(wrong.is_empty(), "the document changed under {wrong:?}");
+    }
+
+    /// Enter with a menu open does not finish the line being drawn under it; once it is closed, it does.
+    #[test]
+    fn enter_with_a_menu_open_does_not_finish_a_drawing() {
+        use crate::comments::{CommentTool, Gesture};
+        let comments = |h: &MenuHarness| h.state().session.get(h.state().views[0].id).unwrap().info.annotations.len();
+        let mut h = menu_harness(egui::vec2(900.0, 640.0));
+        h.state_mut().quick_tool = crate::QuickTool::Comment(CommentTool::PolyLine);
+        h.run_steps(2);
+        let points = vec![[20.0, 20.0], [60.0, 90.0], [120.0, 40.0]];
+        h.state_mut().views[0].comments.gesture = Some(Gesture::Draw { page: 0, tool: CommentTool::PolyLine, points });
+        let menu = open_view_menu(&mut h);
+        let bar = menu_bar(&h, menu).expect("a scroll bar");
+        short_click(&mut h, egui::pos2(bar.center().x, bar.bottom() - 60.0));
+        assert!(open_menus(&h).contains(&menu));
+        press(&mut h, egui::Key::Enter);
+        assert_eq!(comments(&h), 0, "Enter finished the drawing under the menu");
+        assert!(open_menus(&h).contains(&menu));
+        egui::Popup::close_all(&h.ctx);
+        h.run_steps(4);
+        press(&mut h, egui::Key::Enter);
+        assert_eq!(comments(&h), 1, "Enter after the menu");
     }
 
     /// Typing in a form field ends when a menu opens, and does not come back with a click on its bar.

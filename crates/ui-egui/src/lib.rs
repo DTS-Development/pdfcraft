@@ -3228,19 +3228,19 @@ impl PdfCraftApp {
     }
 }
 
-/// While a menu or drop-down list is open, typing, Delete and the arrow keys are not the document's.
+/// While a menu or drop-down list is open, typing, Enter, Delete and the arrow keys are not the document's.
 /// A click on the menu's scroll bar or an empty part leaves it open with nothing focused, and Delete
 /// then deleted the comment selected under it. A field or an item that has the keyboard keeps it, and
-/// shortcuts with ⌘/Ctrl work as before.
+/// shortcuts with ⌘/Ctrl work as before (Delete is none: a comment goes with ⌘⌫ as well).
 fn menu_takes_typing(ctx: &egui::Context) {
     use egui::{Event, Key};
     if !egui::Popup::is_any_open(ctx) || ctx.egui_wants_keyboard_input() {
         return;
     }
-    let editing = [Key::Delete, Key::Backspace, Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown];
+    let editing = [Key::Enter, Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown];
     ctx.input_mut(|i| {
         i.events.retain(|e| match e {
-            Event::Text(_) => false,
+            Event::Text(_) | Event::Key { key: Key::Delete | Key::Backspace, pressed: true, .. } => false,
             Event::Key { key, pressed: true, modifiers, .. } => modifiers.command || !editing.contains(key),
             _ => true,
         });
