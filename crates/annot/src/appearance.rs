@@ -14,7 +14,7 @@
 //! the Korean face, and the Japanese one for what it lacks (kana, kanji, ℃, ㎜).
 
 use pdfcraft_cos::{Dict, Object, PdfString, Stream};
-use pdfcraft_fonts::subset::{Faces, SubsetFont};
+use pdfcraft_fonts::subset::{Faces, show_runs, subset_fonts};
 use pdfcraft_fonts::{first_undrawable, literal, win_ansi};
 
 /// The bundled faces that draw `text`, when it has characters WinAnsi can't encode and the faces
@@ -32,40 +32,6 @@ fn measurer(text: &str) -> impl Fn(&str, f64) -> f64 {
     move |s, size| match &faces {
         Some(f) => f.width(s, size),
         None => pdfcraft_fonts::helvetica_width(s, size),
-    }
-}
-
-/// The resource name of the `i`th subset font of a text drawn in the bundled faces: `Helv` for
-/// the first (the name the standard font has), then `Helv1`, `Helv2`…
-fn font_name(i: usize) -> String {
-    if i == 0 { "Helv".into() } else { format!("Helv{i}") }
-}
-
-/// What to show for `line` in the subset fonts: the `Tj` operands, with a font change
-/// (`/HelvN size Tf`) where a run in another face starts. `font` is the font selected so far.
-fn show_runs(faces: &Faces, fonts: &[SubsetFont], line: &str, size: f64, font: &mut usize) -> Vec<u8> {
-    let runs = faces.runs(line);
-    if runs.is_empty() {
-        return b"<>".to_vec();
-    }
-    let mut out = Vec::new();
-    for (k, (i, run)) in runs.into_iter().enumerate() {
-        if k > 0 {
-            out.extend_from_slice(b" Tj ");
-        }
-        if i != *font {
-            out.extend(format!("/{} {} Tf ", font_name(i), n(size)).bytes());
-            *font = i;
-        }
-        out.extend(fonts[i].show(&run));
-    }
-    out
-}
-
-/// The `/Font` resources of text drawn in the subset fonts (named by [`font_name`]).
-fn subset_fonts(fonts: &mut Dict, subsets: Vec<SubsetFont>) {
-    for (i, f) in subsets.into_iter().enumerate() {
-        fonts.set(font_name(i).into_bytes(), Object::Dict(f.dict));
     }
 }
 
@@ -893,7 +859,7 @@ pub fn build_with(d: &Dict, unicode: bool) -> Option<Stream> {
                 };
                 out.extend(format!("1 0 0 1 {} {} Tm ", n(x), n(y)).bytes());
                 match &unicode {
-                    Some((faces, fonts)) => out.extend(show_runs(faces, fonts, &line, size, &mut font)),
+                    Some((faces, fonts)) => out.extend(show_runs(faces, fonts, &line, &n(size), &mut font)),
                     None => out.extend(literal(&win_ansi(&line))),
                 }
                 out.extend_from_slice(b" Tj\n");
@@ -1062,7 +1028,7 @@ fn stamp(kind: crate::StampKind, rect: [f64; 4], col: Rgb, by: Option<&str>, opa
         );
         match &by_font {
             // The line above selected /Helv, the first subset font.
-            Some((faces, fonts)) => out.extend(show_runs(faces, fonts, b, s, &mut 0)),
+            Some((faces, fonts)) => out.extend(show_runs(faces, fonts, b, &n(s), &mut 0)),
             None => out.extend(literal(&win_ansi(b))),
         }
         out.extend_from_slice(b" Tj\n");

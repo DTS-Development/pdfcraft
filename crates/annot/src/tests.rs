@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use pdfcraft_cos::{Document, ObjRef, Object, SaveOptions, write_incremental};
+use pdfcraft_fonts::subset::font_key;
 
 use super::*;
 

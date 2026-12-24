@@ -5,14 +5,14 @@
 //! Used when the text has characters the standard fonts can't encode (`?` in WinAnsi). The font
 //! dictionary is built with its stream objects *nested* (FontFile2, ToUnicode): the appearance
 //! builder has no document, so the caller moves them into indirect objects when it stores the
-//! appearance (`pdfcraft_annot`'s `apply_appearance`).
+//! appearance ([`place_fonts`]).
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
-use pdfcraft_cos::{Dict, Object, PdfString, Stream};
+use pdfcraft_cos::{Dict, Document, Object, PdfString, Stream};
 use skrifa::{
     FontRef, MetadataProvider,
     instance::{LocationRef, Size},
@@ -370,6 +370,182 @@ fn cut(face: &CraftFont, text: &str) -> Option<SubsetFont> {
     top.set(b"DescendantFonts".to_vec(), Object::Array(vec![Object::Dict(cid)]));
     top.set(b"ToUnicode".to_vec(), Object::Stream(Stream::flate(Dict::new(), cmap.as_bytes())));
     Some(SubsetFont { dict: top, cids: chars })
+}
+
+/// The resource name of the `i`th subset font of a text drawn in the bundled faces: `Helv` for
+/// the first (the name the standard font has), then `Helv1`, `Helv2`…
+fn font_name(i: usize) -> String {
+    if i == 0 { "Helv".into() } else { format!("Helv{i}") }
+}
+
+/// What to show for `line` in the subset fonts: the `Tj` operands, with a font change
+/// (`/HelvN size Tf`) where a run in another face starts. `size` is written as given, and `font`
+/// is the font selected so far.
+pub fn show_runs(faces: &Faces, fonts: &[SubsetFont], line: &str, size: &str, font: &mut usize) -> Vec<u8> {
+    let runs = faces.runs(line);
+    if runs.is_empty() {
+        return b"<>".to_vec();
+    }
+    let mut out = Vec::new();
+    for (k, (i, run)) in runs.into_iter().enumerate() {
+        if k > 0 {
+            out.extend_from_slice(b" Tj ");
+        }
+        if i != *font {
+            out.extend(format!("/{} {} Tf ", font_name(i), size).bytes());
+            *font = i;
+        }
+        out.extend(fonts[i].show(&run));
+    }
+    out
+}
+
+/// The `/Font` resources of text drawn in the subset fonts (named by [`font_name`]).
+pub fn subset_fonts(fonts: &mut Dict, subsets: Vec<SubsetFont>) {
+    for (i, f) in subsets.into_iter().enumerate() {
+        fonts.set(font_name(i).into_bytes(), Object::Dict(f.dict));
+    }
+}
+
+/// Move every stream nested in `o` into its own indirect object (the built appearance's embedded
+/// font program and ToUnicode map).
+fn hoist_streams(doc: &mut Document, o: &mut Object) {
+    match o {
+        Object::Stream(_) => {
+            let s = std::mem::replace(o, Object::Null);
+            *o = Object::Ref(doc.add(s));
+        }
+        Object::Dict(d) => {
+            let keys: Vec<_> = d.iter().map(|(k, _)| k.clone()).collect();
+            for k in keys {
+                if let Some(v) = d.get_mut(&k) {
+                    hoist_streams(doc, v);
+                }
+            }
+        }
+        Object::Array(a) => a.iter_mut().for_each(|v| hoist_streams(doc, v)),
+        _ => {}
+    }
+}
+
+/// Bytes of the streams nested in `o` (an embedded font's program and ToUnicode map).
+pub fn nested_stream_bytes(o: &Object) -> usize {
+    match o {
+        Object::Stream(s) => s.raw.len(),
+        Object::Dict(d) => d.iter().map(|(_, v)| nested_stream_bytes(v)).sum(),
+        Object::Array(a) => a.iter().map(nested_stream_bytes).sum(),
+        _ => 0,
+    }
+}
+
+/// The subset fonts one document (or one display copy) may get from [`place_fonts`]: the same
+/// glyph set is embedded once and shared, and only so many are made, so a file full of comments
+/// in many scripts can't make a copy as big as the font itself for each of them. Past the limit
+/// text falls back to `?`, marked as such.
+#[derive(Default)]
+pub struct FontPool {
+    /// Embedded fonts by [`font_key`].
+    fonts: std::collections::HashMap<FontKey, Object>,
+    count: usize,
+    bytes: usize,
+}
+
+impl FontPool {
+    /// A text box may take two (Korean and Japanese).
+    pub const MAX_FONTS: usize = 128;
+    const MAX_BYTES: usize = 8 << 20;
+
+    /// Start with the fonts `d`'s current appearance embeds, if they are ours.
+    pub fn seed_from(&mut self, doc: &Document, d: &Dict) {
+        let fonts = d
+            .get(b"AP")
+            .map(|a| doc.resolve(a))
+            .and_then(|a| a.as_dict().and_then(|a| a.get(b"N").map(|n| doc.resolve(n))))
+            .and_then(|n| match n.as_ref() {
+                Object::Stream(s) => s.dict.get(b"Resources").map(|r| doc.resolve(r)),
+                _ => None,
+            })
+            .and_then(|r| r.as_dict().and_then(|r| r.get(b"Font").map(|f| doc.resolve(f))));
+        let Some(fonts) = fonts.as_ref().and_then(|f| f.as_dict()) else { return };
+        // Text in several bundled faces has a subset font for each (`Helv`, `Helv1`…).
+        for (_, font) in fonts.iter() {
+            if let Object::Ref(_) = font
+                && let Some(key) = doc.resolve(font).as_dict().and_then(|f| font_key(doc, f))
+            {
+                self.fonts.insert(key, font.clone());
+            }
+        }
+    }
+
+    /// Whether `count` more fonts, `bytes` together, may be embedded.
+    fn allows(&self, count: usize, bytes: usize) -> bool {
+        self.count.saturating_add(count) <= Self::MAX_FONTS && self.bytes.saturating_add(bytes) <= Self::MAX_BYTES
+    }
+}
+
+/// What makes two subset fonts the same one: `/BaseFont`, which carries the glyph-set tag, and the
+/// decoded ToUnicode map. The tag is the same for the same characters in any order, but the codes
+/// follow the order of the text the font was cut for, so text shown in a font with only the tag in
+/// common reads as other characters.
+type FontKey = (Vec<u8>, Vec<u8>);
+
+/// The [`FontKey`] of a Type0 font, or `None` when it has no name or no map that can be read. The
+/// font may be another program's: a map bigger than any of ours is not one of ours, and not read.
+pub fn font_key(doc: &Document, font: &Dict) -> Option<FontKey> {
+    let name = font.name(b"BaseFont").filter(|_| font.name(b"Subtype") == Some(b"Type0"))?.to_vec();
+    match &*doc.resolve(font.get(b"ToUnicode")?) {
+        Object::Stream(map) => Some((name, map.decoded_within(MAX_TO_UNICODE).ok()?)),
+        _ => None,
+    }
+}
+
+/// The embedded fonts of a built appearance (one per bundled face its text is drawn in): their
+/// resource names and [`FontKey`]s.
+fn embedded_fonts(doc: &Document, stream: &Stream) -> Vec<(Vec<u8>, Option<FontKey>)> {
+    let Some(fonts) = stream.dict.get(b"Resources").and_then(Object::as_dict).and_then(|r| r.get(b"Font")).and_then(Object::as_dict) else {
+        return Vec::new();
+    };
+    fonts
+        .iter()
+        .filter_map(|(k, v)| {
+            let f = v.as_dict().filter(|f| f.name(b"Subtype") == Some(b"Type0"))?;
+            Some((k.clone(), font_key(doc, f)))
+        })
+        .collect()
+}
+
+/// Make the built appearance's embedded fonts indirect objects shared through `pool` (streams
+/// must be indirect; the same font is stored once). False when `pool` has no room for all of
+/// them: none is stored then, so an appearance that falls back to `?` takes no room.
+pub fn place_fonts(doc: &mut Document, stream: &mut Stream, pool: &mut FontPool) -> bool {
+    let embedded = embedded_fonts(doc, stream);
+    let Some(Object::Dict(res)) = stream.dict.get_mut(b"Resources") else { return true };
+    let Some(Object::Dict(fonts)) = res.get_mut(b"Font") else { return true };
+    let new: Vec<usize> = embedded
+        .iter()
+        .filter(|(_, key)| key.as_ref().is_none_or(|k| !pool.fonts.contains_key(k)))
+        .map(|(resource, _)| fonts.get(resource).map_or(0, nested_stream_bytes))
+        .collect();
+    if !pool.allows(new.len(), new.iter().sum()) {
+        return false;
+    }
+    for (resource, key) in embedded {
+        let Some(slot) = fonts.get_mut(&resource) else { continue };
+        if let Some(shared) = key.as_ref().and_then(|k| pool.fonts.get(k)) {
+            *slot = shared.clone();
+            continue;
+        }
+        let bytes = nested_stream_bytes(slot);
+        hoist_streams(doc, slot);
+        let font = std::mem::replace(slot, Object::Null);
+        *slot = Object::Ref(doc.add(font));
+        if let Some(key) = key {
+            pool.fonts.insert(key, slot.clone());
+        }
+        pool.count += 1;
+        pool.bytes += bytes;
+    }
+    true
 }
 
 #[cfg(test)]
