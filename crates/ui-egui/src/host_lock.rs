@@ -1019,6 +1019,98 @@ mod tests {
         h.query_by_label("보기 ⏵").is_some()
     }
 
+    fn press(h: &mut MenuHarness, key: egui::Key) {
+        h.key_press(key);
+        h.run_steps(3);
+    }
+
+    /// A click on a menu's scroll bar leaves nothing with the keyboard. The keys typed then are not the
+    /// document's while the menu is open: Delete deleted the comment selected under it. They are again
+    /// once it is closed.
+    #[test]
+    fn keys_typed_with_a_menu_open_leave_the_document_alone() {
+        use egui_kittest::kittest::Queryable;
+        use pdfcraft_engine::{Edit, NewAnnotation, NoteIcon, Shape, Style};
+        let comments = |h: &MenuHarness| h.state().session.get(h.state().views[0].id).unwrap().info.annotations.len();
+        let mut wrong = Vec::new();
+        for menu_name in ["view", "filter"] {
+            for key in [egui::Key::Delete, egui::Key::Backspace] {
+                let mut h = menu_harness(egui::vec2(1200.0, 520.0));
+                for i in 0..12 {
+                    let shape = Shape::Note { at: [20.0 + f64::from(i) * 10.0, 50.0], icon: NoteIcon::Comment };
+                    let note = NewAnnotation { page: 0, shape, style: Style::default(), contents: "n".into(), author: format!("Author {i:02}") };
+                    assert!(h.state_mut().apply_edit(Edit::AddAnnotation(note)));
+                }
+                let menu = if menu_name == "view" {
+                    open_view_menu(&mut h)
+                } else {
+                    h.state_mut().choose_right_panel(Some(crate::RightPanel::Comments));
+                    h.run_steps(6);
+                    h.get_by_label(crate::i18n::t("Filter comments")).click();
+                    h.run_steps(6);
+                    open_menus(&h)[0]
+                };
+                h.state_mut().views[0].comments.selected = Some((0, 0));
+                let bar = menu_bar(&h, menu).expect("a scroll bar");
+                short_click(&mut h, egui::pos2(bar.center().x, bar.bottom() - 60.0));
+                assert!(open_menus(&h).contains(&menu), "{menu_name}: the bar closes it");
+                assert!(!h.ctx.egui_wants_keyboard_input(), "{menu_name}: something has the keyboard");
+                assert_eq!(h.state().views[0].comments.selected, Some((0, 0)));
+                h.event(egui::Event::Text("v".into()));
+                press(&mut h, key);
+                if comments(&h) != 12 {
+                    wrong.push((menu_name, key));
+                    continue;
+                }
+                assert!(open_menus(&h).contains(&menu), "{menu_name}: {key:?} closes it");
+                press(&mut h, egui::Key::Tab);
+                press(&mut h, egui::Key::ArrowDown);
+                assert!(h.ctx.egui_wants_keyboard_input(), "{menu_name}: the keyboard still moves through it");
+                if let Some(id) = h.ctx.memory(|m| m.focused()) {
+                    h.ctx.memory_mut(|m| m.surrender_focus(id));
+                }
+                egui::Popup::close_all(&h.ctx);
+                h.run_steps(4);
+                h.state_mut().views[0].comments.selected = Some((0, 0));
+                press(&mut h, key);
+                assert_eq!(comments(&h), 11, "{menu_name}: {key:?} after the menu");
+            }
+        }
+        assert!(wrong.is_empty(), "the document changed under {wrong:?}");
+    }
+
+    /// Typing in a form field ends when a menu opens, and does not come back with a click on its bar.
+    #[test]
+    fn typing_with_a_menu_open_does_not_reach_a_form_field() {
+        let form = build(&[
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /DA (/Helv 12 Tf 0 g) >> >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".into(),
+            "<< /Type /Page /Parent 2 0 R /Annots [4 0 R] >>".into(),
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [5 5 195 295] /P 3 0 R /F 4 /DA (/Helv 12 Tf 0 g) >>".into(),
+        ]);
+        let mut h = menu_harness(egui::vec2(900.0, 640.0));
+        h.state_mut().open_bytes("form.pdf", None, form).unwrap();
+        h.run_steps(8);
+        let i = h.state().active.unwrap();
+        let at = h.state().views[i].viewport_rect().center();
+        short_click(&mut h, at);
+        assert!(h.state().views[i].forms.focus.is_some(), "the click opens the field");
+        h.event(egui::Event::Text("a".into()));
+        h.run_steps(3);
+        let menu = open_view_menu(&mut h);
+        let bar = menu_bar(&h, menu).expect("a scroll bar");
+        short_click(&mut h, egui::pos2(bar.center().x, bar.bottom() - 60.0));
+        assert!(open_menus(&h).contains(&menu));
+        h.event(egui::Event::Text("b".into()));
+        h.run_steps(3);
+        press(&mut h, egui::Key::Backspace);
+        egui::Popup::close_all(&h.ctx);
+        h.run_steps(4);
+        assert!(h.state_mut().commit_form_typing());
+        let doc = h.state().session.get(h.state().views[i].id).unwrap();
+        assert_eq!(doc.form[0].value, ["a"]);
+    }
+
     /// Every item of the View menu closes the menus it is in, as it did.
     #[test]
     fn an_item_of_the_view_menu_closes_it() {

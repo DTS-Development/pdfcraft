@@ -3228,6 +3228,25 @@ impl PdfCraftApp {
     }
 }
 
+/// While a menu or drop-down list is open, typing, Delete and the arrow keys are not the document's.
+/// A click on the menu's scroll bar or an empty part leaves it open with nothing focused, and Delete
+/// then deleted the comment selected under it. A field or an item that has the keyboard keeps it, and
+/// shortcuts with ⌘/Ctrl work as before.
+fn menu_takes_typing(ctx: &egui::Context) {
+    use egui::{Event, Key};
+    if !egui::Popup::is_any_open(ctx) || ctx.egui_wants_keyboard_input() {
+        return;
+    }
+    let editing = [Key::Delete, Key::Backspace, Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown];
+    ctx.input_mut(|i| {
+        i.events.retain(|e| match e {
+            Event::Text(_) => false,
+            Event::Key { key, pressed: true, modifiers, .. } => modifiers.command || !editing.contains(key),
+            _ => true,
+        });
+    });
+}
+
 /// Why nothing can be copied out of the document: its security doesn't allow it (Table 22,
 /// bit 5; #568).
 pub(crate) fn copy_refused() -> &'static str {
@@ -3586,6 +3605,7 @@ impl eframe::App for PdfCraftApp {
         self.poll_print();
         // Shortcuts deferred last frame: the text field has taken that frame's typing since.
         let deferred = std::mem::take(&mut self.deferred_commands);
+        menu_takes_typing(ctx);
         self.shortcuts(ctx);
         // Scrolling and group-drag previews are transient: never resume after changing tabs,
         // opening a modal/palette, or returning to a window that lost focus.
