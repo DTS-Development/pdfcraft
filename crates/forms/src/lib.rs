@@ -14,6 +14,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString};
+use pdfcraft_fonts::subset::{FontPool, embedded_names, place_fonts};
 
 mod actions;
 pub mod af;
@@ -1176,6 +1177,26 @@ pub(crate) fn merged_appearance(doc: &Document, widget: ObjRef, fresh: &Dict) ->
     apd
 }
 
+/// Draw widget `w` of a text or choice field and add the appearance to `doc`, with the first
+/// character drawn as `?`. Fonts it embeds are shared through `pool` and with the form's other
+/// fields that show the same characters.
+fn add_field_appearance(doc: &mut Document, f: &Field, w: &Widget, values: &[String], format: bool, pool: &mut FontPool) -> (ObjRef, Option<char>) {
+    let (mut stream, mut missing) = appearance::field_appearance_with(doc, f, w, values, format, true);
+    let names = embedded_names(&stream);
+    if names.iter().any(|n| !pool.has(n)) {
+        for widget in fields(doc).iter().flat_map(|f| &f.widgets) {
+            if let Some(d) = doc.get(widget.obj).as_dict() {
+                pool.seed_from(doc, d, &names);
+            }
+        }
+    }
+    // Past the pool's limit the text is drawn the old way, with `?`.
+    if !place_fonts(doc, &mut stream, pool) {
+        (stream, missing) = appearance::field_appearance_with(doc, f, w, values, format, false);
+    }
+    (doc.add(Object::Stream(stream)), missing)
+}
+
 /// Regenerate the normal appearance of every widget of a text or choice field.
 fn redraw(doc: &mut Document, f: &Field, values: &[String], scripts: &mut dyn Scripts) -> Result<(), FormError> {
     let shown = match values {
@@ -1183,13 +1204,13 @@ fn redraw(doc: &mut Document, f: &Field, values: &[String], scripts: &mut dyn Sc
         _ => None,
     };
     let mut undrawn = false;
+    let mut pool = FontPool::default();
     for w in &f.widgets {
-        let (stream, missing) = match &shown {
-            Some(s) => appearance::field_appearance_drawn(doc, f, w, std::slice::from_ref(s), false),
-            None => appearance::field_appearance_drawn(doc, f, w, values, true),
+        let (ap, missing) = match &shown {
+            Some(s) => add_field_appearance(doc, f, w, std::slice::from_ref(s), false, &mut pool),
+            None => add_field_appearance(doc, f, w, values, true, &mut pool),
         };
         undrawn |= missing.is_some();
-        let ap = doc.add(Object::Stream(stream));
         let mut fresh = Dict::new();
         fresh.set(b"N".to_vec(), Object::Ref(ap));
         let apd = merged_appearance(doc, w.obj, &fresh);

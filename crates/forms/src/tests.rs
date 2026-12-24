@@ -486,8 +486,9 @@ fn japanese_choices_use_the_unicode_cid_font() {
     assert_eq!(field(&fields(&doc), "era").options.get(2), Some(&("令".to_string(), "令".to_string())));
     set_value(&mut doc, "era", &FieldValue::Text("令".into())).unwrap();
     set_value(&mut doc, "address", &FieldValue::Text("日本語のテキスト入力欄です".into())).unwrap();
-    // An Identity-H subset can't be addressed by Unicode: Helvetica stands in, and can't draw 令.
-    // The value is kept, drawn as `??`, marked, and other viewers are asked to redraw the form.
+    // An Identity-H subset can't be addressed by Unicode: the bundled faces stand in. A build without
+    // them uses Helvetica, which can't draw 令: the value is kept, drawn as `??`, marked, and other
+    // viewers are asked to redraw the form.
     set_value(&mut doc, "subset", &FieldValue::Text("令和".into())).unwrap();
     let doc = reopen(&doc);
     let all = fields(&doc);
@@ -513,15 +514,20 @@ fn japanese_choices_use_the_unicode_cid_font() {
     assert!(addr.windows(4).any(|x| x == utf16("日本").as_slice()));
     let (sub, sub_fonts) = raw("subset");
     assert!(String::from_utf8_lossy(&sub).contains("/Helv "), "{}", String::from_utf8_lossy(&sub));
-    assert!(sub.windows(4).any(|x| x == b"(??)"), "{}", String::from_utf8_lossy(&sub));
     assert_eq!(sub_fonts, ["Helv"]);
     assert_eq!(field(&all, "subset").value, ["令和"]);
+    if korean_and_japanese() {
+        assert_eq!(read_back(&doc, "subset", 0).0, "令和");
+        assert!(undrawn_fields(&doc).is_empty() && !need_appearances(&doc));
+        return;
+    }
+    assert!(sub.windows(4).any(|x| x == b"(??)"), "{}", String::from_utf8_lossy(&sub));
     // Only that widget is marked: the CID fonts drew theirs.
     assert_eq!(undrawn_fields(&doc), [("subset".to_string(), '令')]);
     assert!(need_appearances(&doc));
 }
 
-/// Text a field's font can't hold is kept, as Acrobat keeps it: the value is stored as typed, the
+/// Text neither a field's font nor a bundled face can hold is kept, as Acrobat keeps it: the value is stored as typed, the
 /// appearance draws `?` for those characters, the widget is marked with the first one, and the
 /// form asks other viewers to redraw it (`/NeedAppearances`). Drawable text clears the mark.
 #[test]
@@ -546,26 +552,35 @@ fn text_a_field_font_cannot_hold_is_kept_marked_and_redrawn_elsewhere() {
         let mark = doc.get(w.obj).as_dict().and_then(pdfcraft_fonts::undrawn_mark);
         (String::from_utf8_lossy(&s.decoded().unwrap()).into_owned(), mark)
     };
-    // A WinAnsi field: the Chinese value is kept and marked; Helvetica draws `?` for it.
+    // A WinAnsi field: the Chinese value is kept and marked; Helvetica draws `?` for it (the
+    // bundled Japanese face has 名, not the simplified 签).
+    let bundled = korean_and_japanese();
     assert!(!need_appearances(&doc));
     set_value(&mut doc, "name", &FieldValue::Text("签名 Ada".into())).unwrap();
     assert_eq!(field(&fields(&doc), "name").value, ["签名 Ada"]);
     let (ap, mark) = shown(&doc, "name");
-    assert!(ap.contains("(?? Ada) Tj"), "{ap}");
+    if bundled {
+        assert_eq!(read_back(&doc, "name", 0).0, "?名 Ada");
+    } else {
+        assert!(ap.contains("(?? Ada) Tj"), "{ap}");
+    }
     assert_eq!(mark, Some('签'));
     assert!(need_appearances(&doc), "other viewers are asked to redraw the form");
     // A choice whose label Helvetica can't draw, the same way.
     set_value(&mut doc, "city", &FieldValue::Text("北N京".into())).unwrap();
-    assert_eq!(shown(&doc, "city").1, Some('北'));
+    assert_eq!(shown(&doc, "city").1, (!bundled).then_some('北'));
     // A UCS-2 CMap holds 签, so nothing is marked, but not a character beyond U+FFFF.
     set_value(&mut doc, "cn", &FieldValue::Text("签名".into())).unwrap();
     assert_eq!(shown(&doc, "cn").1, None);
-    set_value(&mut doc, "cn", &FieldValue::Text("𠀋".into())).unwrap();
-    assert_eq!(field(&fields(&doc), "cn").value, ["𠀋"]);
-    assert_eq!(shown(&doc, "cn").1, Some('𠀋'));
+    set_value(&mut doc, "cn", &FieldValue::Text("签𠀀".into())).unwrap();
+    assert_eq!(field(&fields(&doc), "cn").value, ["签𠀀"]);
+    let (ap, mark) = shown(&doc, "cn");
+    assert!(ap.contains("/CN 10 Tf"), "the font that holds 签 keeps the value: {ap}");
+    assert_eq!(mark, Some('𠀀'));
     let mut undrawn = undrawn_fields(&doc);
     undrawn.sort();
-    assert_eq!(undrawn, [("city".to_string(), '北'), ("cn".to_string(), '𠀋'), ("name".to_string(), '签')]);
+    let city = (!bundled).then(|| ("city".to_string(), '北'));
+    assert_eq!(undrawn, city.into_iter().chain([("cn".to_string(), '𠀀'), ("name".to_string(), '签')]).collect::<Vec<_>>());
     // Drawable text clears the mark; a line break in a single-line value is a space, not `?`.
     set_value(&mut doc, "name", &FieldValue::Text("Ada\nLovelace".into())).unwrap();
     let (ap, mark) = shown(&doc, "name");
@@ -2276,4 +2291,182 @@ fn document_scripts_read_each_name_tree_node_once() {
         "<< /S /JavaScript /JS (var ready = true;) >>".into(),
     ]);
     assert_eq!(document_scripts_named(&doc), [("init".to_string(), "var ready = true;".to_string())]);
+}
+
+/// Whether this build bundles a Korean and a Japanese face (the PPM build does).
+fn korean_and_japanese() -> bool {
+    let faces = pdfcraft_fonts::subset::faces();
+    faces.iter().any(|f| f.covers("Kore")) && faces.iter().any(|f| f.covers("Jpan"))
+}
+
+/// What widget `wi` of `name` shows, read back through the fonts of its appearance (`Tj` strings in
+/// order, `|` between them), with the content stream and the font objects by resource name.
+fn read_back(doc: &Document, name: &str, wi: usize) -> (String, String, Vec<(String, Object)>) {
+    let w = field(&fields(doc), name).widgets[wi].clone();
+    let n = doc.get(w.obj).as_dict().unwrap().get(b"AP").unwrap().as_dict().unwrap().reference(b"N").unwrap();
+    let Object::Stream(s) = &*doc.get(n) else { panic!() };
+    let content = String::from_utf8_lossy(&s.decoded().unwrap()).into_owned();
+    let res = doc.resolve(s.dict.get(b"Resources").unwrap());
+    let fonts = doc.resolve(res.as_dict().unwrap().get(b"Font").unwrap());
+    let fonts: Vec<(String, Object)> = fonts.as_dict().unwrap().iter().map(|(k, v)| (String::from_utf8_lossy(k).into_owned(), v.clone())).collect();
+    let maps: Vec<(String, std::collections::HashMap<String, String>)> = fonts
+        .iter()
+        .filter_map(|(k, v)| {
+            let font = doc.resolve(v);
+            let Object::Stream(map) = &*doc.resolve(font.as_dict()?.get(b"ToUnicode")?) else { panic!("ToUnicode is a stream") };
+            let map = String::from_utf8(map.decoded().unwrap()).unwrap();
+            let map = map
+                .lines()
+                .filter_map(|l| {
+                    let (cid, uni) = l.strip_prefix('<')?.strip_suffix('>')?.split_once("> <")?;
+                    let units: Vec<u16> = (0..uni.len() / 4).map(|i| u16::from_str_radix(&uni[i * 4..i * 4 + 4], 16).unwrap()).collect();
+                    (!units.is_empty() && !l.contains("FFFF")).then(|| (cid.to_string(), String::from_utf16(&units).unwrap()))
+                })
+                .collect();
+            Some((k.clone(), map))
+        })
+        .collect();
+    let mut font = String::new();
+    let mut out = Vec::new();
+    let toks: Vec<&str> = content.split_whitespace().collect();
+    for (i, t) in toks.iter().enumerate() {
+        match *t {
+            "Tf" => font = toks[i - 2].trim_start_matches('/').to_string(),
+            "Tj" if toks[i - 1].starts_with('<') => {
+                let map = &maps.iter().find(|(k, _)| *k == font).unwrap().1;
+                let hex = toks[i - 1].trim_matches(['<', '>']);
+                out.push((0..hex.len() / 4).map(|i| map.get(&hex[i * 4..i * 4 + 4]).map_or("[notdef]", String::as_str)).collect::<String>());
+            }
+            _ => {}
+        }
+    }
+    (out.join("|"), content, fonts)
+}
+
+fn font_programs(doc: &Document) -> usize {
+    // Written uncompressed, so every font program shows.
+    let bytes = write_incremental(doc, &SaveOptions::default()).unwrap();
+    bytes.windows(10).filter(|w| w == b"/FontFile2").count()
+}
+
+/// A value the form's font can't hold is drawn in the bundled Korean face, and the Japanese one for
+/// what that lacks, in every kind of text and choice field; only a character neither has is `?`.
+/// The value and `/DA` stay as they were, through a save and another edit.
+#[test]
+fn korean_and_japanese_values_are_drawn_in_the_bundled_faces() {
+    if !korean_and_japanese() {
+        return;
+    }
+    let mut doc = fixture();
+    let da = |doc: &Document, name: &str| field(&fields(doc), name).da.clone();
+    let das: Vec<String> = ["name", "notes", "zip", "country"].iter().map(|n| da(&doc, n)).collect();
+    let mut set = |name: &str, v: &str| set_value(&mut doc, name, &FieldValue::Text(v.into())).unwrap();
+    set("name", "홍길동 ㈜ 配管 25℃\nAda");
+    set("notes", "첫째 줄\r\n둘째 줄은 길어서 나뉩니다 ABC かな\t끝");
+    set("zip", "가1漢나다");
+    set("pin", "비밀");
+    let text = |s: &str| Object::String(PdfString::text(s));
+    let country = field(&fields(&doc), "country").clone();
+    doc.update_dict(country.obj, |d| {
+        d.set(b"Opt".to_vec(), Object::Array(vec![Object::Array(vec![text("kr"), text("대한민국")]), text("France")]));
+    })
+    .unwrap();
+    let toppings = field(&fields(&doc), "toppings").clone();
+    doc.update_dict(toppings.obj, |d| {
+        d.set(b"Opt".to_vec(), Object::Array(["Cheese", "치즈", "日本", "햄\n칸"].map(text).to_vec()));
+    })
+    .unwrap();
+    set_value(&mut doc, "country", &FieldValue::Text("대한민국".into())).unwrap();
+    set_value(&mut doc, "toppings", &FieldValue::Choice(vec!["치즈".into()])).unwrap();
+
+    let doc = reopen(&doc);
+    let shown = |doc: &Document, name: &str| read_back(doc, name, 0).0;
+    let joined = |doc: &Document, name: &str| shown(doc, name).replace('|', "");
+    assert_eq!(joined(&doc, "name"), "홍길동 ? 配管 25℃ Ada");
+    assert_eq!(joined(&doc, "notes"), "첫째 줄둘째 줄은 길어서 나뉩니다 ABC かな 끝");
+    assert_eq!(shown(&doc, "zip"), "가|1|漢|나|다");
+    assert!(read_back(&doc, "pin", 0).1.contains("(**) Tj"), "a password is stars");
+    assert_eq!(shown(&doc, "country"), "대한민국");
+    assert_eq!(shown(&doc, "toppings"), "Cheese|치즈|日本|햄 칸");
+    assert_eq!(undrawn_fields(&doc), [("name".to_string(), '㈜')], "only what no face has is `?`");
+    assert_eq!(field(&fields(&doc), "name").value, ["홍길동 ㈜ 配管 25℃\nAda"]);
+    assert_eq!(field(&fields(&doc), "country").value, ["kr"]);
+    assert_eq!(["name", "notes", "zip", "country"].iter().map(|n| da(&doc, n)).collect::<Vec<_>>(), das);
+
+    // Edited again after reopening: Korean, then text the form's font has.
+    let mut doc = doc;
+    set_value(&mut doc, "name", &FieldValue::Text("김철수".into())).unwrap();
+    assert_eq!(shown(&doc, "name"), "김철수");
+    assert!(undrawn_fields(&doc).is_empty());
+    set_value(&mut doc, "name", &FieldValue::Text("Ada".into())).unwrap();
+    let (_, content, fonts) = read_back(&doc, "name", 0);
+    assert!(content.contains("(Ada) Tj") && fonts.len() == 1, "{content}");
+    assert_eq!(fonts[0].1, Object::Ref(ObjRef::new(5, 0)), "the form's own font again");
+}
+
+/// The size, wrapping and alignment of a value in the bundled faces are measured in those faces.
+#[test]
+fn korean_values_are_sized_and_placed_by_their_own_widths() {
+    if !korean_and_japanese() {
+        return;
+    }
+    let mut doc = fixture();
+    let long = "한글 값이 길면 글자 크기가 줄어 칸 안에 들어갑니다. 배관 도면 검토 의견입니다";
+    set_value(&mut doc, "name", &FieldValue::Text(long.into())).unwrap();
+    set_value(&mut doc, "address.city", &FieldValue::Text("서울".into())).unwrap();
+    set_value(&mut doc, "notes", &FieldValue::Text(long.repeat(2))).unwrap();
+    let width = |s: &str, size: f64| pdfcraft_fonts::subset::Faces::of(s).unwrap().width(s, size);
+    let number = |content: &str, op: &str, back: usize| -> f64 {
+        let toks: Vec<&str> = content.split_whitespace().collect();
+        let i = toks.iter().position(|t| *t == op).unwrap();
+        toks[i - back].parse().unwrap()
+    };
+    let (_, content, _) = read_back(&doc, "name", 0);
+    let size = number(&content, "Tf", 1);
+    assert!((4.0..12.0).contains(&size) && (width(long, size) - 194.0).abs() < 0.2, "{size}");
+    // Centred (`/Q 1`) in its 200 pt.
+    let (_, content, _) = read_back(&doc, "address.city", 0);
+    let (size, x) = (number(&content, "Tf", 1), number(&content, "Tm", 2));
+    assert!((x + width("서울", size) / 2.0 - 100.0).abs() < 0.01, "{content}");
+    let (lines, content, _) = read_back(&doc, "notes", 0);
+    let size = number(&content, "Tf", 1);
+    assert!(lines.split('|').count() >= 2 && lines.split('|').all(|l| width(&format!("{l}한"), size) - width("한", size) <= 196.0), "{lines}");
+}
+
+/// Fields showing the same characters share one embedded font, which holds only those characters.
+#[test]
+fn fields_share_the_embedded_font_of_the_same_characters() {
+    if !korean_and_japanese() {
+        return;
+    }
+    let mut doc = fixture();
+    let before = pdfcraft_cos::write_full(&doc, &SaveOptions::default()).unwrap().len();
+    for name in ["name", "address.city", "notes"] {
+        set_value(&mut doc, name, &FieldValue::Text("홍길동".into())).unwrap();
+    }
+    let font = |name: &str| read_back(&doc, name, 0).2[0].1.clone();
+    assert!(matches!(font("name"), Object::Ref(_)));
+    assert!(font("name") == font("address.city") && font("name") == font("notes"));
+    assert_eq!(font_programs(&doc), 1);
+    let grown = pdfcraft_cos::write_full(&doc, &SaveOptions::default()).unwrap().len() - before;
+    assert!(grown < 12_000, "{grown} bytes for three characters");
+    // The same characters in another order read as they were typed.
+    set_value(&mut doc, "notes", &FieldValue::Text("동길홍".into())).unwrap();
+    assert_eq!(read_back(&doc, "notes", 0).0, "동길홍");
+    assert_eq!(read_back(&doc, "name", 0).0, "홍길동");
+}
+
+/// A font with a Unicode CMap keeps what it can hold; the bundled faces take over only when they
+/// draw all of a value it can't. A list whose visible rows the standard font holds keeps it.
+#[test]
+fn the_bundled_faces_only_replace_a_question_mark() {
+    let mut doc = fixture();
+    let toppings = field(&fields(&doc), "toppings").clone();
+    let mut options: Vec<Object> = (0..12).map(|i| Object::String(PdfString::text(&format!("Row {i}")))).collect();
+    options.push(Object::String(PdfString::text("한글")));
+    doc.update_dict(toppings.obj, |d| d.set(b"Opt".to_vec(), Object::Array(options))).unwrap();
+    set_value(&mut doc, "toppings", &FieldValue::Choice(vec!["Row 1".into()])).unwrap();
+    let (_, content, fonts) = read_back(&doc, "toppings", 0);
+    assert!(content.contains("(Row 1) Tj") && matches!(fonts[0].1, Object::Dict(_)), "{content}");
+    assert!(undrawn_fields(&doc).is_empty());
 }

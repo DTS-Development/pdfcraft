@@ -1789,7 +1789,7 @@ fn a_value_its_font_cannot_draw_is_reported_by_the_edit_that_drew_it() {
     assert!(n[0].to_string().contains("\"张\" (U+5F20)") && n[0].to_string().contains("other PDF viewers redraw"), "{}", n[0]);
     fill(&mut s, "ok", FieldValue::Check(true)).unwrap();
     assert!(s.get(id).unwrap().edit_notices.is_empty(), "an unrelated edit reports nothing");
-    fill(&mut s, "name", FieldValue::Text("李四".into())).unwrap();
+    fill(&mut s, "name", FieldValue::Text("张四".into())).unwrap();
     assert_eq!(s.get(id).unwrap().edit_notices.len(), 1, "a new value is reported again");
     assert!(fill(&mut s, "missing", FieldValue::Text("x".into())).is_err());
     assert!(s.get(id).unwrap().edit_notices.is_empty(), "no stale notice after a failed edit");

@@ -8,13 +8,15 @@
 //! The `/DA` font is used when the form's `/DR` defines it as a simple font that can encode the
 //! displayed text (using its own encoding and Differences), or as a composite font with a
 //! predefined Unicode CMap such as `UniJIS-UTF16-H`, as Japanese forms use. Otherwise (unsupported
-//! characters, other composite fonts, missing resources) Helvetica is used. Text the chosen font
-//! can't hold (outside WinAnsi in Helvetica, or beyond U+FFFF in a UCS-2 CMap) is drawn as `?`, as
+//! characters, other composite fonts, missing resources) Helvetica is used, or, for text outside
+//! WinAnsi (Korean or Japanese, say), subsets of the bundled faces (`pdfcraft_fonts::subset`), as
+//! for text boxes. Text the chosen font can't hold (a character no bundled face has, or one beyond
+//! U+FFFF in a UCS-2 CMap) is drawn as `?`, as
 //! Acrobat keeps a value its field font can't show: the value itself is stored as typed,
 //! [`field_appearance_drawn`] returns the first such character, and the caller marks the widget
 //! (`pdfcraft_fonts::UNDRAWN_MARK`) and asks other viewers to redraw the field
 //! (`/NeedAppearances`). Widths use the approximate metrics of `pdfcraft-fonts` (Helvetica, or one
-//! em per full-width character in composite fonts).
+//! em per full-width character in composite fonts), and the bundled faces' own advances.
 //!
 //! `/MK /R` (0, 90, 180, 270, counterclockwise) lays the content out in the upright box and sets
 //! the appearance `/Matrix` so that box lands on the widget rectangle. Any other value is 0, and
@@ -22,6 +24,7 @@
 
 use pdfcraft_cos::{Dict, Document, Object, Stream};
 use pdfcraft_fonts::pdf::Metrics;
+use pdfcraft_fonts::subset::{Faces, SubsetFont, show_runs, subset_fonts};
 use pdfcraft_fonts::{UnicodeCMap, cjk_width, helvetica_width, literal, win_ansi, wrap_with};
 
 use crate::{Field, FieldKind, Widget, acroform, flags};
@@ -397,6 +400,20 @@ pub(crate) fn list_rows_of(doc: &Document, f_da: &str, field: Option<&Dict>, wd:
     ListRows { top: top_index(doc, wd, field), inset: 2.0 + border_width(doc, wd), row: size * 1.15, size }
 }
 
+/// The options a list box `height` points tall draws: each one's index and the top edge of its row.
+fn drawn_rows(rows: ListRows, height: f64, count: usize) -> Vec<(usize, f64)> {
+    let mut out = Vec::new();
+    let mut y = height - rows.inset;
+    for i in rows.top..count {
+        if y - rows.row < 0.0 {
+            break;
+        }
+        out.push((i, y));
+        y -= rows.row;
+    }
+    out
+}
+
 /// The rows of list box `f` as drawn in widget `w`.
 pub fn list_rows(doc: &Document, f: &Field, w: &Widget) -> ListRows {
     let wobj = doc.get(w.obj);
@@ -418,9 +435,17 @@ pub fn field_appearance_as(doc: &Document, f: &Field, w: &Widget, values: &[Stri
 }
 
 /// [`field_appearance_as`] with the first character it drew as `?` because the field's font can't
-/// hold it: the form's font is a simple (WinAnsi) font, Helvetica stands in for one PdfCraft can't
-/// write with (an embedded subset, `Identity-H`), or a UCS-2 CMap meets a character beyond U+FFFF.
+/// hold it, and neither can the bundled faces: the form's font is a simple (WinAnsi) font, Helvetica
+/// stands in for one PdfCraft can't write with (an embedded subset, `Identity-H`), or a UCS-2 CMap
+/// meets a character beyond U+FFFF. An embedded font's streams are nested in the resources: store
+/// the appearance with `pdfcraft_fonts::subset::place_fonts`.
 pub fn field_appearance_drawn(doc: &Document, f: &Field, w: &Widget, values: &[String], format: bool) -> (Stream, Option<char>) {
+    field_appearance_with(doc, f, w, values, format, true)
+}
+
+/// [`field_appearance_drawn`]; `unicode: false` never uses the bundled faces, for a field that has
+/// used up its budget of embedded fonts.
+pub(crate) fn field_appearance_with(doc: &Document, f: &Field, w: &Widget, values: &[String], format: bool, unicode: bool) -> (Stream, Option<char>) {
     // The Format event: what is shown, not what is stored.
     let formatted: Vec<String>;
     let values = if format
@@ -458,7 +483,41 @@ pub fn field_appearance_drawn(doc: &Document, f: &Field, w: &Widget, values: &[S
         Some((o, enc)) => (da.font.clone(), o, enc),
         None => ("Helv".to_string(), helvetica(), FontText::WinAnsi),
     };
-    let width_of = |text: &str, size: f64| enc.width(text, size);
+    let multiline = f.kind == FieldKind::Text && f.has(flags::MULTILINE);
+    let comb_cells = f.max_len.filter(|m| *m > 0 && f.has(flags::COMB) && !f.has(flags::MULTILINE) && !f.has(flags::PASSWORD));
+    let list = (f.kind == FieldKind::List).then(|| {
+        let fobj = doc.get(f.obj);
+        let rows = list_rows_of(doc, &f.da, fobj.as_dict(), &wd);
+        (rows, drawn_rows(rows, height, f.options.len()))
+    });
+    // A line break in a single-line value is a space, as in viewers (multiline text is split).
+    let spaced = |s: &str| s.replace(['\n', '\r'], " ");
+    // Text the font above would draw with `?` goes in subsets of the bundled faces: chosen and cut
+    // for what is drawn, and measured by their widths.
+    let drawn = match (&list, comb_cells) {
+        (Some((_, shown)), _) => {
+            shown.iter().filter_map(|(i, _)| f.options.get(*i)).map(|(_, display)| spaced(display)).collect::<Vec<_>>().join("\n")
+        }
+        _ if multiline => text.clone(),
+        (_, Some(cells)) => spaced(&text).chars().take(cells).collect(),
+        _ => spaced(&text),
+    };
+    let short = match &enc {
+        // Only chosen when it holds the whole text.
+        FontText::Simple(_) => false,
+        _ => enc.first_unencodable(&drawn).is_some(),
+    };
+    let faces: Option<(Faces, Vec<SubsetFont>)> = (unicode && short)
+        .then(|| Faces::of(&drawn))
+        .flatten()
+        // A CMap font keeps what it holds, unless the faces draw the whole value.
+        .filter(|faces| enc == FontText::WinAnsi || faces.missing().is_none())
+        .and_then(|faces| faces.build(&drawn).map(|fonts| (faces, fonts)));
+    let text = if faces.is_some() && !multiline { spaced(&text) } else { text };
+    let width_of = |text: &str, size: f64| match &faces {
+        Some((faces, _)) => faces.width(text, size),
+        None => enc.width(text, size),
+    };
     let (mut c, bw) = frame(doc, &wd, width, height);
     let pad = 2.0 + bw;
     let inner_w = (width - 2.0 * pad).max(1.0);
@@ -466,14 +525,19 @@ pub fn field_appearance_drawn(doc: &Document, f: &Field, w: &Widget, values: &[S
     let mut body: Vec<u8> = Vec::new();
     // The first character drawn that the font can't hold (drawn as `?`), for the caller to report.
     let mut unencodable: Option<char> = None;
-    let mut show = |body: &mut Vec<u8>, x: f64, y: f64, text: &str| {
-        // A line break in a single-line value is a space, as in viewers (multiline text is split).
-        let text: String = text.chars().map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c }).collect();
-        if unencodable.is_none() {
-            unencodable = enc.first_unencodable(&text);
-        }
+    // The `BT` header selects the first subset font.
+    let mut face = 0;
+    let mut show = |body: &mut Vec<u8>, x: f64, y: f64, size: f64, text: &str| {
+        let text = spaced(text);
         body.extend(format!("1 0 0 1 {} {} Tm ", n(x), n(y)).bytes());
-        body.extend(literal(&enc.encode(&text)));
+        if let Some((faces, fonts)) = &faces {
+            body.extend(show_runs(faces, fonts, &text, &n(size), &mut face));
+        } else {
+            if unencodable.is_none() {
+                unencodable = enc.first_unencodable(&text);
+            }
+            body.extend(literal(&enc.encode(&text)));
+        }
         body.extend_from_slice(b" Tj\n");
     };
     let x_for = |text: &str, size: f64| -> f64 {
@@ -485,28 +549,21 @@ pub fn field_appearance_drawn(doc: &Document, f: &Field, w: &Widget, values: &[S
         }
     };
     let mut size = da.size;
-    match f.kind {
-        FieldKind::List => {
+    match list {
+        Some((rows, shown)) => {
             // Every option, one per line from the top (from `/TI`); selected ones highlighted.
-            let fobj = doc.get(f.obj);
-            let rows = list_rows_of(doc, &f.da, fobj.as_dict(), &wd);
             size = rows.size;
             let line = rows.row;
-            let mut y = height - rows.inset;
-            for (export, display) in f.options.iter().skip(rows.top) {
-                if y - line < 0.0 {
-                    break;
-                }
+            for (i, y) in shown {
+                let Some((export, display)) = f.options.get(i) else { break };
                 if values.contains(export) {
                     c.push_str(&format!("0.6 0.75 0.86 rg\n{} {} {} {} re f\n", n(bw), n(y - line), n(width - 2.0 * bw), n(line)));
                 }
-                show(&mut body, pad, y - line + size * 0.25, display);
-                y -= line;
+                show(&mut body, pad, y - line + size * 0.25, size, display);
             }
         }
-        _ => {
-            let comb = f.has(flags::COMB) && !f.has(flags::MULTILINE) && !f.has(flags::PASSWORD) && f.max_len.is_some_and(|m| m > 0);
-            if f.kind == FieldKind::Text && f.has(flags::MULTILINE) {
+        None => {
+            if multiline {
                 if size == 0.0 {
                     size = auto_text_size(&text, inner_w, height - 2.0 * pad, true, width_of);
                 }
@@ -515,13 +572,13 @@ pub fn field_appearance_drawn(doc: &Document, f: &Field, w: &Widget, values: &[S
                     if y < -size {
                         break;
                     }
-                    show(&mut body, x_for(&line, size), y, &line);
+                    show(&mut body, x_for(&line, size), y, size, &line);
                     y -= size * 1.15;
                 }
             } else {
                 if size == 0.0 {
                     // Comb cells hold one character each, so only the height limits them.
-                    size = if comb {
+                    size = if comb_cells.is_some() {
                         ((height - 2.0 * pad) / 1.15).clamp(4.0, 12.0)
                     } else {
                         auto_text_size(&text, inner_w, height - 2.0 * pad, false, width_of)
@@ -529,15 +586,14 @@ pub fn field_appearance_drawn(doc: &Document, f: &Field, w: &Widget, values: &[S
                 }
                 // Centre Helvetica's ascent (0.718) and descent (0.207) vertically.
                 let y = (height - 0.925 * size) / 2.0 + 0.207 * size;
-                if comb {
-                    let cells = f.max_len.unwrap_or(1).max(1);
+                if let Some(cells) = comb_cells {
                     let cell = width / cells as f64;
                     for (i, ch) in text.chars().take(cells).enumerate() {
                         let s = ch.to_string();
-                        show(&mut body, cell * i as f64 + (cell - width_of(&s, size)) / 2.0, y, &s);
+                        show(&mut body, cell * i as f64 + (cell - width_of(&s, size)) / 2.0, y, size, &s);
                     }
                 } else {
-                    show(&mut body, x_for(&text, size), y, &text);
+                    show(&mut body, x_for(&text, size), y, size, &text);
                 }
             }
         }
@@ -550,7 +606,7 @@ pub fn field_appearance_drawn(doc: &Document, f: &Field, w: &Widget, values: &[S
             n(bw),
             n(width - 2.0 * bw),
             n(height - 2.0 * bw),
-            font_name,
+            if faces.is_some() { "Helv" } else { &font_name },
             n(size),
             da.color
         )
@@ -559,7 +615,13 @@ pub fn field_appearance_drawn(doc: &Document, f: &Field, w: &Widget, values: &[S
     content.extend(body);
     content.extend_from_slice(b"ET\nQ\nEMC\n");
     let mut fonts = Dict::new();
-    fonts.set(font_name.into_bytes(), font_obj);
+    match faces {
+        Some((faces, subsets)) => {
+            unencodable = faces.missing();
+            subset_fonts(&mut fonts, subsets);
+        }
+        None => fonts.set(font_name.into_bytes(), font_obj),
+    }
     let mut res = Dict::new();
     res.set(b"Font".to_vec(), Object::Dict(fonts));
     let mut d = Dict::new();

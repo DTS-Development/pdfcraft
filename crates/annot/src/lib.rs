@@ -15,7 +15,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString, Stream};
-use pdfcraft_fonts::subset::{FontPool, nested_stream_bytes, place_fonts};
+use pdfcraft_fonts::subset::{FontPool, embedded_names, nested_stream_bytes, place_fonts};
 
 pub mod appearance;
 pub mod links;
@@ -1393,7 +1393,7 @@ fn draw_appearance(doc: &mut Document, r: ObjRef) -> Result<(), AnnotError> {
     let Some(stream) = build_appearance(doc, &d, true) else { return Err(AnnotError::Unsupported(subtype)) };
     // The font this annotation's previous appearance embedded is reused when the glyphs are the same.
     let mut pool = FontPool::default();
-    pool.seed_from(doc, &d);
+    pool.seed_from(doc, &d, &embedded_names(&stream));
     apply_appearance(doc, r, &d, stream, &mut pool)
 }
 

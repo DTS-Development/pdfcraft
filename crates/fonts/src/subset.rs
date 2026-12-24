@@ -455,8 +455,17 @@ impl FontPool {
     pub const MAX_FONTS: usize = 128;
     const MAX_BYTES: usize = 8 << 20;
 
-    /// Start with the fonts `d`'s current appearance embeds, if they are ours.
-    pub fn seed_from(&mut self, doc: &Document, d: &Dict) {
+    /// Whether a font of this `/BaseFont` is in the pool.
+    pub fn has(&self, name: &[u8]) -> bool {
+        self.fonts.keys().any(|(n, _)| n == name)
+    }
+
+    /// Start with the fonts `d`'s current appearance embeds under one of `names`
+    /// ([`embedded_names`] of what is to be placed), if they are ours.
+    pub fn seed_from(&mut self, doc: &Document, d: &Dict, names: &[Vec<u8>]) {
+        if names.is_empty() {
+            return;
+        }
         let fonts = d
             .get(b"AP")
             .map(|a| doc.resolve(a))
@@ -470,7 +479,11 @@ impl FontPool {
         // Text in several bundled faces has a subset font for each (`Helv`, `Helv1`…).
         for (_, font) in fonts.iter() {
             if let Object::Ref(_) = font
-                && let Some(key) = doc.resolve(font).as_dict().and_then(|f| font_key(doc, f))
+                && let Some(key) = doc
+                    .resolve(font)
+                    .as_dict()
+                    .filter(|f| f.name(b"BaseFont").is_some_and(|n| names.iter().any(|m| m == n)))
+                    .and_then(|f| font_key(doc, f))
             {
                 self.fonts.insert(key, font.clone());
             }
@@ -497,6 +510,13 @@ pub fn font_key(doc: &Document, font: &Dict) -> Option<FontKey> {
         Object::Stream(map) => Some((name, map.decoded_within(MAX_TO_UNICODE).ok()?)),
         _ => None,
     }
+}
+
+/// The `/BaseFont` of each font a built appearance embeds.
+pub fn embedded_names(stream: &Stream) -> Vec<Vec<u8>> {
+    let fonts = stream.dict.get(b"Resources").and_then(Object::as_dict).and_then(|r| r.get(b"Font")).and_then(Object::as_dict);
+    let embedded = fonts.into_iter().flat_map(Dict::iter).filter_map(|(_, v)| v.as_dict().filter(|f| f.name(b"Subtype") == Some(b"Type0")));
+    embedded.filter_map(|f| f.name(b"BaseFont").map(<[u8]>::to_vec)).collect()
 }
 
 /// The embedded fonts of a built appearance (one per bundled face its text is drawn in): their

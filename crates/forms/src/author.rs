@@ -687,6 +687,7 @@ pub fn redraw_field(doc: &mut Document, name: &str) -> Result<(), FormError> {
 fn redraw_widgets(doc: &mut Document, name: &str, only: Option<usize>) -> Result<(), FormError> {
     let f = fields(doc).into_iter().find(|f| f.name == name).ok_or_else(|| FormError::NoSuchField(name.into()))?;
     let mut undrawn = false;
+    let mut pool = pdfcraft_fonts::subset::FontPool::default();
     for (index, w) in f.widgets.iter().enumerate() {
         if only.is_some_and(|only| only != index) {
             continue;
@@ -694,9 +695,8 @@ fn redraw_widgets(doc: &mut Document, name: &str, only: Option<usize>) -> Result
         let mut missing = None;
         let ap = match f.kind {
             FieldKind::Text | FieldKind::Combo | FieldKind::List => {
-                let (s, m) = appearance::field_appearance_drawn(doc, &f, w, &f.value, true);
+                let (r, m) = crate::add_field_appearance(doc, &f, w, &f.value, true, &mut pool);
                 missing = m;
-                let r = doc.add(Object::Stream(s));
                 let mut d = Dict::new();
                 d.set(b"N".to_vec(), Object::Ref(r));
                 d
