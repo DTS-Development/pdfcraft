@@ -2470,3 +2470,31 @@ fn the_bundled_faces_only_replace_a_question_mark() {
     assert!(content.contains("(Row 1) Tj") && matches!(fonts[0].1, Object::Dict(_)), "{content}");
     assert!(undrawn_fields(&doc).is_empty());
 }
+
+/// Lines cut off below the box do not choose its font, and are not reported as `?`.
+#[test]
+fn lines_below_a_multiline_box_do_not_choose_its_font() {
+    // Seven lines of 10 points fit, or are cut through, in the box.
+    let lines: String = (1..=9).map(|i| format!("Line {i}\n")).collect();
+    let mut doc = fixture();
+    set_value(&mut doc, "notes", &FieldValue::Text(lines.clone())).unwrap();
+    let plain = read_back(&doc, "notes", 0).1;
+    for hidden in ["한글", "㈜", "한글 ㈜"] {
+        let mut doc = fixture();
+        set_value(&mut doc, "notes", &FieldValue::Text(format!("{lines}{hidden}"))).unwrap();
+        assert_eq!(read_back(&doc, "notes", 0).1, plain, "{hidden}: drawn as without the hidden line");
+        assert_eq!(font_programs(&doc), 0, "{hidden}: a font nothing is drawn in");
+        assert!(undrawn_fields(&doc).is_empty() && !need_appearances(&doc), "{hidden}");
+    }
+    if !korean_and_japanese() {
+        return;
+    }
+    // The bundled faces draw what shows; a character they lack is reported only where it shows.
+    for (value, missing) in [(format!("한글\n{lines}㈜"), None), (format!("한글 ㈜\n{lines}㈎"), Some('㈜'))] {
+        let mut doc = fixture();
+        set_value(&mut doc, "notes", &FieldValue::Text(value.clone())).unwrap();
+        assert!(read_back(&doc, "notes", 0).0.starts_with("한글"), "{value}");
+        assert_eq!(undrawn_fields(&doc).first().map(|f| f.1), missing, "{value}");
+        assert_eq!(need_appearances(&doc), missing.is_some(), "{value}");
+    }
+}

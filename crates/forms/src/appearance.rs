@@ -502,25 +502,47 @@ pub(crate) fn field_appearance_with(doc: &Document, f: &Field, w: &Widget, value
         (_, Some(cells)) => spaced(&text).chars().take(cells).collect(),
         _ => spaced(&text),
     };
+    let (mut c, bw) = frame(doc, &wd, width, height);
+    let pad = 2.0 + bw;
+    let inner_w = (width - 2.0 * pad).max(1.0);
+    // The size and the lines of a multiline value, down to the last that shows in the box, with their baselines.
+    let shown_lines = |width_of: &dyn Fn(&str, f64) -> f64| {
+        let size = if da.size == 0.0 { auto_text_size(&text, inner_w, height - 2.0 * pad, true, width_of) } else { da.size };
+        let mut y = height - pad - size * 0.85;
+        let mut lines = Vec::new();
+        for line in wrap_with(&text, size, inner_w, width_of) {
+            if y < -size {
+                break;
+            }
+            lines.push((line, y));
+            y -= size * 1.15;
+        }
+        (size, lines)
+    };
     let short = match &enc {
         // Only chosen when it holds the whole text.
         FontText::Simple(_) => false,
+        // Lines below the box are not drawn, so they don't choose the font.
+        _ if multiline && enc.first_unencodable(&drawn).is_some() => {
+            shown_lines(&|s, size| enc.width(s, size)).1.iter().any(|(line, _)| enc.first_unencodable(&spaced(line)).is_some())
+        }
         _ => enc.first_unencodable(&drawn).is_some(),
     };
     let faces: Option<(Faces, Vec<SubsetFont>)> = (unicode && short)
         .then(|| Faces::of(&drawn))
         .flatten()
-        // A CMap font keeps what it holds, unless the faces draw the whole value.
-        .filter(|faces| enc == FontText::WinAnsi || faces.missing().is_none())
+        // A CMap font keeps what it holds, unless the faces draw all that shows.
+        .filter(|faces| match enc {
+            FontText::WinAnsi => true,
+            _ if multiline => shown_lines(&|s, size| faces.width(s, size)).1.iter().all(|(line, _)| faces.missing_in(line).is_none()),
+            _ => faces.missing().is_none(),
+        })
         .and_then(|faces| faces.build(&drawn).map(|fonts| (faces, fonts)));
-    let text = if faces.is_some() && !multiline { spaced(&text) } else { text };
+    let one_line = if faces.is_some() { spaced(&text) } else { text.clone() };
     let width_of = |text: &str, size: f64| match &faces {
         Some((faces, _)) => faces.width(text, size),
         None => enc.width(text, size),
     };
-    let (mut c, bw) = frame(doc, &wd, width, height);
-    let pad = 2.0 + bw;
-    let inner_w = (width - 2.0 * pad).max(1.0);
     let q = wd.get(b"Q").and_then(|o| doc.resolve(o).as_int()).unwrap_or(f.quadding);
     let mut body: Vec<u8> = Vec::new();
     // The first character drawn that the font can't hold (drawn as `?`), for the caller to report.
@@ -531,6 +553,7 @@ pub(crate) fn field_appearance_with(doc: &Document, f: &Field, w: &Widget, value
         let text = spaced(text);
         body.extend(format!("1 0 0 1 {} {} Tm ", n(x), n(y)).bytes());
         if let Some((faces, fonts)) = &faces {
+            unencodable = unencodable.or_else(|| faces.missing_in(&text));
             body.extend(show_runs(faces, fonts, &text, &n(size), &mut face));
         } else {
             if unencodable.is_none() {
@@ -564,16 +587,10 @@ pub(crate) fn field_appearance_with(doc: &Document, f: &Field, w: &Widget, value
         }
         None => {
             if multiline {
-                if size == 0.0 {
-                    size = auto_text_size(&text, inner_w, height - 2.0 * pad, true, width_of);
-                }
-                let mut y = height - pad - size * 0.85;
-                for line in wrap_with(&text, size, inner_w, width_of) {
-                    if y < -size {
-                        break;
-                    }
+                let lines;
+                (size, lines) = shown_lines(&width_of);
+                for (line, y) in lines {
                     show(&mut body, x_for(&line, size), y, size, &line);
-                    y -= size * 1.15;
                 }
             } else {
                 if size == 0.0 {
@@ -581,19 +598,19 @@ pub(crate) fn field_appearance_with(doc: &Document, f: &Field, w: &Widget, value
                     size = if comb_cells.is_some() {
                         ((height - 2.0 * pad) / 1.15).clamp(4.0, 12.0)
                     } else {
-                        auto_text_size(&text, inner_w, height - 2.0 * pad, false, width_of)
+                        auto_text_size(&one_line, inner_w, height - 2.0 * pad, false, width_of)
                     };
                 }
                 // Centre Helvetica's ascent (0.718) and descent (0.207) vertically.
                 let y = (height - 0.925 * size) / 2.0 + 0.207 * size;
                 if let Some(cells) = comb_cells {
                     let cell = width / cells as f64;
-                    for (i, ch) in text.chars().take(cells).enumerate() {
+                    for (i, ch) in one_line.chars().take(cells).enumerate() {
                         let s = ch.to_string();
                         show(&mut body, cell * i as f64 + (cell - width_of(&s, size)) / 2.0, y, size, &s);
                     }
                 } else {
-                    show(&mut body, x_for(&text, size), y, size, &text);
+                    show(&mut body, x_for(&one_line, size), y, size, &one_line);
                 }
             }
         }
@@ -616,10 +633,7 @@ pub(crate) fn field_appearance_with(doc: &Document, f: &Field, w: &Widget, value
     content.extend_from_slice(b"ET\nQ\nEMC\n");
     let mut fonts = Dict::new();
     match faces {
-        Some((faces, subsets)) => {
-            unencodable = faces.missing();
-            subset_fonts(&mut fonts, subsets);
-        }
+        Some((_, subsets)) => subset_fonts(&mut fonts, subsets),
         None => fonts.set(font_name.into_bytes(), font_obj),
     }
     let mut res = Dict::new();

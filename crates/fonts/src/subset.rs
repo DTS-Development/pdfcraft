@@ -148,6 +148,11 @@ impl Faces {
         self.missing
     }
 
+    /// The first character of `s`, a part of the text, that no face has.
+    pub fn missing_in(&self, s: &str) -> Option<char> {
+        s.chars().find(|c| self.stand_in.get(c) == Some(&Some('?')))
+    }
+
     /// `s` as it is drawn: [`Self::stand_in`] in place of the characters no face has.
     fn shown<'a>(&self, s: &'a str) -> Cow<'a, str> {
         if self.stand_in.is_empty() {
