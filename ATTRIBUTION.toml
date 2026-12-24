@@ -184,7 +184,7 @@ licence = "MIT OR Apache-2.0"
 licence_file = "LICENSE-MIT"
 kind = "translation"
 usage = "Japanese UI strings, compiled in by crates/ui-egui/src/i18n/mod.rs"
-sha256 = "f5db5f8a544f8885ae66257898baa59154c5739d6a369fd4f521b5d62e93c076"
+sha256 = "599bede2140f7cb7bb11515693f7ee694138c7bca73f7af87c08f2752f03029f"
 
 [[asset]]
 path = "crates/ui-egui/src/i18n/uk.tsv"
