@@ -198,6 +198,43 @@ pub fn menu_item(ui: &mut egui::Ui, label: &str, shortcut: &str) -> Response {
     ui.add(egui::Button::new(label).shortcut_text(shortcut))
 }
 
+/// The contents of a menu, which scrolls when it is taller than the window. egui moves a menu into
+/// the window but never shortens it, so the items past the bottom edge could not be reached. A menu
+/// that fits is laid out as if this were not here.
+pub fn menu_contents<R>(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let frame = egui::Frame::menu(ui.style());
+    let room = (ui.ctx().content_rect().height() - frame.total_margin().sum().y).max(0.0);
+    // The height drawn last frame. A menu opens with an unseen sizing pass, so it is known before
+    // the menu shows.
+    let id = ui.unique_id().with("menu-height");
+    let (out, height) = if ui.data(|d| d.get_temp::<f32>(id)).is_some_and(|h| h > room) {
+        // The popup is as tall as it was last frame, so grant the height first.
+        ui.set_max_height(room);
+        // The bar goes in the frame's margin, clear of the shortcuts at the right edge.
+        ui.spacing_mut().scroll.bar_outer_margin = -frame.inner_margin.rightf();
+        let area = egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+            let out = contents(ui);
+            // An item reached with the keyboard comes into view.
+            let focused = ui.memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id));
+            if let Some(item) = focused.filter(|r| r.gained_focus() && r.layer_id == ui.layer_id()) {
+                ui.scroll_to_rect(item.rect, None);
+            }
+            out
+        });
+        (area.inner, area.content_size.y)
+    } else {
+        let out = contents(ui);
+        (out, ui.min_rect().height())
+    };
+    ui.data_mut(|d| d.insert_temp(id, height));
+    out
+}
+
+/// `Ui::menu_button` with [`menu_contents`].
+pub fn submenu(ui: &mut egui::Ui, label: &str, contents: impl FnOnce(&mut egui::Ui)) {
+    ui.menu_button(label, |ui| menu_contents(ui, contents));
+}
+
 /// Corner radius of a checkbox's box. With the widgets' radius (`Tokens::radius`, 6) egui's 14 px
 /// box is a circle, the shape of a radio button, and View ▸ Page display has both.
 const CHECKBOX_RADIUS: u8 = 3;

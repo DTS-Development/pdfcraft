@@ -825,6 +825,106 @@ mod tests {
         assert_eq!(upstream.ui_language().code(), "de");
     }
 
+    /// A host build in Korean showing a one-page file in a window of `size`.
+    fn menu_harness(size: egui::Vec2) -> egui_kittest::Harness<'static, PdfCraftApp> {
+        let mut app = locked();
+        app.set_host_language(Some("ko"));
+        app.host_save = Some(Box::new(|_, _, _, _| Ok(())));
+        app.recent = (0..3).map(|i| crate::RecentFile { name: format!("recent {i}.pdf"), path: format!("/tmp/recent {i}.pdf"), pages: 1, size: 1 }).collect();
+        let mut h = egui_kittest::Harness::builder().with_size(size).build_eframe(move |_| app);
+        h.run_steps(2);
+        h.state_mut().open_bytes("a.pdf", None, pdf()).unwrap();
+        h.run_steps(6);
+        h
+    }
+
+    /// Point at the menu item `label` and let its submenu open.
+    fn point_at(h: &mut egui_kittest::Harness<'static, PdfCraftApp>, label: &str) {
+        use egui_kittest::kittest::Queryable;
+        let at = h.get_by_label(&format!("{label} ⏵")).rect().center();
+        h.hover_at(at);
+        h.run_steps(6);
+    }
+
+    /// The menus open now (their frames), the top menu first.
+    fn open_menus(h: &egui_kittest::Harness<'static, PdfCraftApp>) -> Vec<egui::Rect> {
+        h.ctx.memory(|m| {
+            let shown = m.layer_ids().filter(|l| l.order == egui::Order::Foreground && m.areas().is_visible(l));
+            shown.filter_map(|l| m.area_rect(l.id)).collect()
+        })
+    }
+
+    /// In a window too short for the View menu, the menu stays inside the window and scrolls to its
+    /// last items, whose submenus open inside the window and work. The page under it does not scroll.
+    #[test]
+    fn a_menu_taller_than_the_window_scrolls_to_its_last_item() {
+        use egui_kittest::kittest::Queryable;
+        let size = egui::vec2(900.0, 640.0);
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        let mut h = menu_harness(size);
+        h.get_by_label("메뉴").click();
+        h.run_steps(6);
+        point_at(&mut h, "보기");
+        let menus = open_menus(&h);
+        assert!(menus.len() == 2 && menus.iter().all(|r| window.contains_rect(*r)), "{menus:?}");
+        let view_menu = menus[1];
+        let last = |h: &egui_kittest::Harness<'static, PdfCraftApp>| h.get_by_label("측면 패널 ⏵").rect();
+        assert!(!window.contains_rect(last(&h)), "the last item starts below the window");
+        let page = h.state().views[0].view_y;
+        h.hover_at(view_menu.center());
+        h.run_steps(2);
+        for _ in 0..30 {
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -60.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: Default::default(),
+            });
+            h.run_steps(1);
+        }
+        h.run_steps(20);
+        assert!(view_menu.contains_rect(last(&h)), "{:?} in {view_menu:?}", last(&h));
+        assert_eq!(h.state().views[0].view_y, page);
+        // The side rail has a button of the same name further right.
+        let in_submenu = |h: &egui_kittest::Harness<'static, PdfCraftApp>, item: &str| {
+            let at = h.query_all_by_label(item).map(|n| n.rect().center());
+            at.min_by(|a, b| a.x.total_cmp(&b.x)).unwrap()
+        };
+        // Its submenu, and the one above it, open whole; a click there does what it says.
+        for (label, item) in [("화면 테마", "진한 회색"), ("측면 패널", "책갈피")] {
+            point_at(&mut h, label);
+            let menus = open_menus(&h);
+            assert!(menus.len() >= 3 && menus.iter().all(|r| window.contains_rect(*r)), "{label}: {menus:?}");
+            assert!(menus.iter().any(|r| r.left() >= view_menu.right() && r.contains(in_submenu(&h, item))), "{label}: {menus:?}");
+        }
+        assert_ne!(h.state().right, Some(crate::RightPanel::Bookmarks));
+        let at = in_submenu(&h, "책갈피");
+        h.hover_at(at);
+        h.run_steps(2);
+        h.drag_at(at);
+        h.run_steps(1);
+        h.drop_at(at);
+        h.run_steps(4);
+        assert_eq!(h.state().right, Some(crate::RightPanel::Bookmarks));
+
+        // Moving to the last item with the keyboard scrolls to it as well.
+        let mut h = menu_harness(size);
+        h.get_by_label("메뉴").click();
+        h.run_steps(6);
+        point_at(&mut h, "보기");
+        h.get_by_label("측면 패널 ⏵").focus();
+        h.run_steps(30);
+        assert!(view_menu.contains_rect(last(&h)), "{:?} in {view_menu:?}", last(&h));
+
+        // A window it fits in: the menu opens beside its button, as tall as its items.
+        let mut h = menu_harness(egui::vec2(1440.0, 900.0));
+        h.get_by_label("메뉴").click();
+        h.run_steps(6);
+        point_at(&mut h, "보기");
+        let menu = open_menus(&h)[1];
+        assert!(menu.height() > size.y && menu.contains_rect(last(&h)), "{menu:?}");
+    }
+
     /// The same edits made in Korean, English and Japanese save the same bytes and tell the host the same.
     #[test]
     fn documents_and_host_errors_do_not_follow_the_language() {
@@ -1701,7 +1801,7 @@ mod tests {
             h.run_steps(4);
             assert!(h.state().tab_strip_shown());
             assert!(h.query_by_label("0.pdf").is_some() || h.query_by_label("Combine files").is_some(), "the tabs are there");
-            ["Discord", "Home", "Open", "Keyboard shortcuts"].iter().all(|l| h.query_by_label(l).is_none())
+            ["Discord", "Home", "Open", "Keyboard shortcuts"].iter().all(|l| h.query_by_label(&format!("{l} ⏵")).is_none())
                 && h.query_by_label_contains("Display theme").is_none()
         };
         assert!(tabs_only(2, false), "two tabs: tabs only");

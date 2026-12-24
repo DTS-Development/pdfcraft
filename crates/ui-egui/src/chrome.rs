@@ -587,15 +587,15 @@ fn main_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
         ui.set_min_width(230.0);
         // Host lock: a submenu whose commands the host turned off is not offered at all.
         if crate::commands::menu_shown(app, "File") {
-            ui.menu_button(tl!("File"), |ui| crate::commands::registry_menu(app, ui, "File"));
+            widgets::submenu(ui, tl!("File"), |ui| crate::commands::registry_menu(app, ui, "File"));
         }
         if crate::commands::menu_shown(app, "Edit") {
-            ui.menu_button(tl!("Edit"), |ui| crate::commands::registry_menu(app, ui, "Edit"));
+            widgets::submenu(ui, tl!("Edit"), |ui| crate::commands::registry_menu(app, ui, "Edit"));
         }
         if crate::commands::menu_shown(app, "Pages") {
-            ui.menu_button(tl!("Pages"), |ui| crate::commands::registry_menu(app, ui, "Pages"));
+            widgets::submenu(ui, tl!("Pages"), |ui| crate::commands::registry_menu(app, ui, "Pages"));
         }
-        ui.menu_button(tl!("View"), |ui| {
+        widgets::submenu(ui, tl!("View"), |ui| {
             if let Some(i) = app.active {
                 let allow = ViewMenuAllow::of(app);
                 let v = &mut app.views[i];
@@ -660,8 +660,8 @@ fn main_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                 ui.separator();
             }
             crate::commands::registry_menu(app, ui, "View");
-            ui.menu_button(tl!("Display theme"), |ui| theme_menu(app, ui));
-            ui.menu_button(tl!("Side panels"), |ui| {
+            widgets::submenu(ui, tl!("Display theme"), |ui| theme_menu(app, ui));
+            widgets::submenu(ui, tl!("Side panels"), |ui| {
                 for (p, label) in [
                     (RightPanel::Comments, tl!("Comments")),
                     (RightPanel::Bookmarks, tl!("Bookmarks")),
@@ -688,7 +688,7 @@ fn main_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
             });
         });
         if crate::commands::menu_shown(app, "Help") {
-            ui.menu_button(tl!("Help"), |ui| crate::commands::registry_menu(app, ui, "Help"));
+            widgets::submenu(ui, tl!("Help"), |ui| crate::commands::registry_menu(app, ui, "Help"));
         }
     });
 }
@@ -832,7 +832,7 @@ pub fn right_rail(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                 page_display = egui::Popup::menu(&resp)
                     .show(|ui| {
                         ui.set_min_width(220.0);
-                        rail_view_menu(ui, view, &allow)
+                        widgets::menu_contents(ui, |ui| rail_view_menu(ui, view, &allow))
                     })
                     .and_then(|r| r.inner);
                 let tip = crate::commands::key_tip(ui.ctx(), tl!("Rotate view clockwise ({key})"), crate::commands::ROTATE_CW);
