@@ -122,7 +122,7 @@ pub(crate) fn apply_changes(doc: &mut Document, changes: &[FieldChange], except:
             let mut tmp = f.clone();
             tmp.flags &= !flags::NO_TOGGLE_TO_OFF;
             tmp.actions = Default::default();
-            crate::write_value(doc, &tmp, &value, &mut NoScripts)?;
+            crate::write_value(doc, &all, &tmp, &value, &mut NoScripts)?;
         }
         let mut ff = f.flags;
         for (on, bit) in [(c.read_only, flags::READ_ONLY), (c.required, flags::REQUIRED)] {

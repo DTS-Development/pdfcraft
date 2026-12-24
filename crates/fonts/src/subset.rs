@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
-use pdfcraft_cos::{Dict, Document, Object, PdfString, Stream};
+use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString, Stream};
 use skrifa::{
     FontRef, MetadataProvider,
     instance::{LocationRef, Size},
@@ -451,6 +451,9 @@ pub fn nested_stream_bytes(o: &Object) -> usize {
 pub struct FontPool {
     /// Embedded fonts by [`font_key`].
     fonts: std::collections::HashMap<FontKey, Object>,
+    /// The fonts [`Self::seed_from`] looked at: many fields share one, and its map is
+    /// decompressed for the key.
+    seen: std::collections::HashSet<ObjRef>,
     count: usize,
     bytes: usize,
 }
@@ -460,9 +463,9 @@ impl FontPool {
     pub const MAX_FONTS: usize = 128;
     const MAX_BYTES: usize = 8 << 20;
 
-    /// Whether a font of this `/BaseFont` is in the pool.
-    pub fn has(&self, name: &[u8]) -> bool {
-        self.fonts.keys().any(|(n, _)| n == name)
+    /// Whether the pool has every one of these fonts ([`embedded_keys`]).
+    pub fn has_all(&self, keys: &[FontKey]) -> bool {
+        keys.iter().all(|k| self.fonts.contains_key(k))
     }
 
     /// Start with the fonts `d`'s current appearance embeds under one of `names`
@@ -483,12 +486,11 @@ impl FontPool {
         let Some(fonts) = fonts.as_ref().and_then(|f| f.as_dict()) else { return };
         // Text in several bundled faces has a subset font for each (`Helv`, `Helv1`…).
         for (_, font) in fonts.iter() {
-            if let Object::Ref(_) = font
-                && let Some(key) = doc
-                    .resolve(font)
-                    .as_dict()
-                    .filter(|f| f.name(b"BaseFont").is_some_and(|n| names.iter().any(|m| m == n)))
-                    .and_then(|f| font_key(doc, f))
+            if let Object::Ref(r) = font
+                && let Some(f) = doc.resolve(font).as_dict()
+                && f.name(b"BaseFont").is_some_and(|n| names.iter().any(|m| m == n))
+                && self.seen.insert(*r)
+                && let Some(key) = font_key(doc, f)
             {
                 self.fonts.insert(key, font.clone());
             }
@@ -505,7 +507,7 @@ impl FontPool {
 /// decoded ToUnicode map. The tag is the same for the same characters in any order, but the codes
 /// follow the order of the text the font was cut for, so text shown in a font with only the tag in
 /// common reads as other characters.
-type FontKey = (Vec<u8>, Vec<u8>);
+pub type FontKey = (Vec<u8>, Vec<u8>);
 
 /// The [`FontKey`] of a Type0 font, or `None` when it has no name or no map that can be read. The
 /// font may be another program's: a map bigger than any of ours is not one of ours, and not read.
@@ -522,6 +524,11 @@ pub fn embedded_names(stream: &Stream) -> Vec<Vec<u8>> {
     let fonts = stream.dict.get(b"Resources").and_then(Object::as_dict).and_then(|r| r.get(b"Font")).and_then(Object::as_dict);
     let embedded = fonts.into_iter().flat_map(Dict::iter).filter_map(|(_, v)| v.as_dict().filter(|f| f.name(b"Subtype") == Some(b"Type0")));
     embedded.filter_map(|f| f.name(b"BaseFont").map(<[u8]>::to_vec)).collect()
+}
+
+/// The [`FontKey`] of each font a built appearance embeds.
+pub fn embedded_keys(doc: &Document, stream: &Stream) -> Vec<FontKey> {
+    embedded_fonts(doc, stream).into_iter().filter_map(|(_, key)| key).collect()
 }
 
 /// The embedded fonts of a built appearance (one per bundled face its text is drawn in): their

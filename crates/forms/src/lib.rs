@@ -14,7 +14,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString};
-use pdfcraft_fonts::subset::{FontPool, embedded_names, place_fonts};
+use pdfcraft_fonts::subset::{FontPool, embedded_keys, embedded_names, place_fonts};
 
 mod actions;
 pub mod af;
@@ -866,7 +866,7 @@ pub fn set_value_with(doc: &mut Document, name: &str, value: &FieldValue, script
     if f.read_only() {
         return Err(FormError::ReadOnly(name.into()));
     }
-    write_value(doc, f, value, scripts)?;
+    write_value(doc, &all, f, value, scripts)?;
     // Fields with the same fully qualified name are one field (§12.7.3.1). Writers that repeat a
     // name as separate field dictionaries, instead of widgets under one parent, get the value
     // the first one took after its scripts, without running them again.
@@ -874,7 +874,7 @@ pub fn set_value_with(doc: &mut Document, name: &str, value: &FieldValue, script
     if !twins.is_empty() {
         let taken = fields(doc).into_iter().find(|x| x.obj == f.obj).map(|x| x.value).unwrap_or_default();
         for t in twins {
-            share_value(doc, f.obj, t, &taken, scripts)?;
+            share_value(doc, &all, f.obj, t, &taken, scripts)?;
         }
     }
     recalculate_with(doc, scripts)?;
@@ -883,7 +883,14 @@ pub fn set_value_with(doc: &mut Document, name: &str, value: &FieldValue, script
 
 /// Give `twin` the value `source` holds: its `/V` (and a choice's `/I`), drawn in the twin's own
 /// widgets.
-fn share_value(doc: &mut Document, source: ObjRef, twin: &Field, value: &[String], scripts: &mut dyn Scripts) -> Result<(), FormError> {
+fn share_value(
+    doc: &mut Document,
+    all: &[Field],
+    source: ObjRef,
+    twin: &Field,
+    value: &[String],
+    scripts: &mut dyn Scripts,
+) -> Result<(), FormError> {
     match twin.kind {
         FieldKind::CheckBox => {
             let state = twin.widgets.iter().find_map(|w| w.on_state.clone()).unwrap_or_else(|| "Yes".into());
@@ -906,7 +913,7 @@ fn share_value(doc: &mut Document, source: ObjRef, twin: &Field, value: &[String
                 }
                 d.remove(b"RV");
             })?;
-            redraw(doc, twin, value, scripts)
+            redraw(doc, all, twin, value, scripts)
         }
         FieldKind::PushButton | FieldKind::Signature => Ok(()),
     }
@@ -961,7 +968,7 @@ pub fn recalculate_with(doc: &mut Document, scripts: &mut dyn Scripts) -> Result
         };
         if current != v && matches!(f.kind, FieldKind::Text | FieldKind::Combo) {
             doc.update_dict(f.obj, |d| d.set(b"V".to_vec(), PdfString::text(&v)))?;
-            redraw(doc, &f, std::slice::from_ref(&v), scripts)?;
+            redraw(doc, &all, &f, std::slice::from_ref(&v), scripts)?;
             if let Some(target) = all.iter_mut().find(|x| x.name == name) {
                 target.value = vec![v];
             }
@@ -975,7 +982,8 @@ fn invalid<T>(m: impl Into<String>) -> Result<T, FormError> {
     Err(FormError::Invalid(m.into()))
 }
 
-fn write_value(doc: &mut Document, f: &Field, value: &FieldValue, scripts: &mut dyn Scripts) -> Result<(), FormError> {
+/// Set the value of `f`, one of the form's fields `all`.
+fn write_value(doc: &mut Document, all: &[Field], f: &Field, value: &FieldValue, scripts: &mut dyn Scripts) -> Result<(), FormError> {
     match (f.kind, value) {
         (FieldKind::Text, FieldValue::Text(t)) => {
             if let Some(max) = f.max_len
@@ -995,7 +1003,7 @@ fn write_value(doc: &mut Document, f: &Field, value: &FieldValue, scripts: &mut 
                 }
                 d.remove(b"RV");
             })?;
-            redraw(doc, f, std::slice::from_ref(t), scripts)
+            redraw(doc, all, f, std::slice::from_ref(t), scripts)
         }
         (FieldKind::CheckBox, v) => {
             let state = f.widgets.iter().find_map(|w| w.on_state.clone()).unwrap_or_else(|| "Yes".into());
@@ -1105,7 +1113,7 @@ fn write_value(doc: &mut Document, f: &Field, value: &FieldValue, scripts: &mut 
                     }
                 }
             }
-            redraw(doc, f, &exports, scripts)
+            redraw(doc, all, f, &exports, scripts)
         }
         (FieldKind::PushButton, _) => invalid(format!("{:?} is a button; it has no value", f.name)),
         (FieldKind::Signature, _) => invalid(format!("{:?} is a signature field; sign it with Fill & Sign or a digital ID", f.name)),
@@ -1179,15 +1187,24 @@ pub(crate) fn merged_appearance(doc: &Document, widget: ObjRef, fresh: &Dict) ->
 
 /// Draw widget `w` of a text or choice field and add the appearance to `doc`, with the first
 /// character drawn as `?`. Fonts it embeds are shared through `pool` and with the form's other
-/// fields that show the same characters.
-fn add_field_appearance(doc: &mut Document, f: &Field, w: &Widget, values: &[String], format: bool, pool: &mut FontPool) -> (ObjRef, Option<char>) {
+/// fields (`all`) that show the same characters.
+fn add_field_appearance(
+    doc: &mut Document,
+    all: &[Field],
+    f: &Field,
+    w: &Widget,
+    values: &[String],
+    format: bool,
+    pool: &mut FontPool,
+) -> (ObjRef, Option<char>) {
     let (mut stream, mut missing) = appearance::field_appearance_with(doc, f, w, values, format, true);
-    let names = embedded_names(&stream);
-    if names.iter().any(|n| !pool.has(n)) {
-        for widget in fields(doc).iter().flat_map(|f| &f.widgets) {
-            if let Some(d) = doc.get(widget.obj).as_dict() {
-                pool.seed_from(doc, d, &names);
-            }
+    let (names, keys) = (embedded_names(&stream), embedded_keys(doc, &stream));
+    for widget in all.iter().flat_map(|f| &f.widgets) {
+        if pool.has_all(&keys) {
+            break;
+        }
+        if let Some(d) = doc.get(widget.obj).as_dict() {
+            pool.seed_from(doc, d, &names);
         }
     }
     // Past the pool's limit the text is drawn the old way, with `?`.
@@ -1198,7 +1215,7 @@ fn add_field_appearance(doc: &mut Document, f: &Field, w: &Widget, values: &[Str
 }
 
 /// Regenerate the normal appearance of every widget of a text or choice field.
-fn redraw(doc: &mut Document, f: &Field, values: &[String], scripts: &mut dyn Scripts) -> Result<(), FormError> {
+fn redraw(doc: &mut Document, all: &[Field], f: &Field, values: &[String], scripts: &mut dyn Scripts) -> Result<(), FormError> {
     let shown = match values {
         [one] if matches!(f.kind, FieldKind::Text | FieldKind::Combo) => scripting::formatted(doc, f, one, scripts),
         _ => None,
@@ -1207,8 +1224,8 @@ fn redraw(doc: &mut Document, f: &Field, values: &[String], scripts: &mut dyn Sc
     let mut pool = FontPool::default();
     for w in &f.widgets {
         let (ap, missing) = match &shown {
-            Some(s) => add_field_appearance(doc, f, w, std::slice::from_ref(s), false, &mut pool),
-            None => add_field_appearance(doc, f, w, values, true, &mut pool),
+            Some(s) => add_field_appearance(doc, all, f, w, std::slice::from_ref(s), false, &mut pool),
+            None => add_field_appearance(doc, all, f, w, values, true, &mut pool),
         };
         undrawn |= missing.is_some();
         let mut fresh = Dict::new();
@@ -1303,7 +1320,7 @@ pub fn reset(doc: &mut Document, names: Option<&[String]>) -> Result<usize, Form
         // A reset is not blocked by NoToggleToOff: go through the writer directly.
         let mut tmp = f.clone();
         tmp.flags &= !flags::NO_TOGGLE_TO_OFF;
-        write_value(doc, &tmp, &v, &mut NoScripts)?;
+        write_value(doc, &all, &tmp, &v, &mut NoScripts)?;
         changed += 1;
     }
     recalculate(doc)?;
