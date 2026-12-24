@@ -2471,6 +2471,131 @@ fn the_bundled_faces_only_replace_a_question_mark() {
     assert!(undrawn_fields(&doc).is_empty());
 }
 
+/// The value and the drawing of a Korean field survive being saved in an encrypted file, being opened
+/// again with the password and being edited there.
+#[test]
+fn korean_values_survive_an_encrypted_file() {
+    use pdfcraft_cos::{Algorithm, NewEncryption, write_full};
+    if !korean_and_japanese() {
+        return;
+    }
+    for algorithm in [Algorithm::Rc4_128, Algorithm::Aes128, Algorithm::Aes256] {
+        let mut doc = fixture();
+        set_value(&mut doc, "name", &FieldValue::Text("홍길동".into())).unwrap();
+        let params =
+            NewEncryption { algorithm, user_password: "user", owner_password: "owner", permissions: -1, encrypt_metadata: true, seed: [7; 32] };
+        doc.set_encryption(&params).unwrap();
+        let open = |bytes: Vec<u8>| Document::open_with_password(Arc::new(bytes), Some("user")).expect("opens with the password");
+        let mut doc = open(write_full(&doc, &SaveOptions::default()).unwrap());
+        assert_eq!((read_back(&doc, "name", 0).0.as_str(), field(&fields(&doc), "name").value[0].as_str()), ("홍길동", "홍길동"), "{algorithm:?}");
+        // The same characters use the font that is in the file; others get one of their own.
+        set_value(&mut doc, "address.city", &FieldValue::Text("홍길동".into())).unwrap();
+        set_value(&mut doc, "notes", &FieldValue::Text("서울".into())).unwrap();
+        let doc = open(write_incremental(&doc, &SaveOptions::default()).unwrap());
+        for (name, want) in [("name", "홍길동"), ("address.city", "홍길동"), ("notes", "서울")] {
+            assert_eq!(read_back(&doc, name, 0).0, want, "{algorithm:?}");
+            assert_eq!(field(&fields(&doc), name).value, [want], "{algorithm:?}");
+        }
+        assert_eq!(read_back(&doc, "name", 0).2[0].1, read_back(&doc, "address.city", 0).2[0].1, "{algorithm:?}");
+        assert!(undrawn_fields(&doc).is_empty(), "{algorithm:?}");
+    }
+}
+
+/// A field whose drawing has a broken font, or broken resources, is no obstacle to drawing another.
+#[test]
+fn broken_fonts_in_other_fields_are_passed_over() {
+    if !korean_and_japanese() {
+        return;
+    }
+    type Break = fn(&mut Dict, ObjRef, Object, Object);
+    let breaks: [(&str, Break); 8] = [
+        ("no ToUnicode", |f, _, _, _| drop(f.remove(b"ToUnicode"))),
+        ("ToUnicode is a number", |f, _, _, _| f.set(b"ToUnicode".to_vec(), Object::Int(3))),
+        ("ToUnicode is missing", |f, _, _, _| f.set(b"ToUnicode".to_vec(), Object::Ref(ObjRef::new(9999, 0)))),
+        ("ToUnicode is the font", |f, me, _, _| f.set(b"ToUnicode".to_vec(), Object::Ref(me))),
+        ("ToUnicode is not deflated", |f, _, bad, _| f.set(b"ToUnicode".to_vec(), bad)),
+        ("ToUnicode is empty", |f, _, _, empty| f.set(b"ToUnicode".to_vec(), empty)),
+        ("no Subtype", |f, _, _, _| drop(f.remove(b"Subtype"))),
+        ("DescendantFonts is a name", |f, _, _, _| f.set(b"DescendantFonts".to_vec(), Object::name("X"))),
+    ];
+    for (what, broken) in breaks {
+        let mut doc = fixture();
+        set_value(&mut doc, "name", &FieldValue::Text("홍길동".into())).unwrap();
+        let Object::Ref(font) = read_back(&doc, "name", 0).2[0].1 else { panic!("indirect") };
+        let mut flate = Dict::new();
+        flate.set(b"Filter".to_vec(), Object::name("FlateDecode"));
+        let bad = pdfcraft_cos::Stream::from_raw(flate, b"not deflated".to_vec());
+        let bad = Object::Ref(doc.add(Object::Stream(bad)));
+        let empty = Object::Ref(doc.add(Object::Stream(pdfcraft_cos::Stream::from_raw(Dict::new(), Vec::new()))));
+        doc.update_dict(font, |f| broken(f, font, bad, empty)).unwrap();
+        set_value(&mut doc, "address.city", &FieldValue::Text("홍길동".into())).unwrap();
+        let doc = reopen(&doc);
+        assert_eq!(read_back(&doc, "address.city", 0).0, "홍길동", "{what}");
+        assert!(undrawn_fields(&doc).is_empty(), "{what}");
+    }
+    // The way to the font is broken: each step in turn is a number.
+    for step in 0..4 {
+        let mut doc = fixture();
+        set_value(&mut doc, "name", &FieldValue::Text("홍길동".into())).unwrap();
+        let name = field(&fields(&doc), "name").widgets[0].obj;
+        let ap = doc.get(name).as_dict().unwrap().get(b"AP").unwrap().as_dict().unwrap().reference(b"N").unwrap();
+        let number = |d: &mut Dict, key: &[u8]| d.set(key.to_vec(), Object::Int(1));
+        match step {
+            0 => doc.update_dict(name, |d| number(d, b"AP")).unwrap(),
+            1 => doc.set(ap, Object::Int(1)),
+            _ => {
+                let Object::Stream(mut s) = (*doc.get(ap)).clone() else { panic!() };
+                if step == 2 {
+                    number(&mut s.dict, b"Resources");
+                } else {
+                    let mut res = Dict::new();
+                    number(&mut res, b"Font");
+                    s.dict.set(b"Resources".to_vec(), Object::Dict(res));
+                }
+                doc.set(ap, Object::Stream(s));
+            }
+        }
+        set_value(&mut doc, "address.city", &FieldValue::Text("홍길동".into())).unwrap();
+        assert_eq!(read_back(&reopen(&doc), "address.city", 0).0, "홍길동", "step {step}");
+    }
+}
+
+/// A field drawn in more boxes than fonts may be embedded for: the ones past the limit show `?` and
+/// are reported.
+#[test]
+fn past_the_font_limit_a_field_is_drawn_with_question_marks() {
+    if !korean_and_japanese() {
+        return;
+    }
+    const LIMIT: usize = pdfcraft_fonts::subset::FontPool::MAX_FONTS;
+    let count = LIMIT + 4;
+    // A list box one row tall in each place, scrolled to a row of its own.
+    let kids: String = (0..count).map(|i| format!("{} 0 R ", i + 5)).collect();
+    let mut objs = vec![
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /DA (/Helv 12 Tf 0 g) >> >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 600 800] >>".to_string(),
+        format!("<< /Type /Page /Parent 2 0 R /Annots [{kids}] >>"),
+        format!("<< /FT /Ch /T (rows) /Kids [{kids}] >>"),
+    ];
+    objs.extend((0..count).map(|i| format!("<< /Type /Annot /Subtype /Widget /Parent 4 0 R /TI {i} /Rect [50 700 150 718] /P 3 0 R >>")));
+    let mut doc = document(&objs);
+    let row = |i: usize| char::from_u32(0xAC00 + 28 * i as u32).unwrap().to_string();
+    let options = (0..count).map(|i| Object::String(PdfString::text(&row(i)))).collect();
+    doc.update_dict(ObjRef::new(4, 0), |d| d.set(b"Opt".to_vec(), Object::Array(options))).unwrap();
+    set_value(&mut doc, "rows", &FieldValue::Choice(Vec::new())).unwrap();
+    let doc = reopen(&doc);
+    for i in [0, 1, LIMIT - 1] {
+        assert_eq!(read_back(&doc, "rows", i).0, row(i));
+    }
+    for i in LIMIT..count {
+        let (_, content, fonts) = read_back(&doc, "rows", i);
+        assert!(content.contains("(?) Tj") && fonts.iter().all(|(_, f)| matches!(f, Object::Dict(_))), "{i}: {content}");
+    }
+    assert_eq!(font_programs(&doc), LIMIT);
+    assert_eq!(undrawn_fields(&doc), [("rows".to_string(), row(LIMIT).chars().next().unwrap())]);
+    assert!(need_appearances(&doc));
+}
+
 /// Lines cut off below the box do not choose its font, and are not reported as `?`.
 #[test]
 fn lines_below_a_multiline_box_do_not_choose_its_font() {
